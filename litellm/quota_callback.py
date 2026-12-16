@@ -2,12 +2,20 @@
 
 身份来源仅接受由 DeepTutor overlay 使用 INTERNAL_API_SECRET 签名的短时身份头
 X-DT-Internal-Identity；不再信任客户端自报头、body user 字段或未验签令牌。
+
+计费可靠性：
+- 成功回调优先使用 response_obj.usage；流式响应缺少 usage 时基于 prompt/response 文本估算 Token，避免只扣 1 Token
+- 扣费失败（网络异常/非 2xx）自动指数退避重试，耗尽重试后写入死信 JSONL 文件并记录错误日志
+- 缺少 request_id 时使用 pre_call 阶段生成的稳定扣费 ID，保证重试与幂等去重使用同一个键
 """
 
+import asyncio
 import base64
 import hashlib
 import hmac
+import json
 import logging
+import math
 import os
 import time
 import uuid
@@ -22,6 +30,9 @@ BILLING_SERVICE_URL = os.getenv("BILLING_SERVICE_URL", "http://billing-service:8
 INTERNAL_API_SECRET = os.getenv("INTERNAL_API_SECRET", "")
 IDENTITY_HEADER = "x-dt-internal-identity"
 IDENTITY_TTL_SECONDS = int(os.getenv("IDENTITY_TOKEN_TTL", "60") or "60")
+DEDUCT_MAX_RETRIES = int(os.getenv("DEDUCT_MAX_RETRIES", "5") or "5")
+DEDUCT_RETRY_BASE_SECONDS = float(os.getenv("DEDUCT_RETRY_BASE_SECONDS", "1.0") or "1.0")
+DEDUCT_DEAD_LETTER_PATH = os.getenv("DEDUCT_DEAD_LETTER_PATH", "/tmp/dt_deduct_dead_letter.jsonl")
 
 
 def _b64url_decode(segment: str) -> bytes:
@@ -106,28 +117,135 @@ def _extract_user_id(data: dict) -> str:
     return _verify_identity_token(token)
 
 
+# -------------------- Token 估算（流式 usage 缺失时兜底） --------------------
+
+def _estimate_tokens(text: str) -> int:
+    """粗略估算 Token：CJK 字符按 1 Token/字，其它字符按 4 字符/Token。"""
+    if not text:
+        return 0
+    cjk = sum(1 for ch in text if ord(ch) > 0x2E80)
+    other = len(text) - cjk
+    return max(1, cjk + math.ceil(other / 4.0))
+
+
+def _content_text(content) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = []
+        for chunk in content:
+            if isinstance(chunk, str):
+                parts.append(chunk)
+            elif isinstance(chunk, dict):
+                txt = chunk.get("text")
+                if isinstance(txt, str):
+                    parts.append(txt)
+        return "".join(parts)
+    return ""
+
+
+def _messages_text(messages) -> str:
+    if isinstance(messages, str):
+        return messages
+    if not isinstance(messages, list):
+        return ""
+    parts = []
+    for item in messages:
+        if isinstance(item, str):
+            parts.append(item)
+        elif isinstance(item, dict):
+            parts.append(_content_text(item.get("content")))
+    return "\n".join(p for p in parts if p)
+
+
+def _choices_text(choices) -> str:
+    if not isinstance(choices, (list, tuple)):
+        return ""
+    parts = []
+    for choice in choices:
+        if isinstance(choice, dict):
+            message = choice.get("message") or choice.get("delta") or {}
+        else:
+            message = getattr(choice, "message", None) or getattr(choice, "delta", None)
+        if isinstance(message, dict):
+            parts.append(_content_text(message.get("content")))
+        elif message is not None:
+            parts.append(_content_text(getattr(message, "content", None)))
+    return "".join(p for p in parts if p)
+
+
+def _response_text(response_obj) -> str:
+    if isinstance(response_obj, dict):
+        return _choices_text(response_obj.get("choices"))
+    return _choices_text(getattr(response_obj, "choices", None))
+
+
+def _usage_numbers(usage):
+    if usage is None:
+        return None
+    if isinstance(usage, dict):
+        prompt = int(usage.get("prompt_tokens", 0) or 0)
+        completion = int(usage.get("completion_tokens", 0) or 0)
+        total = int(usage.get("total_tokens", 0) or (prompt + completion))
+        return prompt, completion, total
+    prompt = int(getattr(usage, "prompt_tokens", 0) or 0)
+    completion = int(getattr(usage, "completion_tokens", 0) or 0)
+    total = int(getattr(usage, "total_tokens", 0) or (prompt + completion))
+    return prompt, completion, total
+
+
+def _get_usage(response_obj, kwargs: dict):
+    candidates = [getattr(response_obj, "usage", None)]
+    if isinstance(response_obj, dict):
+        candidates.append(response_obj.get("usage"))
+    for key in ("original_response", "response_obj"):
+        obj = kwargs.get(key)
+        if obj is None:
+            continue
+        candidates.append(obj.get("usage") if isinstance(obj, dict) else getattr(obj, "usage", None))
+    for usage in candidates:
+        if usage is not None:
+            return usage
+    return None
+
+
 class DeepTutorQuotaCallback(CustomLogger):
+    def __init__(self):
+        self._retry_tasks = set()
+
     @staticmethod
     def _resolve_event_context(kwargs: dict):
-        """返回 (user_id, lease_id)。lease_id 来自 pre_call 写入的 metadata。"""
+        """返回 (user_id, lease_id, prompt_est, deduct_id)。"""
         params = kwargs.get("litellm_params") or {}
         uid = ""
         lease_id = ""
-        if isinstance(params, dict):
-            meta = params.get("metadata") or {}
-            if isinstance(meta, dict):
+        deduct_id = ""
+        prompt_est = 0
+        metas = []
+        if isinstance(params, dict) and isinstance(params.get("metadata"), dict):
+            metas.append(params["metadata"])
+        if isinstance(kwargs.get("metadata"), dict):
+            metas.append(kwargs["metadata"])
+        for meta in metas:
+            if not uid:
                 uid = meta.get("dt_user_id") or ""
-                lease_id = meta.get("dt_lease_id") or lease_id
-        if not uid or not lease_id:
-            top_meta = kwargs.get("metadata") or {}
-            if isinstance(top_meta, dict):
-                if not uid:
-                    uid = top_meta.get("dt_user_id") or ""
-                if not lease_id:
-                    lease_id = top_meta.get("dt_lease_id") or ""
+            if not lease_id:
+                lease_id = meta.get("dt_lease_id") or ""
+            if not deduct_id:
+                deduct_id = meta.get("dt_deduct_id") or ""
+            if not prompt_est:
+                try:
+                    prompt_est = int(meta.get("dt_prompt_est") or 0)
+                except (TypeError, ValueError):
+                    prompt_est = 0
         if not uid:
             uid = _extract_user_id(kwargs)
-        return (str(uid).strip() if uid else "", str(lease_id).strip() if lease_id else "")
+        return (
+            str(uid).strip() if uid else "",
+            str(lease_id).strip() if lease_id else "",
+            int(prompt_est or 0),
+            str(deduct_id).strip() if deduct_id else "",
+        )
 
     async def async_pre_call_hook(self, user_api_key_dict, cache, data, call_type):
         if not INTERNAL_API_SECRET:
@@ -137,6 +255,13 @@ class DeepTutorQuotaCallback(CustomLogger):
             raise HTTPException(status_code=401, detail="Missing or invalid internal identity")
         model = data.get("model", "")
         lease_id = uuid.uuid4().hex
+        deduct_id = uuid.uuid4().hex
+        prompt_source = data.get("messages")
+        if prompt_source is None:
+            prompt_source = data.get("prompt")
+        if prompt_source is None:
+            prompt_source = data.get("input")
+        prompt_est = _estimate_tokens(_messages_text(prompt_source))
 
         async with httpx.AsyncClient(timeout=5.0) as client:
             resp = await client.post(
@@ -154,54 +279,121 @@ class DeepTutorQuotaCallback(CustomLogger):
         metadata = data.setdefault("metadata", {})
         metadata["dt_user_id"] = user_id
         metadata["dt_lease_id"] = granted_lease
+        metadata["dt_deduct_id"] = deduct_id
+        metadata["dt_prompt_est"] = prompt_est
         return data
 
+    async def _post_deduct(self, user_id: str, payload: dict):
+        async with httpx.AsyncClient(timeout=5.0) as client:
+            return await client.post(
+                f"{BILLING_SERVICE_URL}/internal/deduct",
+                json=payload,
+                headers=_identity_headers(user_id),
+            )
+
+    def _dead_letter(self, user_id: str, payload: dict, error) -> None:
+        record = {
+            "ts": int(time.time()),
+            "user_id": user_id,
+            "payload": payload,
+            "error": str(error)[:500],
+        }
+        try:
+            with open(DEDUCT_DEAD_LETTER_PATH, "a", encoding="utf-8") as fh:
+                fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+        except Exception as exc:
+            logger.error("failed to persist deduct dead letter user=%s error=%s record=%s", user_id, exc, record)
+
+    async def _dispatch_deduct(self, user_id: str, payload: dict, attempt: int = 0):
+        try:
+            resp = await self._post_deduct(user_id, payload)
+            if resp.status_code >= 400:
+                body = getattr(resp, "text", "")[:200]
+                raise RuntimeError(f"status={resp.status_code} body={body}")
+            if attempt > 0:
+                logger.info(
+                    "billing deduct retry succeeded user=%s attempt=%s request_id=%s",
+                    user_id,
+                    attempt,
+                    payload.get("request_id"),
+                )
+            return
+        except Exception as exc:
+            if attempt >= DEDUCT_MAX_RETRIES:
+                logger.error(
+                    "billing deduct failed after %s retries user=%s request_id=%s error=%s",
+                    attempt,
+                    user_id,
+                    payload.get("request_id"),
+                    exc,
+                )
+                self._dead_letter(user_id, payload, exc)
+                return
+            delay = max(0.01, DEDUCT_RETRY_BASE_SECONDS * (2 ** attempt))
+            logger.warning(
+                "billing deduct attempt %s failed, retry in %.2fs user=%s request_id=%s error=%s",
+                attempt,
+                delay,
+                user_id,
+                payload.get("request_id"),
+                exc,
+            )
+            task = asyncio.create_task(self._retry_after(user_id, payload, attempt + 1, delay))
+            self._retry_tasks.add(task)
+            task.add_done_callback(self._retry_tasks.discard)
+
+    async def _retry_after(self, user_id: str, payload: dict, next_attempt: int, delay: float):
+        await asyncio.sleep(delay)
+        await self._dispatch_deduct(user_id, payload, attempt=next_attempt)
+
     async def async_log_success_event(self, kwargs, response_obj, start_time, end_time):
-        user_id, lease_id = self._resolve_event_context(kwargs)
+        user_id, lease_id, prompt_est, deduct_id = self._resolve_event_context(kwargs)
         if not user_id:
             logger.warning("LiteLLM success event missing verified user identity; skip deduct")
             return
         model = kwargs.get("model") or getattr(response_obj, "model", "unknown")
 
-        usage = getattr(response_obj, "usage", None)
-        if isinstance(usage, dict):
-            prompt_tokens = int(usage.get("prompt_tokens", 0) or 0)
-            completion_tokens = int(usage.get("completion_tokens", 0) or 0)
-            total_tokens = int(usage.get("total_tokens", 0) or (prompt_tokens + completion_tokens))
-        elif usage is not None:
-            prompt_tokens = int(getattr(usage, "prompt_tokens", 0) or 0)
-            completion_tokens = int(getattr(usage, "completion_tokens", 0) or 0)
-            total_tokens = int(getattr(usage, "total_tokens", 0) or (prompt_tokens + completion_tokens))
+        usage = _get_usage(response_obj, kwargs)
+        usage_values = _usage_numbers(usage) if usage is not None else None
+        if usage_values is not None:
+            prompt_tokens, completion_tokens, total_tokens = usage_values
         else:
             prompt_tokens = completion_tokens = total_tokens = 0
 
-        try:
-            async with httpx.AsyncClient(timeout=5.0) as client:
-                resp = await client.post(
-                    f"{BILLING_SERVICE_URL}/internal/deduct",
-                    json={
-                        "user_id": user_id,
-                        "model": model,
-                        "prompt_tokens": prompt_tokens,
-                        "completion_tokens": completion_tokens,
-                        "total_tokens": total_tokens,
-                        "request_id": getattr(response_obj, "id", None),
-                        "lease_id": lease_id or None,
-                    },
-                    headers=_identity_headers(user_id),
-                )
-                if resp.status_code >= 400:
-                    logger.error(
-                        "billing deduct failed status=%s user=%s body=%s",
-                        resp.status_code,
-                        user_id,
-                        resp.text[:200],
-                    )
-        except Exception as exc:
-            logger.error("billing deduct request failed user=%s error=%s", user_id, exc)
+        if total_tokens <= 0:
+            # 流式响应常缺失 usage：按 prompt + 输出文本估算，绝不按 1 Token 漏计
+            response_text = _response_text(response_obj)
+            if prompt_tokens <= 0:
+                prompt_tokens = max(0, int(prompt_est or 0))
+            if completion_tokens <= 0:
+                completion_tokens = _estimate_tokens(response_text)
+            total_tokens = max(1, prompt_tokens + completion_tokens)
+            logger.warning(
+                "LiteLLM success event missing usage; using estimate user=%s model=%s prompt=%s completion=%s total=%s",
+                user_id,
+                model,
+                prompt_tokens,
+                completion_tokens,
+                total_tokens,
+            )
+
+        response_id = getattr(response_obj, "id", None)
+        if not response_id and isinstance(response_obj, dict):
+            response_id = response_obj.get("id")
+        request_id = str(response_id or deduct_id or uuid.uuid4().hex)
+        payload = {
+            "user_id": user_id,
+            "model": model,
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "total_tokens": total_tokens,
+            "request_id": request_id,
+            "lease_id": lease_id or None,
+        }
+        await self._dispatch_deduct(user_id, payload, attempt=0)
 
     async def async_log_failure_event(self, kwargs, response_obj, start_time, end_time):
-        user_id, lease_id = self._resolve_event_context(kwargs)
+        user_id, lease_id, _prompt_est, _deduct_id = self._resolve_event_context(kwargs)
         if not user_id:
             logger.warning("LiteLLM failure event missing verified user identity; skip release")
             return

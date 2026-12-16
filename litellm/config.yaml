@@ -4,17 +4,19 @@ model_list:
       model: openai/deepseek-chat
       api_base: os.environ/UPSTREAM_OPENAI_API_BASE
       api_key: os.environ/UPSTREAM_OPENAI_API_KEY
+      stream_options:
+        include_usage: true
 
   - model_name: tutor-pro
     litellm_params:
       model: openai/deepseek-reasoner
       api_base: os.environ/UPSTREAM_OPENAI_API_BASE
       api_key: os.environ/UPSTREAM_OPENAI_API_KEY
+      stream_options:
+        include_usage: true
 
 litellm_settings:
   callbacks: quota_callback.proxy_handler_instance
-  stream_options:
-    include_usage: true
 
 general_settings:
   master_key: os.environ/LITELLM_MASTER_KEY

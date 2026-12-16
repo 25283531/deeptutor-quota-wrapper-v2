@@ -91,6 +91,9 @@ services:
       - LITELLM_MASTER_KEY=${LITELLM_MASTER_KEY:?LITELLM_MASTER_KEY required}
       - UPSTREAM_OPENAI_API_BASE=${UPSTREAM_OPENAI_API_BASE:?UPSTREAM_OPENAI_API_BASE required}
       - UPSTREAM_OPENAI_API_KEY=${UPSTREAM_OPENAI_API_KEY:?UPSTREAM_OPENAI_API_KEY required}
+      - DEDUCT_MAX_RETRIES=${DEDUCT_MAX_RETRIES:-5}
+      - DEDUCT_RETRY_BASE_SECONDS=${DEDUCT_RETRY_BASE_SECONDS:-1.0}
+      - DEDUCT_DEAD_LETTER_PATH=${DEDUCT_DEAD_LETTER_PATH:-/tmp/dt_deduct_dead_letter.jsonl}
     volumes:
       - ./litellm/config.yaml:/app/config.yaml:ro
       - ./litellm/quota_callback.py:/app/quota_callback.py:ro
