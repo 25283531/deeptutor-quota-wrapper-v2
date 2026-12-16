@@ -4,8 +4,9 @@
 
 ## v2 新增核心能力
 
-1. **原生账号自动识别 (`auth_utils.py` + `widget.js`)**：
-   - 自动读取同域 Cookie（兼容 PocketBase `pb_auth` / JWT Cookie）及 `localStorage` 中的原生 JWT，用户在 DeepTutor 首页登录后，悬浮球和 `/vip` 页面自动识别当前账号，无需重复登录或手动输入 `user_id`。
+1. **原生账号验签识别 (`auth_utils.py` + `widget.js` + `sitecustomize.py`)**：
+   - `DEEPTUTOR_JWT_SECRET` 验签 DeepTutor 原生 JWT（HS256/384/512，校验签名与 exp/nbf），浏览器透传的同域 Cookie（兼容 PocketBase `pb_auth` / JWT Cookie）及 `localStorage` 中的 JWT 经校验后才被采信。
+   - 服务间使用 `INTERNAL_API_SECRET` 签名的短时身份头 `X-DT-Internal-Identity`（含时间戳与 nonce）透传 user_id；不再信任任何客户端自报 Header、`?user_id=` 查询参数或请求体 `user_id`，用户在 DeepTutor 首页登录后，悬浮球和 `/vip` 页面自动识别当前账号。
 2. **零侵入右下角额度悬浮球 (`frontend-injector` + `/vip/widget.js`)**：
    - 使用标准 `nginx:alpine` 的 `sub_filter` 在 HTML 的 `</body>` 前注入极简脚本（无需编译 `xcaddy`），并用 Shadow DOM 彻底隔离样式。
    - 实时显示当前会员等级与剩余 Token，低余额红点提醒，点击一键跳转 `/vip` 充值页。
@@ -15,7 +16,7 @@
 
 ## 快速联调与验证
 
-1. 复制 `.env.example` 为 `.env`，填入上游 LLM API Key（`PAYMENT_PROVIDER` 默认为 `mock`）。
+1. 复制 `.env.example` 为 `.env`，填入上游 LLM API Key，并将 `DEEPTUTOR_JWT_SECRET` 设为与 DeepTutor 原生 JWT 签发密钥一致的强随机值（`PAYMENT_PROVIDER` 默认为 `mock`）。
 2. 启动服务：`docker compose up -d --build`
 3. 打开 DeepTutor 首页并登录原生账号，确认右下角出现黑色圆角悬浮球并显示当前等级与余额。
 4. 点击悬浮球进入 `/vip`，选择任意套餐点击“立即购买” → 在模拟收银台点击“模拟支付成功”，返回 `/vip` 即可看到余额与会员等级实时到账。

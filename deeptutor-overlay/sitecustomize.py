@@ -1,17 +1,23 @@
 """
 DeepTutor 零侵入外挂启动钩子 (sitecustomize.py) - v2 原生账号适配版
 -------------------------------------------------------------------
-1. 自动从 DeepTutor 原生登录态提取用户 ID（兼容 Header / Bearer JWT / Cookie / WS Query）。
+1. 仅从验签通过的 DeepTutor 原生登录态（Bearer JWT / Cookie / WS token 参数）提取用户 ID。
 2. 对话/推理入口路由触发事前余额熔断，余额不足返回 HTTP 402 / WS 4002。
 3. 通过 contextvars.ContextVar 将 user_id 透传到所有异步多 Agent 协程，
-   并在 httpx 出站请求发往内部 LLM 代理时自动附带 X-DeepTutor-User 请求头。
+   并在 httpx 出站请求发往内部 LLM 代理时自动附带由 INTERNAL_API_SECRET
+   签名的短时身份头 X-DT-Internal-Identity（不再信任客户端自报 Header / user_id 参数）。
 """
 
 import base64
 import contextvars
+import hashlib
+import hmac
 import json
 import logging
 import os
+import time
+import uuid
+from typing import Optional
 from urllib.parse import parse_qs, unquote
 
 logger = logging.getLogger("deeptutor.quota_hook")
@@ -22,6 +28,8 @@ _bypass_hook: contextvars.ContextVar[bool] = contextvars.ContextVar("dt_bypass_h
 QUOTA_ENABLED = os.getenv("DEEPTUTOR_QUOTA_ENABLED", "0") == "1"
 BILLING_SERVICE_URL = os.getenv("BILLING_SERVICE_URL", "http://billing-service:8090").rstrip("/")
 INTERNAL_API_SECRET = os.getenv("INTERNAL_API_SECRET", "")
+DEEPTUTOR_JWT_SECRET = os.getenv("DEEPTUTOR_JWT_SECRET", "").strip()
+DEEPTUTOR_JWT_ALG = os.getenv("DEEPTUTOR_JWT_ALG", "HS256").strip().upper()
 LLM_PROXY_HOSTS = {
     h.strip().lower()
     for h in os.getenv("LLM_PROXY_HOSTS", "litellm,new-api,one-api").split(",")
@@ -38,19 +46,27 @@ GUARD_PATH_PREFIXES = tuple(
 ALLOW_ANONYMOUS = os.getenv("QUOTA_ALLOW_ANONYMOUS", "true").lower() == "true"
 ANONYMOUS_USER_ID = os.getenv("QUOTA_ANONYMOUS_USER_ID", "anonymous")
 
+_JWT_DIGESTS = {
+    "HS256": hashlib.sha256,
+    "HS384": hashlib.sha384,
+    "HS512": hashlib.sha512,
+}
+_JWT_LEEWAY_SECONDS = 30
+_COOKIE_NAMES = ("pb_auth", "deeptutor_token", "access_token", "auth_token", "token", "session")
+_UNTRUSTED_HEADERS = {
+    b"x-deeptutor-user",
+    b"x-forwarded-user",
+    b"x-user-id",
+    b"x-dt-internal-identity",
+}
 
-def _decode_jwt_payload(token: str) -> dict:
-    try:
-        parts = token.strip().split(".")
-        if len(parts) < 2:
-            return {}
-        payload_b64 = parts[1]
-        padding = "=" * (-len(payload_b64) % 4)
-        raw = base64.urlsafe_b64decode(payload_b64 + padding)
-        data = json.loads(raw.decode("utf-8"))
-        return data if isinstance(data, dict) else {}
-    except Exception:
-        return {}
+
+def _b64url_decode(segment: str) -> bytes:
+    return base64.urlsafe_b64decode(segment + "=" * (-len(segment) % 4))
+
+
+def _b64url_encode(raw: bytes) -> str:
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
 
 
 def _pick_uid(payload: dict) -> str:
@@ -61,25 +77,91 @@ def _pick_uid(payload: dict) -> str:
     return ""
 
 
+def _verify_jwt(token: str) -> Optional[dict]:
+    if not DEEPTUTOR_JWT_SECRET or not token:
+        return None
+    try:
+        parts = token.strip().split(".")
+        if len(parts) != 3:
+            return None
+        header_b64, payload_b64, sig_b64 = parts
+        header = json.loads(_b64url_decode(header_b64).decode("utf-8"))
+        if not isinstance(header, dict):
+            return None
+        alg = str(header.get("alg", "")).upper()
+        if alg not in _JWT_DIGESTS or alg != DEEPTUTOR_JWT_ALG:
+            return None
+        expected = hmac.new(
+            DEEPTUTOR_JWT_SECRET.encode("utf-8"),
+            f"{header_b64}.{payload_b64}".encode("ascii"),
+            _JWT_DIGESTS[alg],
+        ).digest()
+        if not hmac.compare_digest(expected, _b64url_decode(sig_b64)):
+            return None
+        payload = json.loads(_b64url_decode(payload_b64).decode("utf-8"))
+        if not isinstance(payload, dict):
+            return None
+        now = time.time()
+        exp = payload.get("exp")
+        if exp is not None and now > float(exp) + _JWT_LEEWAY_SECONDS:
+            return None
+        nbf = payload.get("nbf")
+        if nbf is not None and now + _JWT_LEEWAY_SECONDS < float(nbf):
+            return None
+        return payload
+    except Exception:
+        return None
+
+
+def _uid_from_jwt(token: str) -> str:
+    payload = _verify_jwt(token)
+    if not payload:
+        return ""
+    return _pick_uid(payload)
+
+
+def _make_identity_token(user_id: str) -> str:
+    if not INTERNAL_API_SECRET or not user_id:
+        return ""
+    ts = str(int(time.time()))
+    nonce = uuid.uuid4().hex
+    uid_b64 = _b64url_encode(user_id.encode("utf-8"))
+    msg = f"v1.{uid_b64}.{ts}.{nonce}".encode("ascii")
+    sig = hmac.new(INTERNAL_API_SECRET.encode("utf-8"), msg, hashlib.sha256).hexdigest()
+    return f"v1.{uid_b64}.{ts}.{nonce}.{sig}"
+
+
+def _internal_headers(user_id: str) -> dict:
+    headers = {"X-Internal-Secret": INTERNAL_API_SECRET}
+    token = _make_identity_token(user_id)
+    if token:
+        headers["X-DT-Internal-Identity"] = token
+    return headers
+
+
+def _strip_untrusted_headers(scope: dict) -> dict:
+    """移除客户端可能伪造的身份头，避免透传到下游应用或代理。"""
+    raw_headers = scope.get("headers") or []
+    scope["headers"] = [
+        (k, v) for k, v in raw_headers if k.lower() not in _UNTRUSTED_HEADERS
+    ]
+    return scope
+
+
 def _extract_user_id_from_scope(scope: dict) -> str:
     headers = {
         k.decode("latin-1").lower(): v.decode("latin-1")
         for k, v in scope.get("headers", [])
     }
 
-    # 1. 显式透传 Header
-    for h_name in ("x-deeptutor-user", "x-forwarded-user", "x-user-id"):
-        if headers.get(h_name):
-            return headers[h_name].strip()
-
-    # 2. Authorization: Bearer <jwt>
+    # 1. Authorization: Bearer <已验签 JWT>
     auth_header = headers.get("authorization", "")
     if auth_header.lower().startswith("bearer "):
-        uid = _pick_uid(_decode_jwt_payload(auth_header[7:]))
+        uid = _uid_from_jwt(auth_header[7:])
         if uid:
             return uid
 
-    # 3. Cookie（兼容 PocketBase pb_auth、DeepTutor 原生 JWT Cookie）
+    # 2. Cookie（兼容 PocketBase pb_auth、DeepTutor 原生 JWT Cookie），仅接受可验签的 token
     cookie_header = headers.get("cookie", "")
     if cookie_header:
         cookies = {}
@@ -87,40 +169,33 @@ def _extract_user_id_from_scope(scope: dict) -> str:
             if "=" in item:
                 k, v = item.split("=", 1)
                 cookies[k.strip()] = v.strip()
-        for c_name in ("pb_auth", "deeptutor_token", "access_token", "auth_token", "token", "session"):
+        for c_name in _COOKIE_NAMES:
             val = cookies.get(c_name)
             if not val:
                 continue
             decoded_val = unquote(val)
+            token = None
             if decoded_val.startswith("{"):
                 try:
                     obj = json.loads(decoded_val)
-                    if isinstance(obj, dict):
-                        model = obj.get("model") or obj.get("record") or obj.get("user") or {}
-                        if isinstance(model, dict):
-                            uid = _pick_uid(model)
-                            if uid:
-                                return uid
-                        if obj.get("token"):
-                            uid = _pick_uid(_decode_jwt_payload(obj["token"]))
-                            if uid:
-                                return uid
+                    if isinstance(obj, dict) and isinstance(obj.get("token"), str):
+                        token = obj["token"]
                 except Exception:
-                    pass
+                    token = None
             else:
-                uid = _pick_uid(_decode_jwt_payload(decoded_val))
+                token = decoded_val
+            if token:
+                uid = _uid_from_jwt(token)
                 if uid:
                     return uid
 
-    # 4. WebSocket / Query 参数
+    # 3. WebSocket 查询串：仅 WS 且已验签的 token/access_token 可用，拒绝 ?user_id= 自报身份
     query_bytes = scope.get("query_string", b"")
-    if query_bytes:
+    if scope.get("type") == "websocket" and query_bytes:
         qs = parse_qs(query_bytes.decode("latin-1"))
-        if qs.get("user_id"):
-            return qs["user_id"][0].strip()
         for q_key in ("token", "access_token"):
             if qs.get(q_key):
-                uid = _pick_uid(_decode_jwt_payload(qs[q_key][0]))
+                uid = _uid_from_jwt(qs[q_key][0])
                 if uid:
                     return uid
 
@@ -136,7 +211,7 @@ async def _check_quota_pre_request(user_id: str) -> tuple[bool, str]:
             resp = await client.post(
                 f"{BILLING_SERVICE_URL}/internal/check",
                 json={"user_id": user_id},
-                headers={"X-Internal-Secret": INTERNAL_API_SECRET},
+                headers=_internal_headers(user_id),
             )
             if resp.status_code == 200:
                 data = resp.json()
@@ -159,6 +234,7 @@ class QuotaContextASGIMiddleware:
             await self.app(scope, receive, send)
             return
 
+        scope = _strip_untrusted_headers(scope)
         path = scope.get("path", "")
         user_id = _extract_user_id_from_scope(scope)
 
@@ -223,7 +299,9 @@ def _patch_httpx():
         if host in LLM_PROXY_HOSTS:
             uid = current_user_id.get()
             if uid:
-                request.headers["X-DeepTutor-User"] = uid
+                token = _make_identity_token(uid)
+                if token:
+                    request.headers["X-DT-Internal-Identity"] = token
 
     async def patched_async_send(self, request, *args, **kwargs):
         _inject_headers(request)

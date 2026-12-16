@@ -9,10 +9,14 @@ from typing import Optional
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.orm import Session
 
-from .auth_utils import resolve_native_user_id
+from .auth_utils import (
+    IDENTITY_HEADER,
+    resolve_authenticated_user,
+    verify_internal_identity,
+)
 from .config import (
     ADMIN_API_KEY,
     INTERNAL_API_SECRET,
@@ -52,6 +56,17 @@ def verify_internal(x_internal_secret: Optional[str] = Header(default=None)):
 def verify_admin(x_admin_key: Optional[str] = Header(default=None)):
     if not ADMIN_API_KEY or x_admin_key != ADMIN_API_KEY:
         raise HTTPException(status_code=403, detail="Invalid admin key")
+
+
+def require_signed_identity(request: Request, user_id: str) -> str:
+    """内部接口必须携带与 user_id 一致的服务间签名身份令牌。"""
+    signed = request.headers.get(IDENTITY_HEADER)
+    if not signed:
+        raise HTTPException(status_code=403, detail="Missing internal identity token")
+    identity_uid = verify_internal_identity(signed)
+    if not identity_uid or identity_uid != user_id:
+        raise HTTPException(status_code=403, detail="Invalid internal identity")
+    return identity_uid
 
 
 def get_or_create_user(db: Session, user_id: str) -> UserQuota:
@@ -144,8 +159,9 @@ class ReleaseSlotRequest(BaseModel):
 
 
 class CreateOrderRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     sku_id: str
-    user_id: Optional[str] = None
 
 
 class SetTierRequest(BaseModel):
@@ -163,7 +179,8 @@ class TopupRequest(BaseModel):
 # -------------------- 内部接口 --------------------
 
 @app.post("/internal/check", dependencies=[Depends(verify_internal)])
-def internal_check(req: CheckRequest, db: Session = Depends(get_db)):
+def internal_check(req: CheckRequest, request: Request, db: Session = Depends(get_db)):
+    require_signed_identity(request, req.user_id)
     user = get_or_create_user(db, req.user_id)
     policy = get_tier_policy(user.tier)
 
@@ -193,7 +210,8 @@ def internal_check(req: CheckRequest, db: Session = Depends(get_db)):
 
 
 @app.post("/internal/deduct", dependencies=[Depends(verify_internal)])
-def internal_deduct(req: DeductRequest, db: Session = Depends(get_db)):
+def internal_deduct(req: DeductRequest, request: Request, db: Session = Depends(get_db)):
+    require_signed_identity(request, req.user_id)
     user = get_or_create_user(db, req.user_id)
     total = req.total_tokens or (req.prompt_tokens + req.completion_tokens)
     weighted = calc_weighted_tokens(req.model, total)
@@ -219,7 +237,8 @@ def internal_deduct(req: DeductRequest, db: Session = Depends(get_db)):
 
 
 @app.post("/internal/release_slot", dependencies=[Depends(verify_internal)])
-def internal_release_slot(req: ReleaseSlotRequest):
+def internal_release_slot(req: ReleaseSlotRequest, request: Request):
+    require_signed_identity(request, req.user_id)
     quota_engine.release_slot_on_error(req.user_id)
     return {"ok": True}
 
@@ -258,10 +277,10 @@ def list_skus():
 
 
 @app.get("/api/vip/me")
-def get_my_quota(request: Request, user_id: Optional[str] = None, db: Session = Depends(get_db)):
-    resolved_uid = resolve_native_user_id(request, fallback_user_id=user_id)
+def get_my_quota(request: Request, db: Session = Depends(get_db)):
+    resolved_uid = resolve_authenticated_user(request)
     if not resolved_uid:
-        return {"authenticated": False, "detail": "未检测到 DeepTutor 登录态"}
+        return {"authenticated": False, "detail": "未检测到有效的 DeepTutor 登录态"}
 
     user = get_or_create_user(db, resolved_uid)
     policy = get_tier_policy(user.tier)
@@ -316,7 +335,7 @@ def get_my_quota(request: Request, user_id: Optional[str] = None, db: Session = 
 
 @app.post("/api/pay/create")
 async def create_order(req: CreateOrderRequest, request: Request, db: Session = Depends(get_db)):
-    resolved_uid = resolve_native_user_id(request, fallback_user_id=req.user_id)
+    resolved_uid = resolve_authenticated_user(request)
     if not resolved_uid:
         raise HTTPException(status_code=401, detail="请先登录 DeepTutor 账号")
 

@@ -27,8 +27,6 @@
     .badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 12px; background: #dbeafe; color: #1e40af; }
     .status-paid { color: #16a34a; font-weight: 600; }
     .status-pending { color: #d97706; }
-    .fallback-box { display: none; margin-top: 12px; gap: 8px; }
-    .fallback-box input { padding: 8px 10px; border: 1px solid #d1d5db; border-radius: 8px; width: 220px; }
   </style>
 </head>
 <body>
@@ -40,10 +38,6 @@
           <div id="user-banner" style="font-size:13px;color:#6b7280;">正在识别 DeepTutor 原生账号...</div>
         </div>
         <a href="/" style="color:#2563eb;text-decoration:none;font-size:14px;font-weight:600;">← 返回 DeepTutor</a>
-      </div>
-      <div id="fallback-box" class="fallback-box">
-        <input id="manual-uid" placeholder="未检测到登录态，可输入测试 user_id" value="anonymous" />
-        <button onclick="loadQuota(document.getElementById('manual-uid').value)">手动查询</button>
       </div>
       <div id="summary" class="metrics"></div>
     </div>
@@ -70,8 +64,6 @@
     </div>
   </div>
   <script>
-    let currentUserId = null;
-
     function findNativeJwt() {
       const keys = ["deeptutor_token", "access_token", "auth_token", "token", "pocketbase_auth", "pb_auth"];
       for (const key of keys) {
@@ -96,19 +88,15 @@
       return h;
     }
 
-    async function loadQuota(manualUid) {
-      const url = manualUid ? ("/api/vip/me?user_id=" + encodeURIComponent(manualUid)) : "/api/vip/me";
-      const res = await fetch(url, { credentials: "include", headers: authHeaders() });
+    async function loadQuota() {
+      const res = await fetch("/api/vip/me", { credentials: "include", headers: authHeaders() });
       const data = await res.json();
 
       if (!data.authenticated) {
-        document.getElementById("user-banner").textContent = "未检测到 DeepTutor 登录态，请先在首页登录原生账号（或下方手动输入测试 ID）。";
-        document.getElementById("fallback-box").style.display = "flex";
+        document.getElementById("user-banner").textContent = "未检测到有效的 DeepTutor 登录态，请先在首页登录原生账号后刷新本页。";
         return;
       }
 
-      currentUserId = data.user_id;
-      document.getElementById("fallback-box").style.display = "none";
       const expText = data.tier_expires_at ? (" | 会员到期：" + new Date(data.tier_expires_at).toLocaleDateString()) : "";
       document.getElementById("user-banner").textContent = "当前账号：" + data.user_id + expText;
 
@@ -160,7 +148,7 @@
         method: "POST",
         credentials: "include",
         headers: Object.assign({ "Content-Type": "application/json" }, authHeaders()),
-        body: JSON.stringify({ sku_id: skuId, user_id: currentUserId }),
+        body: JSON.stringify({ sku_id: skuId }),
       });
       const data = await res.json();
       if (!res.ok) {

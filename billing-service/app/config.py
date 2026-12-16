@@ -95,6 +95,12 @@ INTERNAL_API_SECRET = os.getenv("INTERNAL_API_SECRET", "")
 ADMIN_API_KEY = os.getenv("ADMIN_API_KEY", "")
 PUBLIC_BASE_URL = os.getenv("PUBLIC_BASE_URL", "http://localhost").rstrip("/")
 
+# 身份认证：DeepTutor 原生账号 JWT 验签配置
+DEEPTUTOR_JWT_SECRET = os.getenv("DEEPTUTOR_JWT_SECRET", "").strip()
+DEEPTUTOR_JWT_ALG = os.getenv("DEEPTUTOR_JWT_ALG", "HS256").strip().upper()
+# 服务间签名身份令牌（X-DT-Internal-Identity）有效期（秒）
+IDENTITY_TOKEN_TTL_SECONDS = int(os.getenv("IDENTITY_TOKEN_TTL", "60") or "60")
+
 # 支付配置
 PAYMENT_PROVIDER = os.getenv("PAYMENT_PROVIDER", "mock").lower()
 EPAY_API_URL = os.getenv("EPAY_API_URL", "").strip()
