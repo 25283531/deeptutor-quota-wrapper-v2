@@ -12,6 +12,8 @@ from typing import Optional
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse
 from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy import case, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from .auth_utils import (
@@ -102,9 +104,15 @@ def get_or_create_user(db: Session, user_id: str) -> UserQuota:
             total_used_tokens=0,
         )
         db.add(user)
-        db.commit()
-        db.refresh(user)
-        quota_engine.sync_balance(user_id, user.token_balance)
+        try:
+            db.commit()
+            db.refresh(user)
+        except IntegrityError:
+            # 并发首请求同时建档：回滚后读取已存在的记录
+            db.rollback()
+            user = db.query(UserQuota).filter(UserQuota.user_id == user_id).first()
+            if not user:
+                raise
     else:
         if user.tier != "free" and user.tier_expires_at:
             now = datetime.now(timezone.utc)
@@ -135,8 +143,18 @@ def fulfill_order_idempotent(db: Session, order_no: str, trade_no: str = "") -> 
     user = get_or_create_user(db, order.user_id)
     now = datetime.now(timezone.utc)
 
-    # 1. 叠加 Token 额度
-    user.token_balance = max(0, user.token_balance) + sku.grant_tokens
+    # 1. 原子叠加 Token 额度（不依赖进程内读改写）
+    db.execute(
+        update(UserQuota)
+        .where(UserQuota.user_id == user.user_id)
+        .values(
+            token_balance=case(
+                (UserQuota.token_balance >= 0, UserQuota.token_balance + sku.grant_tokens),
+                else_=sku.grant_tokens,
+            )
+        )
+        .execution_options(synchronize_session=False)
+    )
 
     # 2. 如有会员等级权益，更新等级与有效期（续费支持顺延）
     if sku.upgrade_tier and sku.tier_days > 0:
@@ -154,8 +172,6 @@ def fulfill_order_idempotent(db: Session, order_no: str, trade_no: str = "") -> 
     order.trade_no = trade_no or order.trade_no
     order.paid_at = now
     db.commit()
-
-    quota_engine.sync_balance(user.user_id, user.token_balance)
     return True
 
 
@@ -216,7 +232,7 @@ def internal_check(req: CheckRequest, request: Request, db: Session = Depends(ge
 
     allowed, bal, code = quota_engine.check_and_acquire(
         user_id=user.user_id,
-        db_balance=user.token_balance,
+        db_balance=int(user.token_balance or 0),
         max_conc=policy.max_concurrency,
         acquire_slot=req.acquire_slot,
     )
@@ -238,10 +254,19 @@ def internal_deduct(req: DeductRequest, request: Request, db: Session = Depends(
     total = req.total_tokens or (req.prompt_tokens + req.completion_tokens)
     weighted = calc_weighted_tokens(req.model, total)
 
-    new_bal = quota_engine.settle(user.user_id, weighted, user.token_balance)
-
-    user.token_balance = new_bal
-    user.total_used_tokens += weighted
+    # 余额唯一真相源为数据库：原子扣减并钳制下限为 0，绝不整值回写覆盖并发更新
+    db.execute(
+        update(UserQuota)
+        .where(UserQuota.user_id == user.user_id)
+        .values(
+            token_balance=case(
+                (UserQuota.token_balance >= weighted, UserQuota.token_balance - weighted),
+                else_=0,
+            ),
+            total_used_tokens=UserQuota.total_used_tokens + weighted,
+        )
+        .execution_options(synchronize_session=False)
+    )
     db.add(
         TokenLedger(
             user_id=user.user_id,
@@ -254,8 +279,10 @@ def internal_deduct(req: DeductRequest, request: Request, db: Session = Depends(
         )
     )
     db.commit()
+    db.refresh(user)
+    quota_engine.release_slot_on_error(user.user_id)
 
-    return {"ok": True, "weighted_deducted": weighted, "remaining_balance": new_bal}
+    return {"ok": True, "weighted_deducted": weighted, "remaining_balance": int(user.token_balance)}
 
 
 @app.post("/internal/release_slot", dependencies=[Depends(verify_internal)])
@@ -473,17 +500,28 @@ def admin_set_tier(req: SetTierRequest, db: Session = Depends(get_db)):
     user.tier_expires_at = (
         datetime.now(timezone.utc) + timedelta(days=req.days) if req.tier != "free" else None
     )
-    if req.grant_monthly_tokens:
-        user.token_balance = max(0, user.token_balance) + policy.monthly_tokens
     db.commit()
-    quota_engine.sync_balance(user.user_id, user.token_balance)
+    if req.grant_monthly_tokens:
+        db.execute(
+            update(UserQuota)
+            .where(UserQuota.user_id == user.user_id)
+            .values(token_balance=UserQuota.token_balance + policy.monthly_tokens)
+            .execution_options(synchronize_session=False)
+        )
+        db.commit()
+    db.refresh(user)
     return {"ok": True, "user_id": user.user_id, "tier": user.tier, "token_balance": user.token_balance}
 
 
 @app.post("/api/admin/topup", dependencies=[Depends(verify_admin)])
 def admin_topup(req: TopupRequest, db: Session = Depends(get_db)):
     user = get_or_create_user(db, req.user_id)
-    user.token_balance += req.tokens
+    db.execute(
+        update(UserQuota)
+        .where(UserQuota.user_id == user.user_id)
+        .values(token_balance=UserQuota.token_balance + req.tokens)
+        .execution_options(synchronize_session=False)
+    )
     db.commit()
-    quota_engine.sync_balance(user.user_id, user.token_balance)
+    db.refresh(user)
     return {"ok": True, "user_id": user.user_id, "token_balance": user.token_balance}
