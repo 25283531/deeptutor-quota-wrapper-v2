@@ -1,0 +1,445 @@
+"""
+独立会员分级、悬浮球接口与支付回调服务 (Billing Service v2)
+"""
+
+import uuid
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Optional
+
+from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse
+from pydantic import BaseModel, Field
+from sqlalchemy.orm import Session
+
+from .auth_utils import resolve_native_user_id
+from .config import (
+    ADMIN_API_KEY,
+    INTERNAL_API_SECRET,
+    PAYMENT_PROVIDER,
+    PRODUCT_SKUS,
+    TIER_POLICIES,
+    calc_weighted_tokens,
+    get_tier_policy,
+    is_model_allowed,
+)
+from .database import PaymentOrder, SessionLocal, TokenLedger, UserQuota, init_db
+from .payment import create_payment_url, verify_epay_callback, verify_xunhu_callback
+from .quota_engine import quota_engine
+
+app = FastAPI(title="DeepTutor External Billing & Payment Service", version="2.0.0")
+STATIC_DIR = Path(__file__).parent / "static"
+
+
+@app.on_event("startup")
+def on_startup():
+    init_db()
+
+
+def get_db():
+    db = SessionLocal()
+    try:
+        yield db
+    finally:
+        db.close()
+
+
+def verify_internal(x_internal_secret: Optional[str] = Header(default=None)):
+    if INTERNAL_API_SECRET and x_internal_secret != INTERNAL_API_SECRET:
+        raise HTTPException(status_code=403, detail="Invalid internal secret")
+
+
+def verify_admin(x_admin_key: Optional[str] = Header(default=None)):
+    if not ADMIN_API_KEY or x_admin_key != ADMIN_API_KEY:
+        raise HTTPException(status_code=403, detail="Invalid admin key")
+
+
+def get_or_create_user(db: Session, user_id: str) -> UserQuota:
+    user = db.query(UserQuota).filter(UserQuota.user_id == user_id).first()
+    if not user:
+        free_policy = get_tier_policy("free")
+        user = UserQuota(
+            user_id=user_id,
+            tier="free",
+            token_balance=free_policy.monthly_tokens,
+            total_used_tokens=0,
+        )
+        db.add(user)
+        db.commit()
+        db.refresh(user)
+        quota_engine.sync_balance(user_id, user.token_balance)
+    else:
+        if user.tier != "free" and user.tier_expires_at:
+            now = datetime.now(timezone.utc)
+            exp = user.tier_expires_at
+            if exp.tzinfo is None:
+                exp = exp.replace(tzinfo=timezone.utc)
+            if now > exp:
+                user.tier = "free"
+                user.tier_expires_at = None
+                db.commit()
+    return user
+
+
+def fulfill_order_idempotent(db: Session, order_no: str, trade_no: str = "") -> bool:
+    """幂等履约：确保同一笔订单无论支付网关回调多少次，只发一次额度/会员。"""
+    order = db.query(PaymentOrder).filter(PaymentOrder.order_no == order_no).first()
+    if not order:
+        return False
+    if order.status == "paid":
+        return True  # 已履约，直接幂等返回
+
+    sku = PRODUCT_SKUS.get(order.sku_id)
+    if not sku:
+        order.status = "failed"
+        db.commit()
+        return False
+
+    user = get_or_create_user(db, order.user_id)
+    now = datetime.now(timezone.utc)
+
+    # 1. 叠加 Token 额度
+    user.token_balance = max(0, user.token_balance) + sku.grant_tokens
+
+    # 2. 如有会员等级权益，更新等级与有效期（续费支持顺延）
+    if sku.upgrade_tier and sku.tier_days > 0:
+        base_time = now
+        if user.tier == sku.upgrade_tier and user.tier_expires_at:
+            exp = user.tier_expires_at
+            if exp.tzinfo is None:
+                exp = exp.replace(tzinfo=timezone.utc)
+            if exp > now:
+                base_time = exp
+        user.tier = sku.upgrade_tier
+        user.tier_expires_at = base_time + timedelta(days=sku.tier_days)
+
+    order.status = "paid"
+    order.trade_no = trade_no or order.trade_no
+    order.paid_at = now
+    db.commit()
+
+    quota_engine.sync_balance(user.user_id, user.token_balance)
+    return True
+
+
+# -------------------- 请求模型 --------------------
+
+class CheckRequest(BaseModel):
+    user_id: str
+    model: Optional[str] = None
+    acquire_slot: bool = False
+
+
+class DeductRequest(BaseModel):
+    user_id: str
+    model: str
+    prompt_tokens: int = Field(ge=0, default=0)
+    completion_tokens: int = Field(ge=0, default=0)
+    total_tokens: int = Field(ge=0, default=0)
+    request_id: Optional[str] = None
+
+
+class ReleaseSlotRequest(BaseModel):
+    user_id: str
+
+
+class CreateOrderRequest(BaseModel):
+    sku_id: str
+    user_id: Optional[str] = None
+
+
+class SetTierRequest(BaseModel):
+    user_id: str
+    tier: str
+    days: int = 30
+    grant_monthly_tokens: bool = True
+
+
+class TopupRequest(BaseModel):
+    user_id: str
+    tokens: int = Field(gt=0)
+
+
+# -------------------- 内部接口 --------------------
+
+@app.post("/internal/check", dependencies=[Depends(verify_internal)])
+def internal_check(req: CheckRequest, db: Session = Depends(get_db)):
+    user = get_or_create_user(db, req.user_id)
+    policy = get_tier_policy(user.tier)
+
+    if req.model and not is_model_allowed(user.tier, req.model):
+        return {
+            "allowed": False,
+            "tier": user.tier,
+            "balance": user.token_balance,
+            "reason": f"当前等级 [{policy.display_name}] 不支持模型 {req.model}，请前往 /vip 升级会员",
+        }
+
+    allowed, bal, code = quota_engine.check_and_acquire(
+        user_id=user.user_id,
+        db_balance=user.token_balance,
+        max_conc=policy.max_concurrency,
+        acquire_slot=req.acquire_slot,
+    )
+    if not allowed:
+        msg = (
+            "您的 Token 额度已用尽，请前往 /vip 充值或升级会员"
+            if code == "INSUFFICIENT_BALANCE"
+            else f"并发请求已达上限 ({policy.max_concurrency})，请稍后再试"
+        )
+        return {"allowed": False, "tier": user.tier, "balance": bal, "reason": msg}
+
+    return {"allowed": True, "tier": user.tier, "balance": bal, "reason": "OK"}
+
+
+@app.post("/internal/deduct", dependencies=[Depends(verify_internal)])
+def internal_deduct(req: DeductRequest, db: Session = Depends(get_db)):
+    user = get_or_create_user(db, req.user_id)
+    total = req.total_tokens or (req.prompt_tokens + req.completion_tokens)
+    weighted = calc_weighted_tokens(req.model, total)
+
+    new_bal = quota_engine.settle(user.user_id, weighted, user.token_balance)
+
+    user.token_balance = new_bal
+    user.total_used_tokens += weighted
+    db.add(
+        TokenLedger(
+            user_id=user.user_id,
+            model=req.model,
+            prompt_tokens=req.prompt_tokens,
+            completion_tokens=req.completion_tokens,
+            total_tokens=total,
+            weighted_tokens=weighted,
+            request_id=req.request_id,
+        )
+    )
+    db.commit()
+
+    return {"ok": True, "weighted_deducted": weighted, "remaining_balance": new_bal}
+
+
+@app.post("/internal/release_slot", dependencies=[Depends(verify_internal)])
+def internal_release_slot(req: ReleaseSlotRequest):
+    quota_engine.release_slot_on_error(req.user_id)
+    return {"ok": True}
+
+
+# -------------------- 静态页面与悬浮球脚本 --------------------
+
+@app.get("/vip")
+def vip_portal():
+    return FileResponse(STATIC_DIR / "vip.html")
+
+
+@app.get("/vip/widget.js")
+def vip_widget_js():
+    return FileResponse(STATIC_DIR / "widget.js", media_type="application/javascript")
+
+
+# -------------------- 用户额度与套餐接口（自动识别原生账号） --------------------
+
+@app.get("/api/vip/skus")
+def list_skus():
+    return {
+        "payment_provider": PAYMENT_PROVIDER,
+        "skus": [
+            {
+                "sku_id": s.sku_id,
+                "title": s.title,
+                "description": s.description,
+                "price_yuan": f"{s.price_fen / 100:.2f}",
+                "grant_tokens": s.grant_tokens,
+                "upgrade_tier": s.upgrade_tier,
+                "tier_days": s.tier_days,
+            }
+            for s in PRODUCT_SKUS.values()
+        ],
+    }
+
+
+@app.get("/api/vip/me")
+def get_my_quota(request: Request, user_id: Optional[str] = None, db: Session = Depends(get_db)):
+    resolved_uid = resolve_native_user_id(request, fallback_user_id=user_id)
+    if not resolved_uid:
+        return {"authenticated": False, "detail": "未检测到 DeepTutor 登录态"}
+
+    user = get_or_create_user(db, resolved_uid)
+    policy = get_tier_policy(user.tier)
+    ledgers = (
+        db.query(TokenLedger)
+        .filter(TokenLedger.user_id == resolved_uid)
+        .order_by(TokenLedger.id.desc())
+        .limit(20)
+        .all()
+    )
+    orders = (
+        db.query(PaymentOrder)
+        .filter(PaymentOrder.user_id == resolved_uid)
+        .order_by(PaymentOrder.created_at.desc())
+        .limit(10)
+        .all()
+    )
+    return {
+        "authenticated": True,
+        "user_id": user.user_id,
+        "tier": user.tier,
+        "tier_display": policy.display_name,
+        "token_balance": user.token_balance,
+        "total_used_tokens": user.total_used_tokens,
+        "max_concurrency": policy.max_concurrency,
+        "allowed_models": policy.allowed_models,
+        "tier_expires_at": user.tier_expires_at.isoformat() if user.tier_expires_at else None,
+        "recent_usage": [
+            {
+                "model": row.model,
+                "prompt_tokens": row.prompt_tokens,
+                "completion_tokens": row.completion_tokens,
+                "weighted_tokens": row.weighted_tokens,
+                "created_at": row.created_at.isoformat(),
+            }
+            for row in ledgers
+        ],
+        "recent_orders": [
+            {
+                "order_no": o.order_no,
+                "title": o.title,
+                "amount_yuan": f"{o.amount_fen / 100:.2f}",
+                "status": o.status,
+                "created_at": o.created_at.isoformat(),
+            }
+            for o in orders
+        ],
+    }
+
+
+# -------------------- 支付下单与回调接口 --------------------
+
+@app.post("/api/pay/create")
+async def create_order(req: CreateOrderRequest, request: Request, db: Session = Depends(get_db)):
+    resolved_uid = resolve_native_user_id(request, fallback_user_id=req.user_id)
+    if not resolved_uid:
+        raise HTTPException(status_code=401, detail="请先登录 DeepTutor 账号")
+
+    sku = PRODUCT_SKUS.get(req.sku_id)
+    if not sku:
+        raise HTTPException(status_code=400, detail="无效的商品套餐")
+
+    order_no = f"DT{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}{uuid.uuid4().hex[:8].upper()}"
+    order = PaymentOrder(
+        order_no=order_no,
+        user_id=resolved_uid,
+        sku_id=sku.sku_id,
+        title=sku.title,
+        amount_fen=sku.price_fen,
+        provider=PAYMENT_PROVIDER,
+        status="pending",
+    )
+    db.add(order)
+    db.commit()
+
+    try:
+        pay_info = await create_payment_url(order_no, sku.title, sku.price_fen)
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc))
+
+    return {"order_no": order_no, **pay_info}
+
+
+@app.get("/api/pay/mock_checkout", response_class=HTMLResponse)
+def mock_checkout_page(order_no: str, db: Session = Depends(get_db)):
+    if PAYMENT_PROVIDER != "mock":
+        raise HTTPException(status_code=403, detail="Mock checkout is disabled")
+    order = db.query(PaymentOrder).filter(PaymentOrder.order_no == order_no).first()
+    if not order:
+        raise HTTPException(status_code=404, detail="Order not found")
+    return f"""<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="UTF-8"><title>模拟收银台</title>
+<style>body{{font-family:sans-serif;background:#f3f4f6;display:flex;justify-content:center;align-items:center;height:100vh;margin:0;}}
+.box{{background:#fff;padding:32px;border-radius:12px;box-shadow:0 4px 20px rgba(0,0,0,0.08);max-width:420px;width:100%;text-align:center;}}
+button{{background:#16a34a;color:#fff;border:none;padding:12px 24px;border-radius:8px;font-size:15px;cursor:pointer;margin-top:16px;width:100%;}}
+</style></head><body><div class="box">
+<h2>本地模拟支付收银台 (Mock)</h2>
+<p>订单号：{order.order_no}</p>
+<p>账号：{order.user_id}</p>
+<p>商品：{order.title}（¥{order.amount_fen/100:.2f}）</p>
+<form method="post" action="/api/pay/notify/mock">
+  <input type="hidden" name="order_no" value="{order.order_no}" />
+  <button type="submit">模拟支付成功并立即回调发卡</button>
+</form>
+</div></body></html>"""
+
+
+@app.post("/api/pay/notify/mock")
+async def mock_notify(request: Request, db: Session = Depends(get_db)):
+    if PAYMENT_PROVIDER != "mock":
+        raise HTTPException(status_code=403, detail="Mock notify is disabled")
+    form = await request.form()
+    order_no = str(form.get("order_no", ""))
+    ok = fulfill_order_idempotent(db, order_no, trade_no=f"MOCK-{uuid.uuid4().hex[:8]}")
+    if not ok:
+        raise HTTPException(status_code=404, detail="订单履约失败")
+    return HTMLResponse(
+        '<script>alert("模拟支付成功！额度已实时到账"); location.href="/vip";</script>'
+    )
+
+
+@app.api_route("/api/pay/notify/epay", methods=["GET", "POST"])
+async def epay_notify(request: Request, db: Session = Depends(get_db)):
+    params = dict(request.query_params)
+    if request.method == "POST":
+        form = await request.form()
+        params.update({k: str(v) for k, v in form.items()})
+
+    if not verify_epay_callback(params):
+        return PlainTextResponse("fail", status_code=400)
+
+    if params.get("trade_status") == "TRADE_SUCCESS":
+        out_trade_no = params.get("out_trade_no", "")
+        trade_no = params.get("trade_no", "")
+        if fulfill_order_idempotent(db, out_trade_no, trade_no=trade_no):
+            return PlainTextResponse("success")
+    return PlainTextResponse("fail", status_code=400)
+
+
+@app.post("/api/pay/notify/xunhu")
+async def xunhu_notify(request: Request, db: Session = Depends(get_db)):
+    form = await request.form()
+    params = {k: str(v) for k, v in form.items()}
+
+    if not verify_xunhu_callback(params):
+        return PlainTextResponse("fail", status_code=400)
+
+    if params.get("status") == "OD":
+        order_no = params.get("trade_order_id", "")
+        trade_no = params.get("transaction_id", "")
+        if fulfill_order_idempotent(db, order_no, trade_no=trade_no):
+            return PlainTextResponse("success")
+    return PlainTextResponse("fail", status_code=400)
+
+
+# -------------------- 管理员接口 --------------------
+
+@app.post("/api/admin/set_tier", dependencies=[Depends(verify_admin)])
+def admin_set_tier(req: SetTierRequest, db: Session = Depends(get_db)):
+    if req.tier not in TIER_POLICIES:
+        raise HTTPException(status_code=400, detail=f"Unknown tier: {req.tier}")
+    user = get_or_create_user(db, req.user_id)
+    policy = get_tier_policy(req.tier)
+    user.tier = req.tier
+    user.tier_expires_at = (
+        datetime.now(timezone.utc) + timedelta(days=req.days) if req.tier != "free" else None
+    )
+    if req.grant_monthly_tokens:
+        user.token_balance = max(0, user.token_balance) + policy.monthly_tokens
+    db.commit()
+    quota_engine.sync_balance(user.user_id, user.token_balance)
+    return {"ok": True, "user_id": user.user_id, "tier": user.tier, "token_balance": user.token_balance}
+
+
+@app.post("/api/admin/topup", dependencies=[Depends(verify_admin)])
+def admin_topup(req: TopupRequest, db: Session = Depends(get_db)):
+    user = get_or_create_user(db, req.user_id)
+    user.token_balance += req.tokens
+    db.commit()
+    quota_engine.sync_balance(user.user_id, user.token_balance)
+    return {"ok": True, "user_id": user.user_id, "token_balance": user.token_balance}

@@ -1,0 +1,177 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>DeepTutor 会员与额度中心</title>
+  <style>
+    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #f6f7fb; color: #1f2937; margin: 0; padding: 28px 16px; }
+    .container { max-width: 920px; margin: 0 auto; }
+    .card { background: #fff; border-radius: 12px; padding: 24px; box-shadow: 0 2px 12px rgba(0,0,0,0.06); margin-bottom: 20px; }
+    h1 { margin: 0 0 8px 0; font-size: 22px; }
+    h2 { margin: 0 0 14px 0; font-size: 16px; }
+    .topbar { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px; }
+    .metrics { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 14px; margin-top: 16px; }
+    .metric { background: #f9fafb; border: 1px solid #e5e7eb; border-radius: 10px; padding: 14px; }
+    .metric .label { font-size: 12px; color: #6b7280; }
+    .metric .value { font-size: 20px; font-weight: 700; margin-top: 4px; }
+    .skus { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 16px; }
+    .sku { border: 1px solid #e5e7eb; border-radius: 12px; padding: 18px; display: flex; flex-direction: column; justify-content: space-between; }
+    .sku .price { font-size: 24px; font-weight: 800; color: #2563eb; margin: 10px 0; }
+    .sku .desc { font-size: 13px; color: #4b5563; line-height: 1.5; min-height: 40px; }
+    button { padding: 10px 16px; border: none; border-radius: 8px; background: #2563eb; color: #fff; font-weight: 600; cursor: pointer; }
+    button:hover { background: #1d4ed8; }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th, td { text-align: left; padding: 10px 8px; border-bottom: 1px solid #e5e7eb; }
+    th { color: #6b7280; font-weight: 600; }
+    .badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 12px; background: #dbeafe; color: #1e40af; }
+    .status-paid { color: #16a34a; font-weight: 600; }
+    .status-pending { color: #d97706; }
+    .fallback-box { display: none; margin-top: 12px; gap: 8px; }
+    .fallback-box input { padding: 8px 10px; border: 1px solid #d1d5db; border-radius: 8px; width: 220px; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <div class="card">
+      <div class="topbar">
+        <div>
+          <h1>DeepTutor 会员与 Token 额度中心</h1>
+          <div id="user-banner" style="font-size:13px;color:#6b7280;">正在识别 DeepTutor 原生账号...</div>
+        </div>
+        <a href="/" style="color:#2563eb;text-decoration:none;font-size:14px;font-weight:600;">← 返回 DeepTutor</a>
+      </div>
+      <div id="fallback-box" class="fallback-box">
+        <input id="manual-uid" placeholder="未检测到登录态，可输入测试 user_id" value="anonymous" />
+        <button onclick="loadQuota(document.getElementById('manual-uid').value)">手动查询</button>
+      </div>
+      <div id="summary" class="metrics"></div>
+    </div>
+
+    <div class="card">
+      <h2>会员升级与 Token 加油包</h2>
+      <div id="sku-list" class="skus"></div>
+    </div>
+
+    <div class="card">
+      <h2>最近充值订单</h2>
+      <table>
+        <thead><tr><th>订单号</th><th>商品</th><th>金额</th><th>状态</th><th>时间</th></tr></thead>
+        <tbody id="orders"></tbody>
+      </table>
+    </div>
+
+    <div class="card">
+      <h2>最近 20 条真实 Token 消费流水</h2>
+      <table>
+        <thead><tr><th>时间</th><th>模型</th><th>输入 Token</th><th>输出 Token</th><th>折算扣费</th></tr></thead>
+        <tbody id="ledger"></tbody>
+      </table>
+    </div>
+  </div>
+  <script>
+    let currentUserId = null;
+
+    function findNativeJwt() {
+      const keys = ["deeptutor_token", "access_token", "auth_token", "token", "pocketbase_auth", "pb_auth"];
+      for (const key of keys) {
+        const raw = localStorage.getItem(key);
+        if (!raw) continue;
+        if (raw.startsWith("{")) {
+          try {
+            const obj = JSON.parse(raw);
+            if (obj && obj.token && obj.token.split(".").length === 3) return obj.token;
+          } catch (e) {}
+        } else if (raw.split(".").length === 3) {
+          return raw;
+        }
+      }
+      return null;
+    }
+
+    function authHeaders() {
+      const h = {};
+      const jwt = findNativeJwt();
+      if (jwt) h["Authorization"] = "Bearer " + jwt;
+      return h;
+    }
+
+    async function loadQuota(manualUid) {
+      const url = manualUid ? ("/api/vip/me?user_id=" + encodeURIComponent(manualUid)) : "/api/vip/me";
+      const res = await fetch(url, { credentials: "include", headers: authHeaders() });
+      const data = await res.json();
+
+      if (!data.authenticated) {
+        document.getElementById("user-banner").textContent = "未检测到 DeepTutor 登录态，请先在首页登录原生账号（或下方手动输入测试 ID）。";
+        document.getElementById("fallback-box").style.display = "flex";
+        return;
+      }
+
+      currentUserId = data.user_id;
+      document.getElementById("fallback-box").style.display = "none";
+      const expText = data.tier_expires_at ? (" | 会员到期：" + new Date(data.tier_expires_at).toLocaleDateString()) : "";
+      document.getElementById("user-banner").textContent = "当前账号：" + data.user_id + expText;
+
+      document.getElementById("summary").innerHTML = `
+        <div class="metric"><div class="label">当前等级</div><div class="value"><span class="badge">${data.tier_display}</span></div></div>
+        <div class="metric"><div class="label">剩余 Token 余额</div><div class="value">${data.token_balance.toLocaleString()}</div></div>
+        <div class="metric"><div class="label">累计消耗</div><div class="value">${data.total_used_tokens.toLocaleString()}</div></div>
+        <div class="metric"><div class="label">最大并发</div><div class="value">${data.max_concurrency}</div></div>
+      `;
+
+      document.getElementById("orders").innerHTML = (data.recent_orders || []).map(o => `
+        <tr>
+          <td>${o.order_no}</td>
+          <td>${o.title}</td>
+          <td>¥${o.amount_yuan}</td>
+          <td class="status-${o.status}">${o.status === "paid" ? "已支付" : "待支付"}</td>
+          <td>${new Date(o.created_at).toLocaleString()}</td>
+        </tr>
+      `).join("") || '<tr><td colspan="5" style="color:#9ca3af;">暂无订单</td></tr>';
+
+      document.getElementById("ledger").innerHTML = (data.recent_usage || []).map(r => `
+        <tr>
+          <td>${new Date(r.created_at).toLocaleString()}</td>
+          <td>${r.model}</td>
+          <td>${r.prompt_tokens}</td>
+          <td>${r.completion_tokens}</td>
+          <td>-${r.weighted_tokens}</td>
+        </tr>
+      `).join("") || '<tr><td colspan="5" style="color:#9ca3af;">暂无消费记录</td></tr>';
+    }
+
+    async function loadSkus() {
+      const res = await fetch("/api/vip/skus");
+      const data = await res.json();
+      document.getElementById("sku-list").innerHTML = (data.skus || []).map(s => `
+        <div class="sku">
+          <div>
+            <div style="font-weight:700;font-size:16px;">${s.title}</div>
+            <div class="price">¥${s.price_yuan}</div>
+            <div class="desc">${s.description}</div>
+          </div>
+          <button style="margin-top:14px;" onclick="buySku('${s.sku_id}')">立即购买</button>
+        </div>
+      `).join("");
+    }
+
+    async function buySku(skuId) {
+      const res = await fetch("/api/pay/create", {
+        method: "POST",
+        credentials: "include",
+        headers: Object.assign({ "Content-Type": "application/json" }, authHeaders()),
+        body: JSON.stringify({ sku_id: skuId, user_id: currentUserId }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        alert(data.detail || "下单失败");
+        return;
+      }
+      window.location.href = data.pay_url;
+    }
+
+    loadQuota();
+    loadSkus();
+  </script>
+</body>
+</html>

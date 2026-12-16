@@ -1,0 +1,28 @@
+{$SITE_ADDRESS::80} {
+    # 独立会员中心、悬浮球脚本、支付回调与管理员接口
+    handle /vip* {
+        reverse_proxy billing-service:8090
+    }
+    handle /api/vip/* {
+        reverse_proxy billing-service:8090
+    }
+    handle /api/pay/* {
+        reverse_proxy billing-service:8090
+    }
+    handle /api/admin/* {
+        reverse_proxy billing-service:8090
+    }
+
+    # DeepTutor 原生后端 API 与 WebSocket（直连不经 HTML 注入层，零性能损耗）
+    handle /api/* {
+        reverse_proxy deeptutor:8001
+    }
+    handle /ws* {
+        reverse_proxy deeptutor:8001
+    }
+
+    # DeepTutor 原生前端页面（经由轻量 Nginx 注入右下角额度悬浮球）
+    handle {
+        reverse_proxy frontend-injector:80
+    }
+}
