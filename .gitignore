@@ -7,3 +7,6 @@ node_modules/
 .DS_Store
 
 .workbuddy/
+.pytest_cache/
+.coverage
+htmlcov/

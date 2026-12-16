@@ -21,3 +21,23 @@
 3. 打开 DeepTutor 首页并登录原生账号，确认右下角出现黑色圆角悬浮球并显示当前等级与余额。
 4. 点击悬浮球进入 `/vip`，选择任意套餐点击“立即购买” → 在模拟收银台点击“模拟支付成功”，返回 `/vip` 即可看到余额与会员等级实时到账。
 5. 正式上线收款时，在 `.env` 将 `PAYMENT_PROVIDER` 改为 `epay` 或 `xunhu`（并关闭 `ALLOW_MOCK_PAYMENTS=false`），填入真实商户参数与公网 `PUBLIC_BASE_URL`；此时 mock 收银台/回调接口一律返回 404，`/api/admin/*` 仅允许内网来源访问。
+
+## 自动化测试与 CI
+
+本地运行（Hermetic 测试，不依赖真实 Redis / 网关 / Docker，使用内置测试桩）：
+
+```bash
+pip install -r billing-service/requirements.txt pytest
+pytest -q
+```
+
+测试覆盖（`tests/`）：
+
+- `test_identity.py`：JWT 验签/篡改/算法/过期、内部签名身份头、伪造 Header/query/Cookie 拒绝、`/api/vip/me` 未认证最小响应、`/api/pay/create` 身份校验、`/vip` 调试框移除
+- `test_config_guard.py`：占位/空/短密钥拒绝、provider 规则、mock 隔离、`verify_internal`/`verify_admin` fail-close、管理员 CIDR、compose `:?` 守卫与 Caddy 内网限制
+- `test_ledger.py`：余额原子扣减与下限钳制、`request_id` 顺序/并发幂等、唯一索引、并发履约只发卡一次
+- `test_lease.py`：ZSET 租约并发上限、过期清理、归属校验释放与续期、`/internal/check|deduct|release_slot|refresh_slot`
+- `test_payment_callbacks.py`：易支付/虎皮椒/模拟支付回调验签、金额/商户号/通道绑定、已支付订单篡改拒绝、GET/POST 与响应体口径
+- `test_stream_retry.py`：流式缺 usage 估算、多来源 usage 提取、扣费失败重试/死信、lease 透传
+
+CI：`.github/workflows/ci.yml` 在 push / PR 到 `main` 时使用 Python 3.12 安装依赖、执行编译检查和 `pytest -q`。
