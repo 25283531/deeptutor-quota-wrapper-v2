@@ -5,6 +5,7 @@
 import hmac
 import uuid
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal, InvalidOperation
 from html import escape as html_escape
 from pathlib import Path
 from typing import Optional
@@ -23,10 +24,12 @@ from .auth_utils import (
 )
 from .config import (
     ADMIN_API_KEY,
+    EPAY_PID,
     INTERNAL_API_SECRET,
     PAYMENT_PROVIDER,
     PRODUCT_SKUS,
     TIER_POLICIES,
+    XUNHU_APPID,
     calc_weighted_tokens,
     get_tier_policy,
     is_admin_ip_allowed,
@@ -80,6 +83,46 @@ def verify_admin(request: Request, x_admin_key: Optional[str] = Header(default=N
 def _ensure_mock_allowed():
     if not mock_payments_allowed():
         raise HTTPException(status_code=404, detail="Not Found")
+
+
+def validate_callback_order(
+    db: Session,
+    order_no: str,
+    provider: str,
+    amount_value=None,
+    merchant_id=None,
+    expected_merchant_id=None,
+) -> bool:
+    """支付回调要素绑定校验（必须在幂等履约/已支付判定之前执行）。
+
+    - 订单必须存在，且 order.provider 与当前回调通道一致
+    - 金额（元）必须与订单 amount_fen 完全一致（Decimal 精确比较）
+    - 商户号（pid/appid）必须与当前配置一致
+    """
+    order_no = (order_no or "").strip()
+    if not order_no:
+        return False
+    order = db.query(PaymentOrder).filter(PaymentOrder.order_no == order_no).first()
+    if not order:
+        return False
+    if order.provider != provider:
+        return False
+    if expected_merchant_id is not None:
+        if not str(expected_merchant_id).strip():
+            return False
+        if str(merchant_id or "").strip() != str(expected_merchant_id).strip():
+            return False
+    if amount_value is not None:
+        try:
+            paid_yuan = Decimal(str(amount_value).strip())
+        except (InvalidOperation, ValueError):
+            return False
+        if not paid_yuan.is_finite():
+            return False
+        expected_yuan = Decimal(int(order.amount_fen)) / Decimal(100)
+        if paid_yuan != expected_yuan:
+            return False
+    return True
 
 
 def require_signed_identity(request: Request, user_id: str) -> str:
@@ -485,6 +528,8 @@ async def create_order(req: CreateOrderRequest, request: Request, db: Session = 
     try:
         pay_info = await create_payment_url(order_no, sku.title, sku.price_fen)
     except Exception as exc:
+        order.status = "failed"
+        db.commit()
         raise HTTPException(status_code=500, detail=str(exc))
 
     return {"order_no": order_no, **pay_info}
@@ -523,9 +568,11 @@ async def mock_notify(request: Request, db: Session = Depends(get_db)):
     _ensure_mock_allowed()
     form = await request.form()
     order_no = str(form.get("order_no", ""))
+    if not validate_callback_order(db, order_no, "mock"):
+        return PlainTextResponse("fail", status_code=400)
     ok = fulfill_order_idempotent(db, order_no, trade_no=f"MOCK-{uuid.uuid4().hex[:8]}")
     if not ok:
-        raise HTTPException(status_code=404, detail="订单履约失败")
+        return PlainTextResponse("fail", status_code=400)
     return HTMLResponse(
         '<script>alert("模拟支付成功！额度已实时到账"); location.href="/vip";</script>'
     )
@@ -540,12 +587,24 @@ async def epay_notify(request: Request, db: Session = Depends(get_db)):
 
     if not verify_epay_callback(params):
         return PlainTextResponse("fail", status_code=400)
+    if params.get("trade_status") != "TRADE_SUCCESS":
+        return PlainTextResponse("fail", status_code=400)
 
-    if params.get("trade_status") == "TRADE_SUCCESS":
-        out_trade_no = params.get("out_trade_no", "")
-        trade_no = params.get("trade_no", "")
-        if fulfill_order_idempotent(db, out_trade_no, trade_no=trade_no):
-            return PlainTextResponse("success")
+    out_trade_no = str(params.get("out_trade_no", ""))
+    # 先完成金额/商户号/通道校验，再做幂等履约（已 paid 订单同样必须校验通过）
+    if not validate_callback_order(
+        db,
+        out_trade_no,
+        "epay",
+        amount_value=params.get("money"),
+        merchant_id=params.get("pid"),
+        expected_merchant_id=EPAY_PID,
+    ):
+        return PlainTextResponse("fail", status_code=400)
+
+    trade_no = str(params.get("trade_no", ""))
+    if fulfill_order_idempotent(db, out_trade_no, trade_no=trade_no):
+        return PlainTextResponse("success")
     return PlainTextResponse("fail", status_code=400)
 
 
@@ -556,12 +615,23 @@ async def xunhu_notify(request: Request, db: Session = Depends(get_db)):
 
     if not verify_xunhu_callback(params):
         return PlainTextResponse("fail", status_code=400)
+    if params.get("status") != "OD":
+        return PlainTextResponse("fail", status_code=400)
 
-    if params.get("status") == "OD":
-        order_no = params.get("trade_order_id", "")
-        trade_no = params.get("transaction_id", "")
-        if fulfill_order_idempotent(db, order_no, trade_no=trade_no):
-            return PlainTextResponse("success")
+    order_no = str(params.get("trade_order_id", ""))
+    if not validate_callback_order(
+        db,
+        order_no,
+        "xunhu",
+        amount_value=params.get("total_fee"),
+        merchant_id=params.get("appid"),
+        expected_merchant_id=XUNHU_APPID,
+    ):
+        return PlainTextResponse("fail", status_code=400)
+
+    trade_no = str(params.get("transaction_id", ""))
+    if fulfill_order_idempotent(db, order_no, trade_no=trade_no):
+        return PlainTextResponse("success")
     return PlainTextResponse("fail", status_code=400)
 
 

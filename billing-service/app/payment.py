@@ -3,6 +3,7 @@
 """
 
 import hashlib
+import hmac
 import time
 import uuid
 from urllib.parse import urlencode
@@ -38,10 +39,11 @@ def sign_epay(params: dict, key: str) -> str:
 
 
 def verify_epay_callback(params: dict) -> bool:
-    sign = params.get("sign", "")
+    sign = str(params.get("sign", "") or "")
     if not sign or not EPAY_KEY:
         return False
-    return sign_epay(params, EPAY_KEY).lower() == sign.lower()
+    expected = sign_epay(params, EPAY_KEY).lower()
+    return hmac.compare_digest(expected, sign.strip().lower())
 
 
 def sign_xunhu(params: dict, appsecret: str) -> str:
@@ -56,10 +58,11 @@ def sign_xunhu(params: dict, appsecret: str) -> str:
 
 
 def verify_xunhu_callback(params: dict) -> bool:
-    received = params.get("hash", "")
+    received = str(params.get("hash", "") or "")
     if not received or not XUNHU_APPSECRET:
         return False
-    return sign_xunhu(params, XUNHU_APPSECRET).lower() == received.lower()
+    expected = sign_xunhu(params, XUNHU_APPSECRET).lower()
+    return hmac.compare_digest(expected, received.strip().lower())
 
 
 async def create_payment_url(order_no: str, title: str, amount_fen: int) -> dict:
