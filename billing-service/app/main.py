@@ -127,7 +127,7 @@ def get_or_create_user(db: Session, user_id: str) -> UserQuota:
 
 
 def fulfill_order_idempotent(db: Session, order_no: str, trade_no: str = "") -> bool:
-    """幂等履约：确保同一笔订单无论支付网关回调多少次，只发一次额度/会员。"""
+    """幂等履约：用条件 UPDATE 原子认领订单，并发/重复回调只会发放一次。"""
     order = db.query(PaymentOrder).filter(PaymentOrder.order_no == order_no).first()
     if not order:
         return False
@@ -143,35 +143,52 @@ def fulfill_order_idempotent(db: Session, order_no: str, trade_no: str = "") -> 
     user = get_or_create_user(db, order.user_id)
     now = datetime.now(timezone.utc)
 
-    # 1. 原子叠加 Token 额度（不依赖进程内读改写）
-    db.execute(
-        update(UserQuota)
-        .where(UserQuota.user_id == user.user_id)
+    # 原子认领：只有把 pending 成功改成 paid 的那次回调才执行发卡
+    claimed = db.execute(
+        update(PaymentOrder)
+        .where(PaymentOrder.order_no == order_no, PaymentOrder.status == "pending")
         .values(
-            token_balance=case(
-                (UserQuota.token_balance >= 0, UserQuota.token_balance + sku.grant_tokens),
-                else_=sku.grant_tokens,
-            )
+            status="paid",
+            trade_no=trade_no or order.trade_no,
+            paid_at=now,
         )
         .execution_options(synchronize_session=False)
     )
+    if claimed.rowcount != 1:
+        db.rollback()
+        current = db.query(PaymentOrder).filter(PaymentOrder.order_no == order_no).first()
+        return bool(current and current.status == "paid")
 
-    # 2. 如有会员等级权益，更新等级与有效期（续费支持顺延）
-    if sku.upgrade_tier and sku.tier_days > 0:
-        base_time = now
-        if user.tier == sku.upgrade_tier and user.tier_expires_at:
-            exp = user.tier_expires_at
-            if exp.tzinfo is None:
-                exp = exp.replace(tzinfo=timezone.utc)
-            if exp > now:
-                base_time = exp
-        user.tier = sku.upgrade_tier
-        user.tier_expires_at = base_time + timedelta(days=sku.tier_days)
+    try:
+        # 1. 原子叠加 Token 额度（不依赖进程内读改写）
+        db.execute(
+            update(UserQuota)
+            .where(UserQuota.user_id == user.user_id)
+            .values(
+                token_balance=case(
+                    (UserQuota.token_balance >= 0, UserQuota.token_balance + sku.grant_tokens),
+                    else_=sku.grant_tokens,
+                )
+            )
+            .execution_options(synchronize_session=False)
+        )
 
-    order.status = "paid"
-    order.trade_no = trade_no or order.trade_no
-    order.paid_at = now
-    db.commit()
+        # 2. 如有会员等级权益，更新等级与有效期（续费支持顺延）
+        if sku.upgrade_tier and sku.tier_days > 0:
+            base_time = now
+            if user.tier == sku.upgrade_tier and user.tier_expires_at:
+                exp = user.tier_expires_at
+                if exp.tzinfo is None:
+                    exp = exp.replace(tzinfo=timezone.utc)
+                if exp > now:
+                    base_time = exp
+            user.tier = sku.upgrade_tier
+            user.tier_expires_at = base_time + timedelta(days=sku.tier_days)
+        db.commit()
+    except Exception:
+        # 回滚后订单回到 pending，网关重试可再次履约
+        db.rollback()
+        return False
     return True
 
 
@@ -254,31 +271,69 @@ def internal_deduct(req: DeductRequest, request: Request, db: Session = Depends(
     total = req.total_tokens or (req.prompt_tokens + req.completion_tokens)
     weighted = calc_weighted_tokens(req.model, total)
 
-    # 余额唯一真相源为数据库：原子扣减并钳制下限为 0，绝不整值回写覆盖并发更新
-    db.execute(
-        update(UserQuota)
-        .where(UserQuota.user_id == user.user_id)
-        .values(
-            token_balance=case(
-                (UserQuota.token_balance >= weighted, UserQuota.token_balance - weighted),
-                else_=0,
-            ),
-            total_used_tokens=UserQuota.total_used_tokens + weighted,
+    # 扣费幂等：同一 (user_id, request_id) 只入账一次，重复回调返回首次结果
+    if req.request_id:
+        existing = (
+            db.query(TokenLedger)
+            .filter(TokenLedger.user_id == user.user_id, TokenLedger.request_id == req.request_id)
+            .first()
         )
-        .execution_options(synchronize_session=False)
-    )
-    db.add(
-        TokenLedger(
-            user_id=user.user_id,
-            model=req.model,
-            prompt_tokens=req.prompt_tokens,
-            completion_tokens=req.completion_tokens,
-            total_tokens=total,
-            weighted_tokens=weighted,
-            request_id=req.request_id,
+        if existing:
+            quota_engine.release_slot_on_error(user.user_id)
+            return {
+                "ok": True,
+                "idempotent": True,
+                "weighted_deducted": existing.weighted_tokens,
+                "remaining_balance": int(user.token_balance),
+            }
+
+    try:
+        # 余额唯一真相源为数据库：原子扣减并钳制下限为 0，绝不整值回写覆盖并发更新
+        db.execute(
+            update(UserQuota)
+            .where(UserQuota.user_id == user.user_id)
+            .values(
+                token_balance=case(
+                    (UserQuota.token_balance >= weighted, UserQuota.token_balance - weighted),
+                    else_=0,
+                ),
+                total_used_tokens=UserQuota.total_used_tokens + weighted,
+            )
+            .execution_options(synchronize_session=False)
         )
-    )
-    db.commit()
+        db.add(
+            TokenLedger(
+                user_id=user.user_id,
+                model=req.model,
+                prompt_tokens=req.prompt_tokens,
+                completion_tokens=req.completion_tokens,
+                total_tokens=total,
+                weighted_tokens=weighted,
+                request_id=req.request_id,
+            )
+        )
+        db.commit()
+    except IntegrityError:
+        # 并发重复扣费：唯一索引冲突时回滚本次扣减与流水，返回幂等结果
+        db.rollback()
+        existing = None
+        if req.request_id:
+            existing = (
+                db.query(TokenLedger)
+                .filter(TokenLedger.user_id == req.user_id, TokenLedger.request_id == req.request_id)
+                .first()
+            )
+        if not existing:
+            raise
+        fresh = db.query(UserQuota).filter(UserQuota.user_id == req.user_id).first()
+        quota_engine.release_slot_on_error(user.user_id)
+        return {
+            "ok": True,
+            "idempotent": True,
+            "weighted_deducted": existing.weighted_tokens,
+            "remaining_balance": int(fresh.token_balance if fresh else 0),
+        }
+
     db.refresh(user)
     quota_engine.release_slot_on_error(user.user_id)
 

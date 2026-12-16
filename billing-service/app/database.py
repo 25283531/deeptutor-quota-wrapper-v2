@@ -1,7 +1,7 @@
 """独立业务数据库（会员余额、Token 消费流水、支付订单）。"""
 
 from datetime import datetime, timezone
-from sqlalchemy import Column, DateTime, Integer, String, create_engine, event
+from sqlalchemy import Column, DateTime, Index, Integer, String, create_engine, event, text
 from sqlalchemy.orm import declarative_base, sessionmaker
 
 from .config import DATABASE_URL
@@ -47,6 +47,10 @@ class UserQuota(Base):
 
 class TokenLedger(Base):
     __tablename__ = "token_ledgers"
+    __table_args__ = (
+        # 同一用户的同一 request_id 仅允许入账一次（NULL 不受限）
+        Index("uq_token_ledger_user_request", "user_id", "request_id", unique=True),
+    )
 
     id = Column(Integer, primary_key=True, autoincrement=True)
     user_id = Column(String(128), index=True, nullable=False)
@@ -78,3 +82,12 @@ class PaymentOrder(Base):
 
 def init_db():
     Base.metadata.create_all(bind=engine)
+    # 兼容 create_all 之前已存在的旧表：补建扣费幂等唯一索引
+    if DATABASE_URL.startswith("sqlite"):
+        with engine.begin() as conn:
+            conn.execute(
+                text(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS uq_token_ledger_user_request "
+                    "ON token_ledgers (user_id, request_id)"
+                )
+            )
