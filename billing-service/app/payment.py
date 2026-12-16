@@ -18,6 +18,7 @@ from .config import (
     XUNHU_API_URL,
     XUNHU_APPID,
     XUNHU_APPSECRET,
+    mock_payments_allowed,
 )
 
 
@@ -66,9 +67,11 @@ async def create_payment_url(order_no: str, title: str, amount_fen: int) -> dict
     money_yuan = f"{amount_fen / 100:.2f}"
 
     if PAYMENT_PROVIDER == "mock":
+        if not mock_payments_allowed():
+            raise ValueError("mock 支付未启用：需 ALLOW_MOCK_PAYMENTS=true 且 PUBLIC_BASE_URL 指向本机")
         return {
             "provider": "mock",
-            "pay_url": f"{PUBLIC_BASE_URL}/api/pay/mock_checkout?order_no={order_no}",
+            "pay_url": f"/api/pay/mock_checkout?order_no={order_no}",
         }
 
     if PAYMENT_PROVIDER == "epay":

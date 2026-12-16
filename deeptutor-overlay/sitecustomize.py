@@ -43,7 +43,7 @@ GUARD_PATH_PREFIXES = tuple(
     ).split(",")
     if p.strip()
 )
-ALLOW_ANONYMOUS = os.getenv("QUOTA_ALLOW_ANONYMOUS", "true").lower() == "true"
+ALLOW_ANONYMOUS = os.getenv("QUOTA_ALLOW_ANONYMOUS", "false").lower() == "true"
 ANONYMOUS_USER_ID = os.getenv("QUOTA_ANONYMOUS_USER_ID", "anonymous")
 
 _JWT_DIGESTS = {

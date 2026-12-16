@@ -2,8 +2,10 @@
 独立会员分级、悬浮球接口与支付回调服务 (Billing Service v2)
 """
 
+import hmac
 import uuid
 from datetime import datetime, timedelta, timezone
+from html import escape as html_escape
 from pathlib import Path
 from typing import Optional
 
@@ -25,7 +27,10 @@ from .config import (
     TIER_POLICIES,
     calc_weighted_tokens,
     get_tier_policy,
+    is_admin_ip_allowed,
     is_model_allowed,
+    mock_payments_allowed,
+    validate_runtime_config,
 )
 from .database import PaymentOrder, SessionLocal, TokenLedger, UserQuota, init_db
 from .payment import create_payment_url, verify_epay_callback, verify_xunhu_callback
@@ -37,6 +42,7 @@ STATIC_DIR = Path(__file__).parent / "static"
 
 @app.on_event("startup")
 def on_startup():
+    validate_runtime_config()
     init_db()
 
 
@@ -49,13 +55,29 @@ def get_db():
 
 
 def verify_internal(x_internal_secret: Optional[str] = Header(default=None)):
-    if INTERNAL_API_SECRET and x_internal_secret != INTERNAL_API_SECRET:
+    if (
+        not INTERNAL_API_SECRET
+        or not x_internal_secret
+        or not hmac.compare_digest(x_internal_secret, INTERNAL_API_SECRET)
+    ):
         raise HTTPException(status_code=403, detail="Invalid internal secret")
 
 
-def verify_admin(x_admin_key: Optional[str] = Header(default=None)):
-    if not ADMIN_API_KEY or x_admin_key != ADMIN_API_KEY:
+def verify_admin(request: Request, x_admin_key: Optional[str] = Header(default=None)):
+    if (
+        not ADMIN_API_KEY
+        or not x_admin_key
+        or not hmac.compare_digest(x_admin_key, ADMIN_API_KEY)
+    ):
         raise HTTPException(status_code=403, detail="Invalid admin key")
+    client_host = request.client.host if request.client else ""
+    if not is_admin_ip_allowed(client_host):
+        raise HTTPException(status_code=403, detail="Admin source not allowed")
+
+
+def _ensure_mock_allowed():
+    if not mock_payments_allowed():
+        raise HTTPException(status_code=404, detail="Not Found")
 
 
 def require_signed_identity(request: Request, user_id: str) -> str:
@@ -366,11 +388,15 @@ async def create_order(req: CreateOrderRequest, request: Request, db: Session = 
 
 @app.get("/api/pay/mock_checkout", response_class=HTMLResponse)
 def mock_checkout_page(order_no: str, db: Session = Depends(get_db)):
-    if PAYMENT_PROVIDER != "mock":
-        raise HTTPException(status_code=403, detail="Mock checkout is disabled")
+    _ensure_mock_allowed()
     order = db.query(PaymentOrder).filter(PaymentOrder.order_no == order_no).first()
     if not order:
         raise HTTPException(status_code=404, detail="Order not found")
+    if order.status == "paid":
+        raise HTTPException(status_code=400, detail="订单已支付，请勿重复打开收银台")
+    safe_order_no = html_escape(str(order.order_no))
+    safe_user_id = html_escape(str(order.user_id))
+    safe_title = html_escape(str(order.title))
     return f"""<!DOCTYPE html>
 <html lang="zh-CN"><head><meta charset="UTF-8"><title>模拟收银台</title>
 <style>body{{font-family:sans-serif;background:#f3f4f6;display:flex;justify-content:center;align-items:center;height:100vh;margin:0;}}
@@ -378,11 +404,11 @@ def mock_checkout_page(order_no: str, db: Session = Depends(get_db)):
 button{{background:#16a34a;color:#fff;border:none;padding:12px 24px;border-radius:8px;font-size:15px;cursor:pointer;margin-top:16px;width:100%;}}
 </style></head><body><div class="box">
 <h2>本地模拟支付收银台 (Mock)</h2>
-<p>订单号：{order.order_no}</p>
-<p>账号：{order.user_id}</p>
-<p>商品：{order.title}（¥{order.amount_fen/100:.2f}）</p>
+<p>订单号：{safe_order_no}</p>
+<p>账号：{safe_user_id}</p>
+<p>商品：{safe_title}（¥{order.amount_fen/100:.2f}）</p>
 <form method="post" action="/api/pay/notify/mock">
-  <input type="hidden" name="order_no" value="{order.order_no}" />
+  <input type="hidden" name="order_no" value="{safe_order_no}" />
   <button type="submit">模拟支付成功并立即回调发卡</button>
 </form>
 </div></body></html>"""
@@ -390,8 +416,7 @@ button{{background:#16a34a;color:#fff;border:none;padding:12px 24px;border-radiu
 
 @app.post("/api/pay/notify/mock")
 async def mock_notify(request: Request, db: Session = Depends(get_db)):
-    if PAYMENT_PROVIDER != "mock":
-        raise HTTPException(status_code=403, detail="Mock notify is disabled")
+    _ensure_mock_allowed()
     form = await request.form()
     order_no = str(form.get("order_no", ""))
     ok = fulfill_order_idempotent(db, order_no, trade_no=f"MOCK-{uuid.uuid4().hex[:8]}")

@@ -16,8 +16,8 @@
 
 ## 快速联调与验证
 
-1. 复制 `.env.example` 为 `.env`，填入上游 LLM API Key，并将 `DEEPTUTOR_JWT_SECRET` 设为与 DeepTutor 原生 JWT 签发密钥一致的强随机值（`PAYMENT_PROVIDER` 默认为 `mock`）。
+1. 复制 `.env.example` 为 `.env`，用 `openssl rand -hex 32` 为 `INTERNAL_API_SECRET`、`ADMIN_API_KEY`、`DEEPTUTOR_JWT_SECRET`、`LITELLM_MASTER_KEY`、`UPSTREAM_OPENAI_API_KEY`、`EPAY_KEY`、`XUNHU_APPID`、`XUNHU_APPSECRET` 生成不少于 24 字符的强随机值（`DEEPTUTOR_JWT_SECRET` 须与 DeepTutor 原生 JWT 签发密钥一致），并将 `EPAY_API_URL` 从示例域名 `pay.example.com` 改为真实网关地址；任何空值或 `change-me-*` / `your-*` / `sk-your-*` / `sk-deeptutor-local-proxy-key` 占位值都会导致 `billing-service` 启动失败。本地联调保持 `PAYMENT_PROVIDER=mock` + `ALLOW_MOCK_PAYMENTS=true` + `PUBLIC_BASE_URL=http://localhost`。
 2. 启动服务：`docker compose up -d --build`
 3. 打开 DeepTutor 首页并登录原生账号，确认右下角出现黑色圆角悬浮球并显示当前等级与余额。
 4. 点击悬浮球进入 `/vip`，选择任意套餐点击“立即购买” → 在模拟收银台点击“模拟支付成功”，返回 `/vip` 即可看到余额与会员等级实时到账。
-5. 正式上线收款时，只需在 `.env` 将 `PAYMENT_PROVIDER` 改为 `epay` 或 `xunhu`，填入商户参数与公网 `PUBLIC_BASE_URL` 即可。
+5. 正式上线收款时，在 `.env` 将 `PAYMENT_PROVIDER` 改为 `epay` 或 `xunhu`（并关闭 `ALLOW_MOCK_PAYMENTS=false`），填入真实商户参数与公网 `PUBLIC_BASE_URL`；此时 mock 收银台/回调接口一律返回 404，`/api/admin/*` 仅允许内网来源访问。

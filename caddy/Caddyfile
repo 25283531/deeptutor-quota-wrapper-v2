@@ -10,7 +10,12 @@
         reverse_proxy billing-service:8090
     }
     handle /api/admin/* {
-        reverse_proxy billing-service:8090
+        # 管理接口仅允许本机/内网来源访问，其余来源直接 403
+        @admin_internal remote_ip private_ranges
+        handle @admin_internal {
+            reverse_proxy billing-service:8090
+        }
+        respond 403
     }
 
     # DeepTutor 原生后端 API 与 WebSocket（直连不经 HTML 注入层，零性能损耗）
