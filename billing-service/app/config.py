@@ -102,6 +102,8 @@ DEEPTUTOR_JWT_SECRET = os.getenv("DEEPTUTOR_JWT_SECRET", "").strip()
 DEEPTUTOR_JWT_ALG = os.getenv("DEEPTUTOR_JWT_ALG", "HS256").strip().upper()
 # 服务间签名身份令牌（X-DT-Internal-Identity）有效期（秒）
 IDENTITY_TOKEN_TTL_SECONDS = int(os.getenv("IDENTITY_TOKEN_TTL", "60") or "60")
+# 并发槽位租约有效期（秒），超长流式请求可在到期前调用 /internal/refresh_slot 续期
+LEASE_TTL_SECONDS = int(os.getenv("LEASE_TTL_SECONDS", "300") or "300")
 
 # 上游 / LiteLLM 密钥（用于启动配置守卫，不在本服务业务逻辑中使用）
 LITELLM_MASTER_KEY = os.getenv("LITELLM_MASTER_KEY", "").strip()
@@ -220,6 +222,9 @@ def validate_runtime_config() -> None:
             errors.append("非 mock 支付要求 PUBLIC_BASE_URL 为可公网访问的 http(s) 地址")
         if PAYMENT_PROVIDER == "epay" and not EPAY_PID:
             errors.append("epay 支付需要配置 EPAY_PID")
+
+    if LEASE_TTL_SECONDS < 30:
+        errors.append("LEASE_TTL_SECONDS 必须不少于 30 秒")
 
     if errors:
         raise RuntimeError("启动配置校验失败:\n" + "\n".join(f" - {e}" for e in errors))

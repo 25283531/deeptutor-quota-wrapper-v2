@@ -107,20 +107,27 @@ def _extract_user_id(data: dict) -> str:
 
 
 class DeepTutorQuotaCallback(CustomLogger):
-    def _resolve_event_user_id(self, kwargs: dict) -> str:
+    @staticmethod
+    def _resolve_event_context(kwargs: dict):
+        """返回 (user_id, lease_id)。lease_id 来自 pre_call 写入的 metadata。"""
         params = kwargs.get("litellm_params") or {}
         uid = ""
+        lease_id = ""
         if isinstance(params, dict):
             meta = params.get("metadata") or {}
             if isinstance(meta, dict):
                 uid = meta.get("dt_user_id") or ""
-        if not uid:
+                lease_id = meta.get("dt_lease_id") or lease_id
+        if not uid or not lease_id:
             top_meta = kwargs.get("metadata") or {}
             if isinstance(top_meta, dict):
-                uid = top_meta.get("dt_user_id") or ""
+                if not uid:
+                    uid = top_meta.get("dt_user_id") or ""
+                if not lease_id:
+                    lease_id = top_meta.get("dt_lease_id") or ""
         if not uid:
             uid = _extract_user_id(kwargs)
-        return str(uid).strip() if uid else ""
+        return (str(uid).strip() if uid else "", str(lease_id).strip() if lease_id else "")
 
     async def async_pre_call_hook(self, user_api_key_dict, cache, data, call_type):
         if not INTERNAL_API_SECRET:
@@ -129,11 +136,12 @@ class DeepTutorQuotaCallback(CustomLogger):
         if not user_id:
             raise HTTPException(status_code=401, detail="Missing or invalid internal identity")
         model = data.get("model", "")
+        lease_id = uuid.uuid4().hex
 
         async with httpx.AsyncClient(timeout=5.0) as client:
             resp = await client.post(
                 f"{BILLING_SERVICE_URL}/internal/check",
-                json={"user_id": user_id, "model": model, "acquire_slot": True},
+                json={"user_id": user_id, "model": model, "acquire_slot": True, "lease_id": lease_id},
                 headers=_identity_headers(user_id),
             )
             if resp.status_code != 200:
@@ -142,11 +150,14 @@ class DeepTutorQuotaCallback(CustomLogger):
             if not result.get("allowed"):
                 raise HTTPException(status_code=402, detail=result.get("reason", "Quota exceeded"))
 
-        data.setdefault("metadata", {})["dt_user_id"] = user_id
+        granted_lease = str(result.get("lease_id") or lease_id)
+        metadata = data.setdefault("metadata", {})
+        metadata["dt_user_id"] = user_id
+        metadata["dt_lease_id"] = granted_lease
         return data
 
     async def async_log_success_event(self, kwargs, response_obj, start_time, end_time):
-        user_id = self._resolve_event_user_id(kwargs)
+        user_id, lease_id = self._resolve_event_context(kwargs)
         if not user_id:
             logger.warning("LiteLLM success event missing verified user identity; skip deduct")
             return
@@ -175,6 +186,7 @@ class DeepTutorQuotaCallback(CustomLogger):
                         "completion_tokens": completion_tokens,
                         "total_tokens": total_tokens,
                         "request_id": getattr(response_obj, "id", None),
+                        "lease_id": lease_id or None,
                     },
                     headers=_identity_headers(user_id),
                 )
@@ -189,7 +201,7 @@ class DeepTutorQuotaCallback(CustomLogger):
             logger.error("billing deduct request failed user=%s error=%s", user_id, exc)
 
     async def async_log_failure_event(self, kwargs, response_obj, start_time, end_time):
-        user_id = self._resolve_event_user_id(kwargs)
+        user_id, lease_id = self._resolve_event_context(kwargs)
         if not user_id:
             logger.warning("LiteLLM failure event missing verified user identity; skip release")
             return
@@ -198,7 +210,7 @@ class DeepTutorQuotaCallback(CustomLogger):
             async with httpx.AsyncClient(timeout=5.0) as client:
                 await client.post(
                     f"{BILLING_SERVICE_URL}/internal/release_slot",
-                    json={"user_id": user_id},
+                    json={"user_id": user_id, "lease_id": lease_id or None},
                     headers=_identity_headers(user_id),
                 )
         except Exception as exc:

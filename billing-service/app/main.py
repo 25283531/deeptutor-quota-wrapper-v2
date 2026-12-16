@@ -198,6 +198,8 @@ class CheckRequest(BaseModel):
     user_id: str
     model: Optional[str] = None
     acquire_slot: bool = False
+    lease_id: Optional[str] = None
+    request_id: Optional[str] = None  # 兼容别名，等同于 lease_id
 
 
 class DeductRequest(BaseModel):
@@ -207,10 +209,13 @@ class DeductRequest(BaseModel):
     completion_tokens: int = Field(ge=0, default=0)
     total_tokens: int = Field(ge=0, default=0)
     request_id: Optional[str] = None
+    lease_id: Optional[str] = None
 
 
 class ReleaseSlotRequest(BaseModel):
     user_id: str
+    lease_id: Optional[str] = None
+    request_id: Optional[str] = None  # 兼容别名，等同于 lease_id
 
 
 class CreateOrderRequest(BaseModel):
@@ -247,11 +252,13 @@ def internal_check(req: CheckRequest, request: Request, db: Session = Depends(ge
             "reason": f"当前等级 [{policy.display_name}] 不支持模型 {req.model}，请前往 /vip 升级会员",
         }
 
-    allowed, bal, code = quota_engine.check_and_acquire(
+    lease_id = req.lease_id or req.request_id
+    allowed, bal, code, granted_lease = quota_engine.check(
         user_id=user.user_id,
         db_balance=int(user.token_balance or 0),
         max_conc=policy.max_concurrency,
         acquire_slot=req.acquire_slot,
+        lease_id=lease_id,
     )
     if not allowed:
         msg = (
@@ -261,7 +268,10 @@ def internal_check(req: CheckRequest, request: Request, db: Session = Depends(ge
         )
         return {"allowed": False, "tier": user.tier, "balance": bal, "reason": msg}
 
-    return {"allowed": True, "tier": user.tier, "balance": bal, "reason": "OK"}
+    result = {"allowed": True, "tier": user.tier, "balance": bal, "reason": "OK"}
+    if granted_lease:
+        result["lease_id"] = granted_lease
+    return result
 
 
 @app.post("/internal/deduct", dependencies=[Depends(verify_internal)])
@@ -279,7 +289,8 @@ def internal_deduct(req: DeductRequest, request: Request, db: Session = Depends(
             .first()
         )
         if existing:
-            quota_engine.release_slot_on_error(user.user_id)
+            if req.lease_id:
+                quota_engine.release_lease(user.user_id, req.lease_id)
             return {
                 "ok": True,
                 "idempotent": True,
@@ -326,7 +337,8 @@ def internal_deduct(req: DeductRequest, request: Request, db: Session = Depends(
         if not existing:
             raise
         fresh = db.query(UserQuota).filter(UserQuota.user_id == req.user_id).first()
-        quota_engine.release_slot_on_error(user.user_id)
+        if req.lease_id:
+            quota_engine.release_lease(user.user_id, req.lease_id)
         return {
             "ok": True,
             "idempotent": True,
@@ -335,7 +347,8 @@ def internal_deduct(req: DeductRequest, request: Request, db: Session = Depends(
         }
 
     db.refresh(user)
-    quota_engine.release_slot_on_error(user.user_id)
+    if req.lease_id:
+        quota_engine.release_lease(user.user_id, req.lease_id)
 
     return {"ok": True, "weighted_deducted": weighted, "remaining_balance": int(user.token_balance)}
 
@@ -343,8 +356,17 @@ def internal_deduct(req: DeductRequest, request: Request, db: Session = Depends(
 @app.post("/internal/release_slot", dependencies=[Depends(verify_internal)])
 def internal_release_slot(req: ReleaseSlotRequest, request: Request):
     require_signed_identity(request, req.user_id)
-    quota_engine.release_slot_on_error(req.user_id)
-    return {"ok": True}
+    lease_id = req.lease_id or req.request_id
+    released = quota_engine.release_lease(req.user_id, lease_id) if lease_id else False
+    return {"ok": True, "released": released}
+
+
+@app.post("/internal/refresh_slot", dependencies=[Depends(verify_internal)])
+def internal_refresh_slot(req: ReleaseSlotRequest, request: Request):
+    require_signed_identity(request, req.user_id)
+    lease_id = req.lease_id or req.request_id
+    refreshed = quota_engine.refresh_lease(req.user_id, lease_id) if lease_id else False
+    return {"ok": True, "refreshed": refreshed}
 
 
 # -------------------- 静态页面与悬浮球脚本 --------------------
