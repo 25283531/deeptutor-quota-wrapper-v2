@@ -88,6 +88,10 @@ class QuotaEngine:
             return False, balance, str(reason), None
         return True, balance, "OK", lease_id
 
+    def ping(self) -> bool:
+        """健康检查：探测 Redis 连通性。"""
+        return bool(self.client.ping())
+
     # 兼容旧调用名
     def check_and_acquire(self, user_id: str, db_balance: int, max_conc: int, acquire_slot: bool = False):
         allowed, balance, code, _lease = self.check(

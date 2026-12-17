@@ -30,14 +30,55 @@
 - 路由器/宿主已有 DeepTutor 时，新的测试栈使用独立 compose 项目名（如 `-p deeptutor-quota-test`）与独立数据目录，不影响现有容器。
 - 本地用 `mock` 支付验证时，`PUBLIC_BASE_URL` 需保持 `http://localhost`（启动守卫要求），`mock` 收银台 `pay_url` 为相对路径，从局域网通过 `http://<宿主IP>:<HTTP_PORT>` 访问同样可用。
 
+## 镜像锁定、健康检查与运维
+
+### 镜像 digest 锁定
+
+所有镜像都用 `tag@sha256:<digest>` 固定（`docker compose` 与 `billing-service/Dockerfile`、`deeptutor-overlay/Dockerfile` 默认值一致），升级必须显式改 digest 并跑完 `pytest` 回归，避免上游 `latest`/`main-latest` 漂移导致回调签名或基础镜像变化：
+
+| 服务 | 锁定内容 |
+|------|----------|
+| `caddy` | `caddy:2-alpine@sha256:003a9780…636f0` |
+| `frontend-injector` | `nginx:alpine@sha256:25a0ee12…c2c8` |
+| `redis` | `redis:7-alpine@sha256:7f7d30b7…7fbe` |
+| `litellm` | `ghcr.io/berriai/litellm:main-latest@sha256:19f8eb4a…dd60` |
+| `deeptutor` | `DEEPTUTOR_IMAGE_TAG=1.7.5@sha256:2b7cfd27…d425`（`.env` 可覆盖，格式 `tag@sha256:...`） |
+| `billing-service` | `FROM python:3.12-slim@sha256:5b5fe805…5016` |
+
+升级流程：查询新版本 digest → 同步更新 `docker-compose.yml` / `Dockerfile` / `.env.example` → `python -m pytest -q` → 路由器/宿主机 `docker compose up -d --build` → 核对 `docker ps` 全部 `healthy` 与 `/health` 返回。
+
+### 健康检查与启动顺序
+
+- `billing-service` 新增 `GET /health`（返回 `{"status":"ok|error","db":true|false,"redis":true|false}`，DB/Redis 任一异常返回 503；不返回任何密钥），`Dockerfile` 与 compose 均配置 `HEALTHCHECK`。
+- 6 个服务全部配置 healthcheck：`caddy` / `frontend-injector` 用 BusyBox `wget` 探测首页；`redis` 用 `redis-cli ping`；`litellm` 探测 `/health/liveliness`；`deeptutor` 沿用镜像自带 `/app/healthcheck.py`。
+- `depends_on` 全部改为 `condition: service_healthy`：`redis → billing-service → litellm / deeptutor → frontend-injector → caddy`，避免冷启动窗口把 502 暴露给用户。
+- Redis 以 `--appendonly yes --maxmemory 128mb --maxmemory-policy noeviction` 启动（AOF 持久化 + 内存上限）；Redis 端口不对外发布，仅容器网络内可达。
+
+### 数据库与 PostgreSQL
+
+- 默认 `DATABASE_URL=sqlite:////data/billing.db`（WAL + `busy_timeout=30s`，单机足够）；依赖已在 `requirements.lock` 中锁定。
+- 需要 PostgreSQL 时设置 `DATABASE_URL=postgresql://user:password@host:5432/billing` 即可，镜像已包含 `psycopg2-binary`；`init_db()` 的 `create_all` 会建表并创建 `(user_id, request_id)` 唯一索引（无需手工迁移）。
+
+### 备份、恢复与回滚
+
+- 备份脚本：`scripts/backup.sh` 会优先用 SQLite 在线备份 API 生成一致性 `billing.db` 快照，并把 `DATA_ROOT` 下 billing/redis/deeptutor/caddy 数据打包到 `backups/deeptutor-quota-backup-<时间戳>.tar.gz`，默认保留 14 天：
+  ```sh
+  DATA_ROOT=/data/deeptutor-quota-test/data BACKUP_DIR=/data/deeptutor-quota-test/backups sh scripts/backup.sh
+  ```
+- 恢复：`docker compose -p <项目名> down` → 将备份包解压覆盖 `DATA_ROOT`（`tar -xzf backups/xxx.tar.gz -C "$DATA_ROOT"`）→ `docker compose -p <项目名> up -d`。
+- 升级回滚：记录当前 `.env` 的镜像 digest 与 `docker-compose.yml` 提交哈希；出问题时切回上一版 digest，`docker compose up -d --build` 即可回滚（数据库 schema 变更从 `create_all` 出发，建议升级前先执行一次 `scripts/backup.sh`）。
+- 密钥轮换：更新 `.env` 中对应密钥后重建 `billing-service` / `deeptutor` / `litellm`；`DEEPTUTOR_JWT_SECRET` 必须始终与 DeepTutor 原生签发密钥一致。
+
 ## 自动化测试与 CI
 
 本地运行（Hermetic 测试，不依赖真实 Redis / 网关 / Docker，使用内置测试桩）：
 
 ```bash
-pip install -r billing-service/requirements.txt pytest
+pip install -r billing-service/requirements.lock pytest
 pytest -q
 ```
+
+`requirements.txt` 保留带上下界的兼容范围，`requirements.lock` 为 Linux/Python 3.12 精确锁定版本；Docker 构建与 CI 均使用 `requirements.lock`。
 
 测试覆盖（`tests/`）：
 
@@ -47,5 +88,7 @@ pytest -q
 - `test_lease.py`：ZSET 租约并发上限、过期清理、归属校验释放与续期、`/internal/check|deduct|release_slot|refresh_slot`
 - `test_payment_callbacks.py`：易支付/虎皮椒/模拟支付回调验签、金额/商户号/通道绑定、已支付订单篡改拒绝、GET/POST 与响应体口径
 - `test_stream_retry.py`：流式缺 usage 估算、多来源 usage 提取、扣费失败重试/死信、lease 透传
+- `test_health.py`：`/health` 正常返回 200、Redis 异常返回 503、`quota_engine.ping`
+- `test_deploy_assets.py`：overlay `.pth`、`DATA_ROOT` 绑定、可配置端口、镜像 digest 锁定、healthcheck 与 `service_healthy` 依赖、依赖锁文件与备份脚本
 
 CI：`.github/workflows/ci.yml` 在 push / PR 到 `main` 时使用 Python 3.12 安装依赖、执行编译检查和 `pytest -q`。

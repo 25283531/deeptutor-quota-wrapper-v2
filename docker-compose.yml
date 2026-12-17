@@ -1,6 +1,10 @@
+# 说明：
+# - 所有镜像均按 sha256 digest 锁定（tag@sha256:...），保证构建/运行可复现；升级时同步更新 digest 并跑测试。
+# - 所有服务均配置 healthcheck，下游通过 depends_on.condition=service_healthy 等待就绪后再启动。
+# - 持久化数据全部绑定到 ${DATA_ROOT}/<service>，不再使用顶层命名卷。
 services:
   caddy:
-    image: caddy:2-alpine
+    image: caddy:2-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
     restart: unless-stopped
     ports:
       - "${HTTP_PORT:-80}:80"
@@ -11,25 +15,41 @@ services:
       - ./caddy/Caddyfile:/etc/caddy/Caddyfile:ro
       - ${DATA_ROOT:-./data}/caddy/data:/data
       - ${DATA_ROOT:-./data}/caddy/config:/config
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:80/ || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
     depends_on:
-      - deeptutor
-      - frontend-injector
-      - billing-service
+      deeptutor:
+        condition: service_healthy
+      frontend-injector:
+        condition: service_healthy
+      billing-service:
+        condition: service_healthy
 
   # 极轻量 HTML 注入层（仅负责给 DeepTutor 原生页面挂上 /vip/widget.js 悬浮球）
   frontend-injector:
-    image: nginx:alpine
+    image: nginx:alpine@sha256:25a0ee122bb000ec1286aa01f6dd34c8e01fb1a2c730e723398c513093cdc2c8
     restart: unless-stopped
     volumes:
       - ./frontend-injector/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:80/ || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
     depends_on:
-      - deeptutor
+      deeptutor:
+        condition: service_healthy
 
   deeptutor:
     build:
       context: ./deeptutor-overlay
       args:
-        DEEPTUTOR_IMAGE_TAG: ${DEEPTUTOR_IMAGE_TAG:-latest}
+        DEEPTUTOR_IMAGE_TAG: ${DEEPTUTOR_IMAGE_TAG:-1.7.5@sha256:2b7cfd27ed6c0384ce6dc354d1e7b4a398fc9c3427c6dbfb4c216922ffa8d425}
     restart: unless-stopped
     environment:
       - DEEPTUTOR_QUOTA_ENABLED=1
@@ -45,9 +65,17 @@ services:
       - LLM_MODEL=tutor-fast
     volumes:
       - ${DATA_ROOT:-./data}/deeptutor:/app/data
+    healthcheck:
+      test: ["CMD-SHELL", "python /app/healthcheck.py"]
+      interval: 15s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
     depends_on:
-      - billing-service
-      - litellm
+      billing-service:
+        condition: service_healthy
+      litellm:
+        condition: service_healthy
 
   billing-service:
     build:
@@ -77,11 +105,18 @@ services:
       - XUNHU_APPSECRET=${XUNHU_APPSECRET:?XUNHU_APPSECRET required}
     volumes:
       - ${DATA_ROOT:-./data}/billing:/data
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8090/health', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
     depends_on:
-      - redis
+      redis:
+        condition: service_healthy
 
   litellm:
-    image: ghcr.io/berriai/litellm:main-latest
+    image: ghcr.io/berriai/litellm:main-latest@sha256:19f8eb4a5b8c6436d99e2d352c80ef96eff56d6f9059cef25a7d9b64ad26dd60
     restart: unless-stopped
     command: ["--config", "/app/config.yaml", "--port", "4000"]
     environment:
@@ -97,11 +132,25 @@ services:
     volumes:
       - ./litellm/config.yaml:/app/config.yaml:ro
       - ./litellm/quota_callback.py:/app/quota_callback.py:ro
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:4000/health/liveliness', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 90s
     depends_on:
-      - billing-service
+      billing-service:
+        condition: service_healthy
 
   redis:
-    image: redis:7-alpine
+    image: redis:7-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
     restart: unless-stopped
+    # 显式开启 AOF 持久化并限制内存，租约数据不依赖 RDB 快照时限
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory", "128mb", "--maxmemory-policy", "noeviction"]
     volumes:
       - ${DATA_ROOT:-./data}/redis:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5

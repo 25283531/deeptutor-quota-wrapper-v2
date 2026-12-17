@@ -58,6 +58,9 @@ class FakeRedis:
     def register_script(self, src: str):
         return FakeScript(self, src)
 
+    def ping(self) -> bool:
+        return True
+
     # 旧版余额实现曾用 SET/GET/DECR；出现即视为回归失败
     def set(self, *args, **kwargs):
         self.set_calls.append(args)

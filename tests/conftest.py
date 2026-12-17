@@ -60,6 +60,9 @@ class _StubRedisClient:
     def decr(self, *args, **kwargs):
         return 0
 
+    def ping(self) -> bool:
+        return True
+
 
 _redis_stub.Redis = types.SimpleNamespace(from_url=lambda *a, **k: _StubRedisClient())
 sys.modules["redis"] = _redis_stub

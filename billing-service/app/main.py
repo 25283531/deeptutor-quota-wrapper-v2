@@ -4,6 +4,7 @@
 
 import hmac
 import uuid
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from html import escape as html_escape
@@ -11,9 +12,9 @@ from pathlib import Path
 from typing import Optional
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
-from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import case, update
+from sqlalchemy import case, text, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -37,18 +38,24 @@ from .config import (
     mock_payments_allowed,
     validate_runtime_config,
 )
-from .database import PaymentOrder, SessionLocal, TokenLedger, UserQuota, init_db
+from .database import PaymentOrder, SessionLocal, TokenLedger, UserQuota, engine, init_db
 from .payment import create_payment_url, verify_epay_callback, verify_xunhu_callback
 from .quota_engine import quota_engine
 
-app = FastAPI(title="DeepTutor External Billing & Payment Service", version="2.0.0")
-STATIC_DIR = Path(__file__).parent / "static"
-
-
-@app.on_event("startup")
 def on_startup():
     validate_runtime_config()
     init_db()
+
+
+@asynccontextmanager
+async def _lifespan(_app: FastAPI):
+    # 使用 lifespan 而非已弃用的 @app.on_event("startup")，兼容新版 FastAPI/Starlette
+    on_startup()
+    yield
+
+
+app = FastAPI(title="DeepTutor External Billing & Payment Service", version="2.0.0", lifespan=_lifespan)
+STATIC_DIR = Path(__file__).parent / "static"
 
 
 def get_db():
@@ -57,6 +64,27 @@ def get_db():
         yield db
     finally:
         db.close()
+
+
+@app.get("/health")
+def health():
+    """容器健康检查：校验数据库与 Redis 连通性，不返回任何敏感信息。"""
+    db_ok = True
+    try:
+        with engine.connect() as conn:
+            conn.execute(text("SELECT 1"))
+    except Exception:
+        db_ok = False
+    redis_ok = True
+    try:
+        redis_ok = bool(quota_engine.ping())
+    except Exception:
+        redis_ok = False
+    healthy = db_ok and redis_ok
+    return JSONResponse(
+        status_code=200 if healthy else 503,
+        content={"status": "ok" if healthy else "error", "db": db_ok, "redis": redis_ok},
+    )
 
 
 def verify_internal(x_internal_secret: Optional[str] = Header(default=None)):
