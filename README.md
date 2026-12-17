@@ -22,6 +22,14 @@
 4. 点击悬浮球进入 `/vip`，选择任意套餐点击“立即购买” → 在模拟收银台点击“模拟支付成功”，返回 `/vip` 即可看到余额与会员等级实时到账。
 5. 正式上线收款时，在 `.env` 将 `PAYMENT_PROVIDER` 改为 `epay` 或 `xunhu`（并关闭 `ALLOW_MOCK_PAYMENTS=false`），填入真实商户参数与公网 `PUBLIC_BASE_URL`；此时 mock 收银台/回调接口一律返回 404，`/api/admin/*` 仅允许内网来源访问。
 
+## 部署与数据目录说明
+
+- `DATA_ROOT`（默认 `./data`）：deeptutor / billing / redis / caddy 的持久化目录都绑定到 `${DATA_ROOT}/<service>`，可指向外置盘（如路由器测试用 `/data/deeptutor-quota-test/data`），不再使用顶层命名卷，备份/迁移直接复制该目录即可。
+- `HTTP_PORT` / `HTTPS_PORT`（默认 80 / 443）：Caddy 对外映射端口，便于在 80/443 被路由器管理页（LuCI 等）占用时改用备用端口，如 `HTTP_PORT=18080 HTTPS_PORT=18443`。
+- overlay 的 `sitecustomize.py` 会通过镜像 `site-packages` 中的 `.pth` 注入 `sys.path`，避免 DeepTutor 镜像内 supervisor 为后端进程覆盖 `PYTHONPATH=/app` 时钩子失效（1.7.5 实测）。
+- 路由器/宿主已有 DeepTutor 时，新的测试栈使用独立 compose 项目名（如 `-p deeptutor-quota-test`）与独立数据目录，不影响现有容器。
+- 本地用 `mock` 支付验证时，`PUBLIC_BASE_URL` 需保持 `http://localhost`（启动守卫要求），`mock` 收银台 `pay_url` 为相对路径，从局域网通过 `http://<宿主IP>:<HTTP_PORT>` 访问同样可用。
+
 ## 自动化测试与 CI
 
 本地运行（Hermetic 测试，不依赖真实 Redis / 网关 / Docker，使用内置测试桩）：

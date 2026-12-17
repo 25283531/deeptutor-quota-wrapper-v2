@@ -3,14 +3,14 @@ services:
     image: caddy:2-alpine
     restart: unless-stopped
     ports:
-      - "80:80"
-      - "443:443"
+      - "${HTTP_PORT:-80}:80"
+      - "${HTTPS_PORT:-443}:443"
     environment:
       - SITE_ADDRESS=${SITE_ADDRESS:-:80}
     volumes:
       - ./caddy/Caddyfile:/etc/caddy/Caddyfile:ro
-      - caddy_data:/data
-      - caddy_config:/config
+      - ${DATA_ROOT:-./data}/caddy/data:/data
+      - ${DATA_ROOT:-./data}/caddy/config:/config
     depends_on:
       - deeptutor
       - frontend-injector
@@ -44,7 +44,7 @@ services:
       - LLM_API_KEY=${LITELLM_MASTER_KEY:?LITELLM_MASTER_KEY required}
       - LLM_MODEL=tutor-fast
     volumes:
-      - deeptutor_data:/app/data
+      - ${DATA_ROOT:-./data}/deeptutor:/app/data
     depends_on:
       - billing-service
       - litellm
@@ -76,7 +76,7 @@ services:
       - XUNHU_APPID=${XUNHU_APPID:?XUNHU_APPID required}
       - XUNHU_APPSECRET=${XUNHU_APPSECRET:?XUNHU_APPSECRET required}
     volumes:
-      - billing_data:/data
+      - ${DATA_ROOT:-./data}/billing:/data
     depends_on:
       - redis
 
@@ -104,11 +104,4 @@ services:
     image: redis:7-alpine
     restart: unless-stopped
     volumes:
-      - redis_data:/data
-
-volumes:
-  caddy_data:
-  caddy_config:
-  deeptutor_data:
-  billing_data:
-  redis_data:
+      - ${DATA_ROOT:-./data}/redis:/data
