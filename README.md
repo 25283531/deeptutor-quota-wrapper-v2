@@ -64,6 +64,43 @@
 - [ ] 准备退款/客诉/发票/服务变更通知口径与客服入口（当前系统仅提供订单与流水查询，退款需走支付渠道后台）
 - [ ] 配置监控与告警：billing `/health`、litellm、redis、支付回调失败日志与扣费死信文件 `DEDUCT_DEAD_LETTER_PATH`
 
+## 体验、安全与订单闭环（P1-8）
+
+### `/vip` 页面与悬浮球状态体系
+
+- **加载/失败/未登录**：额度、套餐、订单、流水加载时显示骨架屏；网络或接口失败显示页内错误卡片与“重试”按钮（不使用 `alert`）；未登录时显示登录说明、3 条权益与“前往 DeepTutor 登录”主 CTA，并禁用购买按钮。
+- **状态提示**：低余额（≤5,000 Token）、会员 3 天内到期、体验版状态以 `alert` 横幅展示；`?paid=<order_no>` 回跳时自动轮询确认到账并弹出“支付成功，Token 额度已到账”Toast；待支付订单展示“去支付”按钮（调用 `/api/pay/resume` 仅为本人未过期订单重新获取支付链接），页面可见且存在待支付订单时每 10 秒静默刷新，`pageshow`（bfcache）与 `visibilitychange` 恢复时也会刷新。
+- **订单状态**：`pending` 待支付 / `paid` 已支付 / `failed` 支付失败 / `closed` 已关闭 / `refunded` 已退款；订单记录带 `status_label`。时间统一标注北京时间（UTC+8），API 返回带 `+00:00` 的 UTC ISO 时间。
+- **XSS 防护**：`vip.js` 全部通过 DOM API 与 `textContent` 渲染，不使用 `innerHTML` 拼接服务端数据；`vip.html` 移除内联脚本与内联事件（`onclick`），脚本拆分为 `/vip/vip.js`、样式为 `/vip/vip.css`；mock 收银台所有字段 HTML 转义且无内联脚本，支付成功后 303 跳转 `/vip?paid=<order_no>`。
+- **移动端与可访问性**：表格由 `.table-wrap` 包裹横向滚动并带 `<caption>`/`scope="col"`；按钮与链接最小高度 44px；状态色使用高对比度 `#15803d/#b45309/#b91c1c/#6b7280`，所有文本对比度 ≥4.5:1；页面提供 skip link、`aria-live`、`:focus-visible`、`prefers-reduced-motion` 与移动端两列指标布局。
+- **悬浮球**：改为真实 `<button type="button">` 并带动态 `aria-label`；使用 `env(safe-area-inset-*)`、`z-index:9999`、480px 以下收起“充值”字样、支持 `prefers-color-scheme: dark`；轮询轻量接口 `/api/vip/summary`（不再拉取流水/订单）；请求超时 8s、失败指数退避并显示“暂不可用 · 点击重试”，页面隐藏时暂停定时器，未登录状态用中性灰点与“登录 / 开通”区分，红点仅表示余额不足。点击悬浮球同窗跳转 `/vip`。
+
+### 安全响应头、限速与审计
+
+- **响应头**：billing-service 中间件统一返回 `X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY`、`Referrer-Policy`、`Permissions-Policy`、`Cross-Origin-Resource-Policy`；HTTPS 请求附带 HSTS。`/vip` 与 mock 收银台 HTML 使用 CSP（`script-src 'self'`，无 `unsafe-inline` 脚本）；`/api/*` 与 `/vip` 返回 `Cache-Control: no-store`，静态 JS/CSS 返回 `no-cache`。Caddy 全站补充 `nosniff`、`Referrer-Policy`、移除 `Server`，并将 `/vip` 路由收窄为 `/vip` 与 `/vip/*`（不再匹配 `/vipfoo`）。
+- **限速**（应用层单进程滑动窗口，`RATE_LIMIT_ENABLED` 默认开启；多副本部署请在网关或 Redis 层限速）：
+  - `/api/pay/notify/*`：300 次/分钟/IP，超限返回 429 纯文本 `fail`
+  - `/api/pay/create`、`/api/pay/resume`、`/api/pay/mock_checkout`：30 次/分钟/IP
+  - `/api/admin/*`：60 次/分钟/IP；`/api/vip/*`：120 次/分钟/IP；`/vip` 与静态资源：180 次/分钟/IP
+  - 超限响应带 `Retry-After`。
+- **审计日志**（`audit_logs` 表）：管理员 `set_tier` / `topup` / `refund_order` 与订单履约 `order.paid` 均记录操作者、动作、目标、摘要（不含密钥/Token 值）与来源 IP（优先 `X-Forwarded-For` 首地址）。
+
+### 订单闭环（超时 / 退款 / 对账）管理接口
+
+以下接口均要求 `X-Admin-Key`，并经 Caddy `/api/admin/*` 内网来源限制；建议同时配置 `ADMIN_ALLOWED_CIDRS` 与 HTTPS：
+
+| 方法与路径 | 说明 |
+|-----------|------|
+| `GET /api/admin/orders?status=&user_id=&limit=&offset=` | 订单列表（自动先关闭过期 pending 单），返回含 `status_label`、各 UTC 时间字段 |
+| `POST /api/admin/orders/{order_no}/refund` | 人工退款登记，body `{"reason":"..."}`；仅 `paid` 可退，原子改为 `refunded`，回收该单发放 Token（下限 0），记录 `refunded_at/refund_reason` 与审计；不自动变更会员等级（返回 `tier_unchanged:true`） |
+| `GET /api/admin/reconcile?date=YYYY-MM-DD` | 按订单创建时间（UTC 自然日）汇总：状态计数、各渠道支付/退款金额与净额 |
+| `GET /api/admin/reconcile/export?date=YYYY-MM-DD` | 导出对账 CSV（UTF-8 BOM，公式注入防护：以 `=/+/-/@` 开头的单元格加 `'` 前缀） |
+| `GET /api/admin/audit?action=&limit=` | 查询审计日志 |
+
+- 订单新增 `expire_at`（创建时 = 当前时间 + `ORDER_TTL_MINUTES`，默认 30 分钟）、`closed_at`、`refunded_at`、`refund_reason`；启动时 `init_db()` 自动为旧库补列（SQLite/PostgreSQL 通用 `ALTER TABLE ADD COLUMN`）。
+- 过期 pending 单会在查询额度、创建/续付订单、管理查询、收银台打开与支付回调校验时被原子置为 `closed`；关闭后的订单不可支付、不可打开收银台、回调返回 fail。
+- 退款只做站内 Token 回收与状态留痕，真实资金退款需在支付渠道后台操作后在此登记；会员等级需要管理员用 `set_tier` 单独调整。
+
 ## 镜像锁定、健康检查与运维
 
 ### 镜像 digest 锁定
@@ -124,6 +161,8 @@ pytest -q
 - `test_stream_retry.py`：流式缺 usage 估算、多来源 usage 提取、扣费失败重试/死信、lease 透传
 - `test_health.py`：`/health` 正常返回 200、Redis 异常返回 503、`quota_engine.ping`
 - `test_membership.py`：SKU 定价不倒挂、可交付模型与 LiteLLM 配置一致、模型权限与未知模型 fail-closed、续费/升级/低等级购买/到期归一状态机、管理员显式 `grant_tokens`（重复 set_tier 不重复发额度）与 UTC 时间序列化
+- `test_orders.py`：订单 `expire_at` 与超时关闭、续付归属/状态校验、退款 Token 回收（下限 0）/上限状态/审计、管理员订单列表过滤、对账汇总与 CSV 导出（含公式注入防护）、审计列表、轻量摘要接口
+- `test_security_http.py`：滑动窗口限速与 429/`Retry-After`、安全响应头/CSP/缓存策略中间件、Caddy 安全头与 `/vip` 精确路由、`vip.html`/`vip.js`/`vip.css`/`widget.js` 前端安全与可访问性资产约束、新路由注册与静态资源类型
 - `test_deploy_assets.py`：overlay `.pth`、`DATA_ROOT` 绑定、可配置端口、镜像 digest 锁定、healthcheck 与 `service_healthy` 依赖、依赖锁文件与备份脚本
 
 CI：`.github/workflows/ci.yml` 在 push / PR 到 `main` 时使用 Python 3.12 安装依赖、执行编译检查和 `pytest -q`。

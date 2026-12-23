@@ -118,6 +118,10 @@ DEEPTUTOR_JWT_ALG = os.getenv("DEEPTUTOR_JWT_ALG", "HS256").strip().upper()
 IDENTITY_TOKEN_TTL_SECONDS = int(os.getenv("IDENTITY_TOKEN_TTL", "60") or "60")
 # 并发槽位租约有效期（秒），超长流式请求可在到期前调用 /internal/refresh_slot 续期
 LEASE_TTL_SECONDS = int(os.getenv("LEASE_TTL_SECONDS", "300") or "300")
+# 待支付订单有效期（分钟），超时自动关闭，关闭后不可再支付/回调失败
+ORDER_TTL_MINUTES = int(os.getenv("ORDER_TTL_MINUTES", "30") or "30")
+# 应用层速率限制开关（默认开启；单进程内存限速，多副本部署请改用网关/WAF 限速）
+RATE_LIMIT_ENABLED = os.getenv("RATE_LIMIT_ENABLED", "true").strip().lower() == "true"
 
 # 上游 / LiteLLM 密钥（用于启动配置守卫，不在本服务业务逻辑中使用）
 LITELLM_MASTER_KEY = os.getenv("LITELLM_MASTER_KEY", "").strip()
@@ -239,6 +243,8 @@ def validate_runtime_config() -> None:
 
     if LEASE_TTL_SECONDS < 30:
         errors.append("LEASE_TTL_SECONDS 必须不少于 30 秒")
+    if not (1 <= ORDER_TTL_MINUTES <= 1440):
+        errors.append("ORDER_TTL_MINUTES 必须在 1~1440 分钟之间")
 
     errors.extend(validate_catalog())
 

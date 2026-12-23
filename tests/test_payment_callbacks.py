@@ -179,7 +179,8 @@ def test_mock_callback_provider_binding(db_env, monkeypatch):
     resp = asyncio.run(
         main.mock_notify(post_form("/api/pay/notify/mock", {"order_no": "MK-1"}), db=session)
     )
-    assert resp.status_code == 200 and b"<script>" in resp.body
+    assert resp.status_code == 303
+    assert resp.headers["location"] == "/vip?paid=MK-1"
     assert get_order(session, "MK-1").status == "paid"
 
     add_order(session, "EP-NOT-MOCK", "epay", 2990, "u-ep-nm")

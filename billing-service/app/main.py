@@ -2,17 +2,27 @@
 独立会员分级、悬浮球接口与支付回调服务 (Billing Service v2)
 """
 
+import csv
 import hmac
+import io
 import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from html import escape as html_escape
 from pathlib import Path
-from typing import Optional
+from typing import Annotated, Optional
+from urllib.parse import quote
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Request
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
+from fastapi.responses import (
+    FileResponse,
+    HTMLResponse,
+    JSONResponse,
+    PlainTextResponse,
+    RedirectResponse,
+    Response,
+)
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import case, text, update
 from sqlalchemy.exc import IntegrityError
@@ -27,8 +37,10 @@ from .config import (
     ADMIN_API_KEY,
     EPAY_PID,
     INTERNAL_API_SECRET,
+    ORDER_TTL_MINUTES,
     PAYMENT_PROVIDER,
     PRODUCT_SKUS,
+    RATE_LIMIT_ENABLED,
     TIER_POLICIES,
     XUNHU_APPID,
     calc_weighted_tokens,
@@ -39,7 +51,15 @@ from .config import (
     price_per_million_yuan,
     validate_runtime_config,
 )
-from .database import PaymentOrder, SessionLocal, TokenLedger, UserQuota, engine, init_db
+from .database import (
+    AuditLog,
+    PaymentOrder,
+    SessionLocal,
+    TokenLedger,
+    UserQuota,
+    engine,
+    init_db,
+)
 from .membership import (
     apply_tier_entitlement,
     describe_tier_status,
@@ -49,6 +69,7 @@ from .membership import (
 )
 from .payment import create_payment_url, verify_epay_callback, verify_xunhu_callback
 from .quota_engine import quota_engine
+from .rate_limit import client_ip_from_headers, rate_limiter
 
 def on_startup():
     validate_runtime_config()
@@ -64,6 +85,156 @@ async def _lifespan(_app: FastAPI):
 
 app = FastAPI(title="DeepTutor External Billing & Payment Service", version="2.0.0", lifespan=_lifespan)
 STATIC_DIR = Path(__file__).parent / "static"
+
+LOW_BALANCE_THRESHOLD = 5000
+ORDER_STATUS_LABELS = {
+    "pending": "待支付",
+    "paid": "已支付",
+    "failed": "支付失败",
+    "closed": "已关闭",
+    "refunded": "已退款",
+}
+
+SECURITY_HEADERS = {
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "strict-origin-when-cross-origin",
+    "Permissions-Policy": "camera=(), microphone=(), geolocation=()",
+    "Cross-Origin-Resource-Policy": "same-origin",
+}
+HTML_CSP = (
+    "default-src 'self'; script-src 'self'; "
+    "style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
+    "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
+)
+
+
+def _iso_utc(value: Optional[datetime]) -> Optional[str]:
+    utc_value = ensure_utc(value)
+    return utc_value.isoformat() if utc_value else None
+
+
+def _client_ip(request: Request) -> str:
+    return client_ip_from_headers(
+        {k.lower(): v for k, v in request.headers.items()},
+        request.client.host if request.client else "",
+    )
+
+
+def record_audit(
+    db: Session,
+    request: Optional[Request],
+    actor: str,
+    action: str,
+    target: str = "",
+    detail: str = "",
+    ip: Optional[str] = None,
+) -> None:
+    """追加审计日志（不提交事务；不记录任何密钥/Token 值）。"""
+    resolved_ip = ip if ip is not None else (_client_ip(request) if request is not None else "")
+    db.add(
+        AuditLog(
+            actor=(actor or "unknown")[:64],
+            action=(action or "unknown")[:64],
+            target=(target or "")[:128] or None,
+            detail=(detail or "")[:1000] or None,
+            ip=(resolved_ip or "")[:64] or None,
+        )
+    )
+
+
+def apply_security_headers(response: Response, path: str, scheme: str = "http") -> Response:
+    """统一安全响应头、缓存策略与页面 CSP。"""
+    for name, value in SECURITY_HEADERS.items():
+        response.headers.setdefault(name, value)
+    if (scheme or "").lower() == "https":
+        response.headers.setdefault(
+            "Strict-Transport-Security", "max-age=31536000; includeSubDomains"
+        )
+    if path.startswith("/api/") or path == "/vip":
+        response.headers.setdefault("Cache-Control", "no-store")
+    elif path in ("/vip/widget.js", "/vip/vip.js", "/vip/vip.css"):
+        response.headers.setdefault("Cache-Control", "no-cache")
+    content_type = response.headers.get("content-type", "")
+    if content_type.startswith("text/html"):
+        response.headers.setdefault("Content-Security-Policy", HTML_CSP)
+    return response
+
+
+@app.middleware("http")
+async def http_guard(request: Request, call_next):
+    path = request.url.path
+    ip = _client_ip(request)
+    if RATE_LIMIT_ENABLED:
+        allowed, retry_after, _group = rate_limiter.check_request(request.method, path, ip)
+        if not allowed:
+            headers = {"Retry-After": str(retry_after)}
+            if path.startswith("/api/pay/notify/"):
+                response = PlainTextResponse("fail", status_code=429, headers=headers)
+            else:
+                response = JSONResponse(
+                    status_code=429,
+                    content={"detail": "请求过于频繁，请稍后再试"},
+                    headers=headers,
+                )
+            return apply_security_headers(response, path, request.url.scheme)
+    response = await call_next(request)
+    return apply_security_headers(
+        response,
+        path,
+        request.headers.get("x-forwarded-proto") or request.url.scheme,
+    )
+
+
+def _order_is_expired(order: PaymentOrder, now: Optional[datetime] = None) -> bool:
+    if order.status != "pending":
+        return False
+    exp = ensure_utc(order.expire_at)
+    if exp is None:
+        return False
+    return exp <= (ensure_utc(now) or datetime.now(timezone.utc))
+
+
+def close_expired_orders(db: Session, user_id: Optional[str] = None,
+                         now: Optional[datetime] = None) -> int:
+    """把已过期仍处于 pending 的订单原子置为 closed，返回关闭数量。"""
+    current = ensure_utc(now) or datetime.now(timezone.utc)
+    conditions = [
+        PaymentOrder.status == "pending",
+        PaymentOrder.expire_at.isnot(None),
+        PaymentOrder.expire_at <= current,
+    ]
+    if user_id:
+        conditions.append(PaymentOrder.user_id == user_id)
+    result = db.execute(
+        update(PaymentOrder)
+        .where(*conditions)
+        .values(status="closed", closed_at=current)
+        .execution_options(synchronize_session=False)
+    )
+    db.commit()
+    return int(result.rowcount or 0)
+
+
+def serialize_order(order: PaymentOrder) -> dict:
+    return {
+        "order_no": order.order_no,
+        "user_id": order.user_id,
+        "sku_id": order.sku_id,
+        "title": order.title,
+        "amount_fen": order.amount_fen,
+        "amount_yuan": f"{order.amount_fen / 100:.2f}",
+        "provider": order.provider,
+        "status": order.status,
+        "status_label": ORDER_STATUS_LABELS.get(order.status, order.status),
+        "trade_no": order.trade_no,
+        "created_at": _iso_utc(order.created_at),
+        "paid_at": _iso_utc(order.paid_at),
+        "expire_at": _iso_utc(order.expire_at),
+        "closed_at": _iso_utc(order.closed_at),
+        "refunded_at": _iso_utc(order.refunded_at),
+        "refund_reason": order.refund_reason,
+    }
 
 
 def get_db():
@@ -158,6 +329,19 @@ def validate_callback_order(
         expected_yuan = Decimal(int(order.amount_fen)) / Decimal(100)
         if paid_yuan != expected_yuan:
             return False
+    if order.status == "pending":
+        if _order_is_expired(order):
+            db.execute(
+                update(PaymentOrder)
+                .where(PaymentOrder.order_no == order.order_no, PaymentOrder.status == "pending")
+                .values(status="closed", closed_at=datetime.now(timezone.utc))
+                .execution_options(synchronize_session=False)
+            )
+            db.commit()
+            return False
+    elif order.status != "paid":
+        # closed / failed / refunded 均不可再支付
+        return False
     return True
 
 
@@ -202,13 +386,30 @@ def get_or_create_user(db: Session, user_id: str) -> UserQuota:
     return user
 
 
-def fulfill_order_idempotent(db: Session, order_no: str, trade_no: str = "") -> bool:
+def fulfill_order_idempotent(
+    db: Session,
+    order_no: str,
+    trade_no: str = "",
+    actor: str = "gateway",
+    ip: str = "",
+) -> bool:
     """幂等履约：用条件 UPDATE 原子认领订单，并发/重复回调只会发放一次。"""
     order = db.query(PaymentOrder).filter(PaymentOrder.order_no == order_no).first()
     if not order:
         return False
     if order.status == "paid":
         return True  # 已履约，直接幂等返回
+    if order.status != "pending":
+        return False
+    if _order_is_expired(order):
+        db.execute(
+            update(PaymentOrder)
+            .where(PaymentOrder.order_no == order_no, PaymentOrder.status == "pending")
+            .values(status="closed", closed_at=datetime.now(timezone.utc))
+            .execution_options(synchronize_session=False)
+        )
+        db.commit()
+        return False
 
     sku = PRODUCT_SKUS.get(order.sku_id)
     if not sku:
@@ -256,6 +457,18 @@ def fulfill_order_idempotent(db: Session, order_no: str, trade_no: str = "") -> 
             )
             user.tier = new_tier
             user.tier_expires_at = new_exp
+        record_audit(
+            db,
+            None,
+            actor=actor,
+            action="order.paid",
+            target=order_no,
+            detail=(
+                f"user={order.user_id} sku={order.sku_id} "
+                f"amount_fen={order.amount_fen} trade_no={(trade_no or '')[:80]}"
+            ),
+            ip=ip,
+        )
         db.commit()
     except Exception:
         # 回滚后订单回到 pending，网关重试可再次履约
@@ -294,6 +507,18 @@ class CreateOrderRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     sku_id: str
+
+
+class ResumeOrderRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    order_no: str = Field(min_length=1, max_length=64)
+
+
+class RefundRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    reason: str = Field(default="", max_length=200)
 
 
 class SetTierRequest(BaseModel):
@@ -451,12 +676,30 @@ def internal_refresh_slot(req: ReleaseSlotRequest, request: Request):
 
 @app.get("/vip")
 def vip_portal():
-    return FileResponse(STATIC_DIR / "vip.html")
+    return FileResponse(
+        STATIC_DIR / "vip.html",
+        media_type="text/html",
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@app.get("/vip/vip.css")
+def vip_css():
+    return FileResponse(STATIC_DIR / "vip.css", media_type="text/css")
+
+
+@app.get("/vip/vip.js")
+def vip_js():
+    return FileResponse(STATIC_DIR / "vip.js", media_type="application/javascript")
 
 
 @app.get("/vip/widget.js")
 def vip_widget_js():
-    return FileResponse(STATIC_DIR / "widget.js", media_type="application/javascript")
+    return FileResponse(
+        STATIC_DIR / "widget.js",
+        media_type="application/javascript",
+        headers={"Cache-Control": "no-cache"},
+    )
 
 
 # -------------------- 用户额度与套餐接口（自动识别原生账号） --------------------
@@ -488,6 +731,7 @@ def get_my_quota(request: Request, db: Session = Depends(get_db)):
         return {"authenticated": False, "detail": "未检测到有效的 DeepTutor 登录态"}
 
     user = get_or_create_user(db, resolved_uid)
+    close_expired_orders(db, user_id=resolved_uid)
     policy = get_tier_policy(user.tier)
     ledgers = (
         db.query(TokenLedger)
@@ -503,10 +747,6 @@ def get_my_quota(request: Request, db: Session = Depends(get_db)):
         .limit(10)
         .all()
     )
-    def iso_utc(value):
-        utc_value = ensure_utc(value)
-        return utc_value.isoformat() if utc_value else None
-
     return {
         "authenticated": True,
         "user_id": user.user_id,
@@ -517,14 +757,16 @@ def get_my_quota(request: Request, db: Session = Depends(get_db)):
         "total_used_tokens": user.total_used_tokens,
         "max_concurrency": policy.max_concurrency,
         "allowed_models": policy.allowed_models,
-        "tier_expires_at": iso_utc(user.tier_expires_at),
+        "tier_expires_at": _iso_utc(user.tier_expires_at),
+        "low_balance_threshold": LOW_BALANCE_THRESHOLD,
+        "server_time": _iso_utc(datetime.now(timezone.utc)),
         "recent_usage": [
             {
                 "model": row.model,
                 "prompt_tokens": row.prompt_tokens,
                 "completion_tokens": row.completion_tokens,
                 "weighted_tokens": row.weighted_tokens,
-                "created_at": iso_utc(row.created_at),
+                "created_at": _iso_utc(row.created_at),
             }
             for row in ledgers
         ],
@@ -534,10 +776,32 @@ def get_my_quota(request: Request, db: Session = Depends(get_db)):
                 "title": o.title,
                 "amount_yuan": f"{o.amount_fen / 100:.2f}",
                 "status": o.status,
-                "created_at": iso_utc(o.created_at),
+                "status_label": ORDER_STATUS_LABELS.get(o.status, o.status),
+                "created_at": _iso_utc(o.created_at),
+                "expire_at": _iso_utc(o.expire_at),
             }
             for o in orders
         ],
+    }
+
+
+@app.get("/api/vip/summary")
+def get_my_summary(request: Request, db: Session = Depends(get_db)):
+    """悬浮球轻量轮询接口：只返回额度展示所需字段，不返回流水/订单列表。"""
+    resolved_uid = resolve_authenticated_user(request)
+    if not resolved_uid:
+        return {"authenticated": False}
+    user = get_or_create_user(db, resolved_uid)
+    policy = get_tier_policy(user.tier)
+    return {
+        "authenticated": True,
+        "tier": user.tier,
+        "tier_display": policy.display_name,
+        "tier_status": describe_tier_status(user.tier, user.tier_expires_at),
+        "token_balance": user.token_balance,
+        "total_used_tokens": user.total_used_tokens,
+        "tier_expires_at": _iso_utc(user.tier_expires_at),
+        "low_balance_threshold": LOW_BALANCE_THRESHOLD,
     }
 
 
@@ -553,7 +817,9 @@ async def create_order(req: CreateOrderRequest, request: Request, db: Session = 
     if not sku:
         raise HTTPException(status_code=400, detail="无效的商品套餐")
 
-    order_no = f"DT{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}{uuid.uuid4().hex[:8].upper()}"
+    close_expired_orders(db, user_id=resolved_uid)
+    now = datetime.now(timezone.utc)
+    order_no = f"DT{now.strftime('%Y%m%d%H%M%S')}{uuid.uuid4().hex[:8].upper()}"
     order = PaymentOrder(
         order_no=order_no,
         user_id=resolved_uid,
@@ -562,6 +828,7 @@ async def create_order(req: CreateOrderRequest, request: Request, db: Session = 
         amount_fen=sku.price_fen,
         provider=PAYMENT_PROVIDER,
         status="pending",
+        expire_at=now + timedelta(minutes=ORDER_TTL_MINUTES),
     )
     db.add(order)
     db.commit()
@@ -573,7 +840,31 @@ async def create_order(req: CreateOrderRequest, request: Request, db: Session = 
         db.commit()
         raise HTTPException(status_code=500, detail=str(exc))
 
-    return {"order_no": order_no, **pay_info}
+    return {"order_no": order_no, "expire_at": _iso_utc(order.expire_at), **pay_info}
+
+
+@app.post("/api/pay/resume")
+async def resume_order(req: ResumeOrderRequest, request: Request, db: Session = Depends(get_db)):
+    """为当前用户尚未过期的待支付订单重新获取支付链接（仅本人订单）。"""
+    resolved_uid = resolve_authenticated_user(request)
+    if not resolved_uid:
+        raise HTTPException(status_code=401, detail="请先登录 DeepTutor 账号")
+
+    order = db.query(PaymentOrder).filter(PaymentOrder.order_no == req.order_no).first()
+    if not order or order.user_id != resolved_uid:
+        raise HTTPException(status_code=404, detail="订单不存在")
+    close_expired_orders(db, user_id=resolved_uid)
+    db.refresh(order)
+    if order.status == "pending" and _order_is_expired(order):
+        raise HTTPException(status_code=400, detail="订单已过期并关闭，请重新下单")
+    if order.status != "pending":
+        label = ORDER_STATUS_LABELS.get(order.status, order.status)
+        raise HTTPException(status_code=400, detail=f"订单状态为「{label}」，无法继续支付")
+    try:
+        pay_info = await create_payment_url(order.order_no, order.title, order.amount_fen)
+    except Exception:
+        raise HTTPException(status_code=500, detail="支付网关暂不可用，请稍后重试")
+    return {"order_no": order.order_no, "expire_at": _iso_utc(order.expire_at), **pay_info}
 
 
 @app.get("/api/pay/mock_checkout", response_class=HTMLResponse)
@@ -582,26 +873,60 @@ def mock_checkout_page(order_no: str, db: Session = Depends(get_db)):
     order = db.query(PaymentOrder).filter(PaymentOrder.order_no == order_no).first()
     if not order:
         raise HTTPException(status_code=404, detail="Order not found")
+    if order.status == "pending" and _order_is_expired(order):
+        close_expired_orders(db, user_id=order.user_id)
+        raise HTTPException(status_code=400, detail="订单已过期并关闭，请重新下单")
     if order.status == "paid":
         raise HTTPException(status_code=400, detail="订单已支付，请勿重复打开收银台")
+    if order.status != "pending":
+        label = ORDER_STATUS_LABELS.get(order.status, order.status)
+        raise HTTPException(status_code=400, detail=f"订单状态为「{label}」，无法支付")
     safe_order_no = html_escape(str(order.order_no))
     safe_user_id = html_escape(str(order.user_id))
     safe_title = html_escape(str(order.title))
+    expire_text = _iso_utc(order.expire_at) or "—"
     return f"""<!DOCTYPE html>
-<html lang="zh-CN"><head><meta charset="UTF-8"><title>模拟收银台</title>
-<style>body{{font-family:sans-serif;background:#f3f4f6;display:flex;justify-content:center;align-items:center;height:100vh;margin:0;}}
-.box{{background:#fff;padding:32px;border-radius:12px;box-shadow:0 4px 20px rgba(0,0,0,0.08);max-width:420px;width:100%;text-align:center;}}
-button{{background:#16a34a;color:#fff;border:none;padding:12px 24px;border-radius:8px;font-size:15px;cursor:pointer;margin-top:16px;width:100%;}}
-</style></head><body><div class="box">
-<h2>本地模拟支付收银台 (Mock)</h2>
-<p>订单号：{safe_order_no}</p>
-<p>账号：{safe_user_id}</p>
-<p>商品：{safe_title}（¥{order.amount_fen/100:.2f}）</p>
+<html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="robots" content="noindex,nofollow"><title>模拟收银台 · DeepTutor</title>
+<style>
+  body{{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;background:#f3f4f6;color:#1f2937;
+    display:flex;justify-content:center;align-items:center;min-height:100vh;margin:0;padding:16px;box-sizing:border-box;}}
+  .box{{background:#fff;padding:28px 24px;border-radius:14px;box-shadow:0 4px 20px rgba(0,0,0,0.08);max-width:440px;width:100%;}}
+  .brand{{font-size:13px;color:#4b5563;font-weight:600;letter-spacing:.02em;}}
+  .env{{display:inline-block;margin:10px 0 4px;padding:4px 10px;border-radius:999px;background:#fef3c7;color:#92400e;font-size:12px;font-weight:700;}}
+  h1{{font-size:20px;margin:8px 0 14px;}}
+  dl{{margin:0 0 16px;font-size:14px;line-height:1.7;overflow:hidden;}}
+  dt{{float:left;clear:left;width:76px;color:#4b5563;}}
+  dd{{margin:0 0 4px 76px;word-break:break-all;}}
+  .price{{font-size:24px;font-weight:800;color:#1d4ed8;margin:12px 0;}}
+  button{{background:#15803d;color:#fff;border:none;padding:12px 20px;min-height:46px;border-radius:10px;
+    font-size:15px;font-weight:700;cursor:pointer;width:100%;}}
+  button:hover{{background:#166534;}}
+  button:focus-visible,a:focus-visible{{outline:2px solid #2563eb;outline-offset:2px;}}
+  .links{{display:flex;flex-direction:column;gap:8px;margin-top:14px;text-align:center;font-size:14px;}}
+  .links a{{color:#1d4ed8;min-height:44px;display:inline-flex;align-items:center;justify-content:center;text-decoration:none;}}
+  .note{{font-size:12px;color:#4b5563;margin-top:14px;line-height:1.6;}}
+</style></head><body><main class="box">
+<div class="brand">DeepTutor 会员与额度中心</div>
+<div class="env" role="status">测试环境 · 本地模拟支付，不会产生真实扣款</div>
+<h1>模拟支付收银台 (Mock)</h1>
+<dl>
+  <dt>订单号</dt><dd>{safe_order_no}</dd>
+  <dt>账号</dt><dd>{safe_user_id}</dd>
+  <dt>商品</dt><dd>{safe_title}</dd>
+  <dt>有效期至</dt><dd>{html_escape(expire_text)}</dd>
+</dl>
+<div class="price">¥{order.amount_fen/100:.2f}</div>
 <form method="post" action="/api/pay/notify/mock">
   <input type="hidden" name="order_no" value="{safe_order_no}" />
-  <button type="submit">模拟支付成功并立即回调发卡</button>
+  <button type="submit">模拟支付成功并返回额度中心</button>
 </form>
-</div></body></html>"""
+<div class="links">
+  <a href="/vip">取消并返回会员中心</a>
+  <a href="/">返回 DeepTutor</a>
+</div>
+<p class="note">该页面仅在本地联调（mock）模式启用；正式收款时会自动关闭。</p>
+</main></body></html>"""
 
 
 @app.post("/api/pay/notify/mock")
@@ -611,12 +936,16 @@ async def mock_notify(request: Request, db: Session = Depends(get_db)):
     order_no = str(form.get("order_no", ""))
     if not validate_callback_order(db, order_no, "mock"):
         return PlainTextResponse("fail", status_code=400)
-    ok = fulfill_order_idempotent(db, order_no, trade_no=f"MOCK-{uuid.uuid4().hex[:8]}")
+    ok = fulfill_order_idempotent(
+        db,
+        order_no,
+        trade_no=f"MOCK-{uuid.uuid4().hex[:8]}",
+        actor="gateway:mock",
+        ip=_client_ip(request),
+    )
     if not ok:
         return PlainTextResponse("fail", status_code=400)
-    return HTMLResponse(
-        '<script>alert("模拟支付成功！额度已实时到账"); location.href="/vip";</script>'
-    )
+    return RedirectResponse(url=f"/vip?paid={quote(order_no)}", status_code=303)
 
 
 @app.api_route("/api/pay/notify/epay", methods=["GET", "POST"])
@@ -644,7 +973,9 @@ async def epay_notify(request: Request, db: Session = Depends(get_db)):
         return PlainTextResponse("fail", status_code=400)
 
     trade_no = str(params.get("trade_no", ""))
-    if fulfill_order_idempotent(db, out_trade_no, trade_no=trade_no):
+    if fulfill_order_idempotent(
+        db, out_trade_no, trade_no=trade_no, actor="gateway:epay", ip=_client_ip(request)
+    ):
         return PlainTextResponse("success")
     return PlainTextResponse("fail", status_code=400)
 
@@ -671,7 +1002,9 @@ async def xunhu_notify(request: Request, db: Session = Depends(get_db)):
         return PlainTextResponse("fail", status_code=400)
 
     trade_no = str(params.get("transaction_id", ""))
-    if fulfill_order_idempotent(db, order_no, trade_no=trade_no):
+    if fulfill_order_idempotent(
+        db, order_no, trade_no=trade_no, actor="gateway:xunhu", ip=_client_ip(request)
+    ):
         return PlainTextResponse("success")
     return PlainTextResponse("fail", status_code=400)
 
@@ -679,7 +1012,7 @@ async def xunhu_notify(request: Request, db: Session = Depends(get_db)):
 # -------------------- 管理员接口 --------------------
 
 @app.post("/api/admin/set_tier", dependencies=[Depends(verify_admin)])
-def admin_set_tier(req: SetTierRequest, db: Session = Depends(get_db)):
+def admin_set_tier(req: SetTierRequest, request: Request, db: Session = Depends(get_db)):
     if req.tier not in TIER_POLICIES:
         raise HTTPException(status_code=400, detail=f"Unknown tier: {req.tier}")
     if req.tier != "free" and req.days <= 0:
@@ -699,6 +1032,15 @@ def admin_set_tier(req: SetTierRequest, db: Session = Depends(get_db)):
             .execution_options(synchronize_session=False)
         )
         db.commit()
+    record_audit(
+        db,
+        request,
+        actor="admin",
+        action="admin.set_tier",
+        target=req.user_id,
+        detail=f"tier={req.tier} days={req.days} grant_tokens={req.grant_tokens}",
+    )
+    db.commit()
     db.refresh(user)
     return {
         "ok": True,
@@ -711,7 +1053,7 @@ def admin_set_tier(req: SetTierRequest, db: Session = Depends(get_db)):
 
 
 @app.post("/api/admin/topup", dependencies=[Depends(verify_admin)])
-def admin_topup(req: TopupRequest, db: Session = Depends(get_db)):
+def admin_topup(req: TopupRequest, request: Request, db: Session = Depends(get_db)):
     user = get_or_create_user(db, req.user_id)
     db.execute(
         update(UserQuota)
@@ -719,6 +1061,259 @@ def admin_topup(req: TopupRequest, db: Session = Depends(get_db)):
         .values(token_balance=UserQuota.token_balance + req.tokens)
         .execution_options(synchronize_session=False)
     )
+    record_audit(
+        db,
+        request,
+        actor="admin",
+        action="admin.topup",
+        target=req.user_id,
+        detail=f"tokens={req.tokens}",
+    )
     db.commit()
     db.refresh(user)
     return {"ok": True, "user_id": user.user_id, "token_balance": user.token_balance}
+
+
+@app.get("/api/admin/orders", dependencies=[Depends(verify_admin)])
+def admin_list_orders(
+    status: Annotated[Optional[str], Query()] = None,
+    user_id: Annotated[Optional[str], Query()] = None,
+    limit: Annotated[int, Query(ge=1, le=200)] = 50,
+    offset: Annotated[int, Query(ge=0)] = 0,
+    db: Session = Depends(get_db),
+):
+    close_expired_orders(db)
+    if status and status not in ORDER_STATUS_LABELS:
+        raise HTTPException(status_code=400, detail=f"Unknown status: {status}")
+    query = db.query(PaymentOrder)
+    if status:
+        query = query.filter(PaymentOrder.status == status)
+    if user_id:
+        query = query.filter(PaymentOrder.user_id == user_id)
+    total = query.count()
+    rows = (
+        query.order_by(PaymentOrder.created_at.desc(), PaymentOrder.order_no.desc())
+        .offset(offset)
+        .limit(limit)
+        .all()
+    )
+    return {
+        "total": total,
+        "limit": limit,
+        "offset": offset,
+        "orders": [serialize_order(o) for o in rows],
+    }
+
+
+@app.post("/api/admin/orders/{order_no}/refund", dependencies=[Depends(verify_admin)])
+def admin_refund_order(
+    order_no: str,
+    req: RefundRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    """人工退款登记：仅已支付订单可退款；回收该单发放的 Token（下限 0）并留痕。"""
+    order = db.query(PaymentOrder).filter(PaymentOrder.order_no == order_no).first()
+    if not order:
+        raise HTTPException(status_code=404, detail="订单不存在")
+    if order.status != "paid":
+        label = ORDER_STATUS_LABELS.get(order.status, order.status)
+        raise HTTPException(status_code=400, detail=f"仅已支付订单可退款，当前状态：{label}")
+    now = datetime.now(timezone.utc)
+    reason = (req.reason or "").strip()[:255] or None
+    claimed = db.execute(
+        update(PaymentOrder)
+        .where(PaymentOrder.order_no == order_no, PaymentOrder.status == "paid")
+        .values(status="refunded", refunded_at=now, refund_reason=reason)
+        .execution_options(synchronize_session=False)
+    )
+    if claimed.rowcount != 1:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="订单状态已变更，请刷新后重试")
+    sku = PRODUCT_SKUS.get(order.sku_id)
+    clawback = sku.grant_tokens if sku else 0
+    if clawback > 0:
+        db.execute(
+            update(UserQuota)
+            .where(UserQuota.user_id == order.user_id)
+            .values(
+                token_balance=case(
+                    (UserQuota.token_balance >= clawback, UserQuota.token_balance - clawback),
+                    else_=0,
+                )
+            )
+            .execution_options(synchronize_session=False)
+        )
+    record_audit(
+        db,
+        request,
+        actor="admin",
+        action="admin.refund_order",
+        target=order_no,
+        detail=(
+            f"user={order.user_id} sku={order.sku_id} amount_fen={order.amount_fen} "
+            f"clawback_tokens={clawback} reason={(reason or '')[:120]}"
+        ),
+    )
+    db.commit()
+    fresh = db.query(UserQuota).filter(UserQuota.user_id == order.user_id).first()
+    return {
+        "ok": True,
+        "order_no": order_no,
+        "status": "refunded",
+        "refunded_at": _iso_utc(now),
+        "clawback_tokens": clawback,
+        "token_balance": int(fresh.token_balance if fresh else 0),
+        "tier_unchanged": True,
+    }
+
+
+def _day_range(date_str: Optional[str]):
+    if date_str:
+        try:
+            day = datetime.strptime(date_str, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+        except ValueError:
+            raise HTTPException(status_code=400, detail="date 参数格式应为 YYYY-MM-DD")
+    else:
+        now = datetime.now(timezone.utc)
+        day = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    return day, day + timedelta(days=1)
+
+
+def _reconcile_summary(db: Session, start: datetime, end: datetime) -> dict:
+    rows = (
+        db.query(PaymentOrder)
+        .filter(PaymentOrder.created_at >= start, PaymentOrder.created_at < end)
+        .all()
+    )
+    by_status = {key: 0 for key in ORDER_STATUS_LABELS}
+    by_provider = {}
+    for order in rows:
+        by_status[order.status] = by_status.get(order.status, 0) + 1
+        bucket = by_provider.setdefault(
+            order.provider,
+            {
+                "orders": 0,
+                "paid_orders": 0,
+                "paid_amount_fen": 0,
+                "refunded_orders": 0,
+                "refunded_amount_fen": 0,
+            },
+        )
+        bucket["orders"] += 1
+        if order.status in ("paid", "refunded"):
+            bucket["paid_orders"] += 1
+            bucket["paid_amount_fen"] += order.amount_fen
+        if order.status == "refunded":
+            bucket["refunded_orders"] += 1
+            bucket["refunded_amount_fen"] += order.amount_fen
+    paid_total = sum(item["paid_amount_fen"] for item in by_provider.values())
+    refund_total = sum(item["refunded_amount_fen"] for item in by_provider.values())
+    return {
+        "start": start.isoformat(),
+        "end": end.isoformat(),
+        "timezone": "UTC",
+        "orders_total": len(rows),
+        "by_status": by_status,
+        "by_provider": by_provider,
+        "paid_amount_fen": paid_total,
+        "paid_amount_yuan": f"{paid_total / 100:.2f}",
+        "refunded_amount_fen": refund_total,
+        "refunded_amount_yuan": f"{refund_total / 100:.2f}",
+        "net_amount_fen": paid_total - refund_total,
+        "net_amount_yuan": f"{(paid_total - refund_total) / 100:.2f}",
+    }
+
+
+@app.get("/api/admin/reconcile", dependencies=[Depends(verify_admin)])
+def admin_reconcile(
+    date: Annotated[Optional[str], Query()] = None, db: Session = Depends(get_db)
+):
+    close_expired_orders(db)
+    start, end = _day_range(date)
+    return _reconcile_summary(db, start, end)
+
+
+def _csv_cell(value) -> str:
+    if value is None:
+        return ""
+    text_value = str(value)
+    if text_value[:1] in ("=", "+", "-", "@", "\t", "\r"):
+        return "'" + text_value
+    return text_value
+
+
+@app.get("/api/admin/reconcile/export", dependencies=[Depends(verify_admin)])
+def admin_reconcile_export(
+    date: Annotated[Optional[str], Query()] = None, db: Session = Depends(get_db)
+):
+    """按订单创建时间（UTC 自然日）导出对账 CSV。"""
+    close_expired_orders(db)
+    start, end = _day_range(date)
+    rows = (
+        db.query(PaymentOrder)
+        .filter(PaymentOrder.created_at >= start, PaymentOrder.created_at < end)
+        .order_by(PaymentOrder.created_at.asc(), PaymentOrder.order_no.asc())
+        .all()
+    )
+    buffer = io.StringIO()
+    writer = csv.writer(buffer)
+    writer.writerow(
+        [
+            "order_no", "user_id", "sku_id", "title", "amount_fen", "provider",
+            "status", "status_label", "trade_no", "created_at", "paid_at",
+            "expire_at", "closed_at", "refunded_at", "refund_reason",
+        ]
+    )
+    for order in rows:
+        writer.writerow(
+            [
+                _csv_cell(order.order_no),
+                _csv_cell(order.user_id),
+                _csv_cell(order.sku_id),
+                _csv_cell(order.title),
+                order.amount_fen,
+                _csv_cell(order.provider),
+                _csv_cell(order.status),
+                _csv_cell(ORDER_STATUS_LABELS.get(order.status, order.status)),
+                _csv_cell(order.trade_no),
+                _csv_cell(_iso_utc(order.created_at)),
+                _csv_cell(_iso_utc(order.paid_at)),
+                _csv_cell(_iso_utc(order.expire_at)),
+                _csv_cell(_iso_utc(order.closed_at)),
+                _csv_cell(_iso_utc(order.refunded_at)),
+                _csv_cell(order.refund_reason),
+            ]
+        )
+    filename = f"orders-{start.strftime('%Y%m%d')}.csv"
+    return Response(
+        content="\ufeff" + buffer.getvalue(),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@app.get("/api/admin/audit", dependencies=[Depends(verify_admin)])
+def admin_audit(
+    action: Annotated[Optional[str], Query()] = None,
+    limit: Annotated[int, Query(ge=1, le=200)] = 50,
+    db: Session = Depends(get_db),
+):
+    query = db.query(AuditLog)
+    if action:
+        query = query.filter(AuditLog.action == action)
+    rows = query.order_by(AuditLog.id.desc()).limit(limit).all()
+    return {
+        "logs": [
+            {
+                "id": row.id,
+                "actor": row.actor,
+                "action": row.action,
+                "target": row.target,
+                "detail": row.detail,
+                "ip": row.ip,
+                "created_at": _iso_utc(row.created_at),
+            }
+            for row in rows
+        ]
+    }

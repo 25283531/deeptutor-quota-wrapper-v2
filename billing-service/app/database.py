@@ -1,8 +1,19 @@
-"""独立业务数据库（会员余额、Token 消费流水、支付订单）。"""
+"""独立业务数据库（会员余额、Token 消费流水、支付订单、审计日志）。"""
 
 from datetime import datetime, timezone
-from sqlalchemy import Column, DateTime, Index, Integer, String, create_engine, event, text
+from sqlalchemy import (
+    Column,
+    DateTime,
+    Index,
+    Integer,
+    String,
+    create_engine,
+    event,
+    inspect as sa_inspect,
+    text,
+)
 from sqlalchemy.orm import declarative_base, sessionmaker
+from sqlalchemy.schema import CreateColumn
 
 from .config import DATABASE_URL
 
@@ -64,7 +75,7 @@ class TokenLedger(Base):
 
 
 class PaymentOrder(Base):
-    """支付订单表：支持幂等回调发卡，防止重复入账。"""
+    """支付订单表：支持幂等回调发卡与超时关闭/退款状态机。"""
 
     __tablename__ = "payment_orders"
 
@@ -74,14 +85,50 @@ class PaymentOrder(Base):
     title = Column(String(128), nullable=False)
     amount_fen = Column(Integer, nullable=False)
     provider = Column(String(32), nullable=False)
-    status = Column(String(24), default="pending", nullable=False)  # pending | paid | failed
+    # pending | paid | failed | closed | refunded
+    status = Column(String(24), default="pending", nullable=False)
     trade_no = Column(String(128), nullable=True)
     created_at = Column(DateTime(timezone=True), default=utcnow, nullable=False)
     paid_at = Column(DateTime(timezone=True), nullable=True)
+    expire_at = Column(DateTime(timezone=True), nullable=True)
+    closed_at = Column(DateTime(timezone=True), nullable=True)
+    refunded_at = Column(DateTime(timezone=True), nullable=True)
+    refund_reason = Column(String(255), nullable=True)
+
+
+class AuditLog(Base):
+    """关键操作审计日志（管理员操作、订单履约/退款等），不记录任何密钥。"""
+
+    __tablename__ = "audit_logs"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    actor = Column(String(64), nullable=False)
+    action = Column(String(64), nullable=False, index=True)
+    target = Column(String(128), nullable=True)
+    detail = Column(String(1000), nullable=True)
+    ip = Column(String(64), nullable=True)
+    created_at = Column(DateTime(timezone=True), default=utcnow, nullable=False, index=True)
+
+
+def _migrate_columns():
+    """兼容旧库：为 payment_orders 补齐新增列（SQLite / PostgreSQL 通用）。"""
+    insp = sa_inspect(engine)
+    if "payment_orders" not in insp.get_table_names():
+        return
+    existing = {col["name"] for col in insp.get_columns("payment_orders")}
+    new_columns = ("expire_at", "closed_at", "refunded_at", "refund_reason")
+    with engine.begin() as conn:
+        for name in new_columns:
+            if name in existing:
+                continue
+            column = PaymentOrder.__table__.columns[name]
+            ddl = CreateColumn(column).compile(dialect=engine.dialect)
+            conn.execute(text(f"ALTER TABLE payment_orders ADD COLUMN {ddl}"))
 
 
 def init_db():
     Base.metadata.create_all(bind=engine)
+    _migrate_columns()
     # 兼容 create_all 之前已存在的旧表：补建扣费幂等唯一索引
     if DATABASE_URL.startswith("sqlite"):
         with engine.begin() as conn:

@@ -144,7 +144,9 @@ def test_concurrent_duplicate_deduct_bills_once(db_env):
 def test_admin_topup_uses_atomic_increment(db_env):
     session = db_env.session
     main.get_or_create_user(session, "u-top")
-    out = main.admin_topup(main.TopupRequest(user_id="u-top", tokens=1000), db=session)
+    out = main.admin_topup(
+        main.TopupRequest(user_id="u-top", tokens=1000), make_request(method="POST"), db=session
+    )
     assert out["token_balance"] == 51000
     assert _balance(session, "u-top") == 51000
 

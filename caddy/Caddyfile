@@ -1,6 +1,16 @@
 {$SITE_ADDRESS::80} {
-    # 独立会员中心、悬浮球脚本、支付回调与管理员接口
-    handle /vip* {
+    # 全站基础安全响应头（billing 页面另有更严格 CSP / no-store 由应用层设置）
+    header {
+        X-Content-Type-Options nosniff
+        Referrer-Policy strict-origin-when-cross-origin
+        -Server
+    }
+
+    # 独立会员中心、悬浮球脚本、支付回调与管理员接口（显式匹配 /vip 与 /vip/*，避免吞掉 /vipfoo）
+    handle /vip {
+        reverse_proxy billing-service:8090
+    }
+    handle /vip/* {
         reverse_proxy billing-service:8090
     }
     handle /api/vip/* {

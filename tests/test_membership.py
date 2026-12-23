@@ -324,21 +324,25 @@ def test_internal_deduct_unknown_model_rejected(db_env):
 
 # -------------------- 管理员接口 --------------------
 
+def _admin_req():
+    return make_request(method="POST", path="/api/admin/set_tier")
+
+
 def test_admin_set_tier_is_idempotent_and_grant_is_explicit(db_env):
     session = db_env.session
     req = main.SetTierRequest(user_id="u-admin", tier="pro", days=30)
-    out1 = main.admin_set_tier(req, db=session)
+    out1 = main.admin_set_tier(req, _admin_req(), db=session)
     assert out1["tier"] == "pro"
     assert out1["granted_tokens"] == 0
     assert out1["token_balance"] == 50_000  # 仅首次注册赠送
 
     # 重复 set_tier 不再偷偷发月度额度
-    out2 = main.admin_set_tier(req, db=session)
+    out2 = main.admin_set_tier(req, _admin_req(), db=session)
     assert out2["token_balance"] == 50_000
 
     # 显式 grant_tokens 才增加，且为一次性明确额度
     req2 = main.SetTierRequest(user_id="u-admin", tier="pro", days=30, grant_tokens=1000)
-    out3 = main.admin_set_tier(req2, db=session)
+    out3 = main.admin_set_tier(req2, _admin_req(), db=session)
     assert out3["granted_tokens"] == 1000 and out3["token_balance"] == 51_000
     assert out3["tier_expires_at"].endswith("+00:00")
 
@@ -349,15 +353,21 @@ def test_admin_set_tier_is_idempotent_and_grant_is_explicit(db_env):
         )
 
     # free 清除到期时间
-    out4 = main.admin_set_tier(main.SetTierRequest(user_id="u-admin", tier="free"), db=session)
+    out4 = main.admin_set_tier(
+        main.SetTierRequest(user_id="u-admin", tier="free"), _admin_req(), db=session
+    )
     assert out4["tier"] == "free" and out4["tier_expires_at"] is None
 
     # 付费档 days=0 拒绝、未知档拒绝
     with pytest.raises(HTTPException) as exc:
-        main.admin_set_tier(main.SetTierRequest(user_id="u-admin", tier="pro", days=0), db=session)
+        main.admin_set_tier(
+            main.SetTierRequest(user_id="u-admin", tier="pro", days=0), _admin_req(), db=session
+        )
     assert exc.value.status_code == 400
     with pytest.raises(HTTPException) as exc:
-        main.admin_set_tier(main.SetTierRequest(user_id="u-admin", tier="gold"), db=session)
+        main.admin_set_tier(
+            main.SetTierRequest(user_id="u-admin", tier="gold"), _admin_req(), db=session
+        )
     assert exc.value.status_code == 400
 
 
