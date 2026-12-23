@@ -36,9 +36,17 @@ from .config import (
     is_admin_ip_allowed,
     is_model_allowed,
     mock_payments_allowed,
+    price_per_million_yuan,
     validate_runtime_config,
 )
 from .database import PaymentOrder, SessionLocal, TokenLedger, UserQuota, engine, init_db
+from .membership import (
+    apply_tier_entitlement,
+    describe_tier_status,
+    ensure_utc,
+    normalize_tier,
+    tier_changed,
+)
 from .payment import create_payment_url, verify_epay_callback, verify_xunhu_callback
 from .quota_engine import quota_engine
 
@@ -171,7 +179,7 @@ def get_or_create_user(db: Session, user_id: str) -> UserQuota:
         user = UserQuota(
             user_id=user_id,
             tier="free",
-            token_balance=free_policy.monthly_tokens,
+            token_balance=free_policy.signup_bonus_tokens,
             total_used_tokens=0,
         )
         db.add(user)
@@ -185,15 +193,12 @@ def get_or_create_user(db: Session, user_id: str) -> UserQuota:
             if not user:
                 raise
     else:
-        if user.tier != "free" and user.tier_expires_at:
-            now = datetime.now(timezone.utc)
-            exp = user.tier_expires_at
-            if exp.tzinfo is None:
-                exp = exp.replace(tzinfo=timezone.utc)
-            if now > exp:
-                user.tier = "free"
-                user.tier_expires_at = None
-                db.commit()
+        # 到期/缺到期时间的付费等级统一归一为 free（查询/读写路径一致投影）
+        normalized_tier, normalized_exp = normalize_tier(user.tier, user.tier_expires_at)
+        if tier_changed(user.tier, user.tier_expires_at, normalized_tier, normalized_exp):
+            user.tier = normalized_tier
+            user.tier_expires_at = normalized_exp
+            db.commit()
     return user
 
 
@@ -244,17 +249,13 @@ def fulfill_order_idempotent(db: Session, order_no: str, trade_no: str = "") -> 
             .execution_options(synchronize_session=False)
         )
 
-        # 2. 如有会员等级权益，更新等级与有效期（续费支持顺延）
+        # 2. 会员等级状态机：续费顺延、升级保留剩余时长、低等级购买不降级
         if sku.upgrade_tier and sku.tier_days > 0:
-            base_time = now
-            if user.tier == sku.upgrade_tier and user.tier_expires_at:
-                exp = user.tier_expires_at
-                if exp.tzinfo is None:
-                    exp = exp.replace(tzinfo=timezone.utc)
-                if exp > now:
-                    base_time = exp
-            user.tier = sku.upgrade_tier
-            user.tier_expires_at = base_time + timedelta(days=sku.tier_days)
+            new_tier, new_exp = apply_tier_entitlement(
+                user.tier, user.tier_expires_at, sku, now
+            )
+            user.tier = new_tier
+            user.tier_expires_at = new_exp
         db.commit()
     except Exception:
         # 回滚后订单回到 pending，网关重试可再次履约
@@ -296,10 +297,13 @@ class CreateOrderRequest(BaseModel):
 
 
 class SetTierRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     user_id: str
     tier: str
-    days: int = 30
-    grant_monthly_tokens: bool = True
+    days: int = Field(default=30, ge=0, le=3650)
+    # 仅显式传入时加额度，避免重复调用 set_tier 反复发放"月度额度"
+    grant_tokens: int = Field(default=0, ge=0)
 
 
 class TopupRequest(BaseModel):
@@ -350,7 +354,10 @@ def internal_deduct(req: DeductRequest, request: Request, db: Session = Depends(
     require_signed_identity(request, req.user_id)
     user = get_or_create_user(db, req.user_id)
     total = req.total_tokens or (req.prompt_tokens + req.completion_tokens)
-    weighted = calc_weighted_tokens(req.model, total)
+    try:
+        weighted = calc_weighted_tokens(req.model, total)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
 
     # 扣费幂等：同一 (user_id, request_id) 只入账一次，重复回调返回首次结果
     if req.request_id:
@@ -465,6 +472,7 @@ def list_skus():
                 "description": s.description,
                 "price_yuan": f"{s.price_fen / 100:.2f}",
                 "grant_tokens": s.grant_tokens,
+                "unit_price_per_million_yuan": f"{price_per_million_yuan(s):.2f}",
                 "upgrade_tier": s.upgrade_tier,
                 "tier_days": s.tier_days,
             }
@@ -495,23 +503,28 @@ def get_my_quota(request: Request, db: Session = Depends(get_db)):
         .limit(10)
         .all()
     )
+    def iso_utc(value):
+        utc_value = ensure_utc(value)
+        return utc_value.isoformat() if utc_value else None
+
     return {
         "authenticated": True,
         "user_id": user.user_id,
         "tier": user.tier,
         "tier_display": policy.display_name,
+        "tier_status": describe_tier_status(user.tier, user.tier_expires_at),
         "token_balance": user.token_balance,
         "total_used_tokens": user.total_used_tokens,
         "max_concurrency": policy.max_concurrency,
         "allowed_models": policy.allowed_models,
-        "tier_expires_at": user.tier_expires_at.isoformat() if user.tier_expires_at else None,
+        "tier_expires_at": iso_utc(user.tier_expires_at),
         "recent_usage": [
             {
                 "model": row.model,
                 "prompt_tokens": row.prompt_tokens,
                 "completion_tokens": row.completion_tokens,
                 "weighted_tokens": row.weighted_tokens,
-                "created_at": row.created_at.isoformat(),
+                "created_at": iso_utc(row.created_at),
             }
             for row in ledgers
         ],
@@ -521,7 +534,7 @@ def get_my_quota(request: Request, db: Session = Depends(get_db)):
                 "title": o.title,
                 "amount_yuan": f"{o.amount_fen / 100:.2f}",
                 "status": o.status,
-                "created_at": o.created_at.isoformat(),
+                "created_at": iso_utc(o.created_at),
             }
             for o in orders
         ],
@@ -669,23 +682,32 @@ async def xunhu_notify(request: Request, db: Session = Depends(get_db)):
 def admin_set_tier(req: SetTierRequest, db: Session = Depends(get_db)):
     if req.tier not in TIER_POLICIES:
         raise HTTPException(status_code=400, detail=f"Unknown tier: {req.tier}")
+    if req.tier != "free" and req.days <= 0:
+        raise HTTPException(status_code=400, detail="付费会员必须设置大于 0 天的有效期")
     user = get_or_create_user(db, req.user_id)
-    policy = get_tier_policy(req.tier)
+    now = datetime.now(timezone.utc)
     user.tier = req.tier
     user.tier_expires_at = (
-        datetime.now(timezone.utc) + timedelta(days=req.days) if req.tier != "free" else None
+        now + timedelta(days=req.days) if req.tier != "free" else None
     )
     db.commit()
-    if req.grant_monthly_tokens:
+    if req.grant_tokens > 0:
         db.execute(
             update(UserQuota)
             .where(UserQuota.user_id == user.user_id)
-            .values(token_balance=UserQuota.token_balance + policy.monthly_tokens)
+            .values(token_balance=UserQuota.token_balance + req.grant_tokens)
             .execution_options(synchronize_session=False)
         )
         db.commit()
     db.refresh(user)
-    return {"ok": True, "user_id": user.user_id, "tier": user.tier, "token_balance": user.token_balance}
+    return {
+        "ok": True,
+        "user_id": user.user_id,
+        "tier": user.tier,
+        "tier_expires_at": ensure_utc(user.tier_expires_at).isoformat() if user.tier_expires_at else None,
+        "granted_tokens": req.grant_tokens,
+        "token_balance": user.token_balance,
+    }
 
 
 @app.post("/api/admin/topup", dependencies=[Depends(verify_admin)])

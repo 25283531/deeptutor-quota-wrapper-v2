@@ -2,6 +2,7 @@
 
 import os
 from dataclasses import dataclass
+from decimal import Decimal
 from typing import Dict, List, Optional
 from urllib.parse import urlparse
 
@@ -10,7 +11,8 @@ from urllib.parse import urlparse
 class TierPolicy:
     name: str
     display_name: str
-    monthly_tokens: int
+    rank: int
+    signup_bonus_tokens: int
     max_concurrency: int
     allowed_models: List[str]
 
@@ -20,75 +22,87 @@ class ProductSKU:
     sku_id: str
     title: str
     description: str
-    price_fen: int  # 单位：分（2990 = 29.90 元）
+    price_fen: int  # 单位：分（1990 = 19.90 元）
     grant_tokens: int
     upgrade_tier: Optional[str] = None
     tier_days: int = 0
 
 
+# LiteLLM 实际暴露并可转发的模型（与 litellm/config.yaml 的 model_name 严格一致）
+DELIVERABLE_MODELS: Dict[str, float] = {
+    "tutor-fast": 1.0,
+    "tutor-pro": 2.0,
+}
+
+# 会员权益只承诺可交付模型；不再使用 "*" 通配或未接入的模型名
 TIER_POLICIES: Dict[str, TierPolicy] = {
     "free": TierPolicy(
         name="free",
         display_name="体验版 (Free)",
-        monthly_tokens=50_000,
+        rank=0,
+        signup_bonus_tokens=50_000,
         max_concurrency=2,
-        allowed_models=["tutor-fast", "deepseek-chat", "gpt-4o-mini"],
+        allowed_models=["tutor-fast"],
     ),
     "pro": TierPolicy(
         name="pro",
         display_name="专业版 (Pro)",
-        monthly_tokens=1_000_000,
+        rank=1,
+        signup_bonus_tokens=0,
         max_concurrency=5,
-        allowed_models=["tutor-fast", "tutor-pro", "deepseek-chat", "deepseek-reasoner", "gpt-4o-mini", "gpt-4o"],
+        allowed_models=["tutor-fast", "tutor-pro"],
     ),
     "max": TierPolicy(
         name="max",
         display_name="旗舰版 (Max)",
-        monthly_tokens=5_000_000,
+        rank=2,
+        signup_bonus_tokens=0,
         max_concurrency=15,
-        allowed_models=["*"],
+        allowed_models=["tutor-fast", "tutor-pro"],
     ),
 }
 
 # 售卖套餐与加油包配置
+# 定价约束：所有月卡的单位 Token 价格 <= 加油包单位 Token 价格，且 max 月卡单价 <= pro 月卡单价
+# （validate_runtime_config / 测试会强制校验，避免出现"买月卡不如买加油包"的倒挂）
 PRODUCT_SKUS: Dict[str, ProductSKU] = {
     "pro_monthly": ProductSKU(
         sku_id="pro_monthly",
         title="专业版月卡 (Pro)",
-        description="解锁 tutor-pro 深度推理模型 + 5 并发 + 100 万 Token",
-        price_fen=2990,
-        grant_tokens=1_000_000,
+        description="解锁 tutor-pro 深度推理 + 5 并发 + 120 万 Token；有效期 30 天，到期后剩余 Token 保留",
+        price_fen=1990,  # 19.90 元 / 120 万 Token ≈ 16.58 元/百万
+        grant_tokens=1_200_000,
         upgrade_tier="pro",
         tier_days=30,
     ),
     "max_monthly": ProductSKU(
         sku_id="max_monthly",
         title="旗舰版月卡 (Max)",
-        description="解锁全量模型 + 15 并发 + 500 万 Token",
-        price_fen=9900,
-        grant_tokens=5_000_000,
+        description="解锁 tutor-fast / tutor-pro 全部可用模型 + 15 并发 + 800 万 Token；有效期 30 天",
+        price_fen=9900,  # 99.00 元 / 800 万 Token ≈ 12.38 元/百万
+        grant_tokens=8_000_000,
         upgrade_tier="max",
         tier_days=30,
     ),
     "pack_500k": ProductSKU(
         sku_id="pack_500k",
         title="50 万 Token 加油包",
-        description="永久有效，直接叠加到当前余额",
-        price_fen=990,
+        description="永久有效，直接叠加到当前 Token 余额，不改变会员等级",
+        price_fen=990,  # 9.90 元 / 50 万 Token = 19.80 元/百万
         grant_tokens=500_000,
         upgrade_tier=None,
         tier_days=0,
     ),
 }
 
-MODEL_MULTIPLIERS: Dict[str, float] = {
-    "tutor-fast": 1.0,
-    "deepseek-chat": 1.0,
-    "gpt-4o-mini": 1.0,
-    "tutor-pro": 2.0,
-    "deepseek-reasoner": 2.5,
-    "gpt-4o": 3.0,
-}
+MODEL_MULTIPLIERS: Dict[str, float] = dict(DELIVERABLE_MODELS)
+
+
+def price_per_million_yuan(sku: ProductSKU) -> Decimal:
+    """单位价格：元 / 百万 Token。"""
+    return (Decimal(sku.price_fen) * Decimal(1_000_000)) / (
+        Decimal(100) * Decimal(sku.grant_tokens)
+    )
 
 DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:////data/billing.db")
 REDIS_URL = os.getenv("REDIS_URL", "redis://redis:6379/0")
@@ -226,8 +240,56 @@ def validate_runtime_config() -> None:
     if LEASE_TTL_SECONDS < 30:
         errors.append("LEASE_TTL_SECONDS 必须不少于 30 秒")
 
+    errors.extend(validate_catalog())
+
     if errors:
         raise RuntimeError("启动配置校验失败:\n" + "\n".join(f" - {e}" for e in errors))
+
+
+def validate_catalog() -> List[str]:
+    """校验商业目录与会员权益一致性：模型可交付、定价不倒挂、等级引用有效。"""
+    errors: List[str] = []
+    for tier_name, policy in TIER_POLICIES.items():
+        if "*" in policy.allowed_models:
+            errors.append(f"等级 {tier_name} 不允许使用通配模型 '*'")
+        for model in policy.allowed_models:
+            if model not in MODEL_MULTIPLIERS:
+                errors.append(f"等级 {tier_name} 声明了未登记计费倍率的模型: {model}")
+        if policy.max_concurrency < 1:
+            errors.append(f"等级 {tier_name} 并发上限必须 >= 1")
+        if policy.signup_bonus_tokens < 0:
+            errors.append(f"等级 {tier_name} 注册赠送 Token 不能为负")
+
+    monthly_skus = [s for s in PRODUCT_SKUS.values() if s.upgrade_tier is not None]
+    pack_skus = [s for s in PRODUCT_SKUS.values() if s.upgrade_tier is None]
+    for sku in PRODUCT_SKUS.values():
+        if sku.price_fen <= 0:
+            errors.append(f"SKU {sku.sku_id} 价格必须大于 0")
+        if sku.grant_tokens <= 0:
+            errors.append(f"SKU {sku.sku_id} 发放 Token 必须大于 0")
+        if sku.upgrade_tier is not None:
+            if sku.upgrade_tier not in TIER_POLICIES or sku.upgrade_tier == "free":
+                errors.append(f"SKU {sku.sku_id} 引用了无效等级: {sku.upgrade_tier}")
+            if sku.tier_days <= 0:
+                errors.append(f"SKU {sku.sku_id} 月卡有效期必须大于 0 天")
+
+    for monthly in monthly_skus:
+        for pack in pack_skus:
+            if price_per_million_yuan(monthly) > price_per_million_yuan(pack):
+                errors.append(
+                    f"定价倒挂：{monthly.sku_id} 每百万 Token 单价高于加油包 {pack.sku_id}"
+                )
+    for low in monthly_skus:
+        for high in monthly_skus:
+            if low is high:
+                continue
+            low_rank = TIER_POLICIES.get(low.upgrade_tier, TIER_POLICIES["free"]).rank
+            high_rank = TIER_POLICIES.get(high.upgrade_tier, TIER_POLICIES["free"]).rank
+            if high_rank > low_rank and price_per_million_yuan(high) > price_per_million_yuan(low):
+                errors.append(
+                    f"定价倒挂：高等级 {high.sku_id} 每百万 Token 单价高于低等级 {low.sku_id}"
+                )
+    return errors
 
 
 def get_tier_policy(tier: str) -> TierPolicy:
@@ -238,11 +300,12 @@ def is_model_allowed(tier: str, model: Optional[str]) -> bool:
     if not model:
         return True
     policy = get_tier_policy(tier)
-    if "*" in policy.allowed_models:
-        return True
     return model in policy.allowed_models
 
 
 def calc_weighted_tokens(model: str, total_tokens: int) -> int:
-    multiplier = MODEL_MULTIPLIERS.get(model, 1.0)
+    """未登记计费倍率的模型一律拒绝，避免新模型按 1.0 倍率静默亏损。"""
+    if model not in MODEL_MULTIPLIERS:
+        raise ValueError(f"未登记计费倍率的模型: {model}")
+    multiplier = MODEL_MULTIPLIERS[model]
     return max(1, int(round(total_tokens * multiplier)))

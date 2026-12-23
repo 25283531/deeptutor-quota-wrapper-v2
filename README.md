@@ -12,7 +12,7 @@
    - 实时显示当前会员等级与剩余 Token，低余额红点提醒，点击一键跳转 `/vip` 充值页。
 3. **可插拔支付回调与幂等发卡 (`payment.py` + `PaymentOrder`)**：
    - 内置 `mock`（本地一键模拟支付）、`epay`（彩虹易支付）、`xunhu`（虎皮椒）三种模式。
-   - 订单履约采用幂等校验，同一订单多次回调绝不重复加额度；会员续费自动顺延到期时间。
+   - 订单履约采用幂等校验，同一订单多次回调绝不重复加额度；会员状态机按等级比较处理续费/升级/低等级购买（详见下方"商业模型与会员状态机"）。
 
 ## 快速联调与验证
 
@@ -29,6 +29,40 @@
 - overlay 的 `sitecustomize.py` 会通过镜像 `site-packages` 中的 `.pth` 注入 `sys.path`，避免 DeepTutor 镜像内 supervisor 为后端进程覆盖 `PYTHONPATH=/app` 时钩子失效（1.7.5 实测）。
 - 路由器/宿主已有 DeepTutor 时，新的测试栈使用独立 compose 项目名（如 `-p deeptutor-quota-test`）与独立数据目录，不影响现有容器。
 - 本地用 `mock` 支付验证时，`PUBLIC_BASE_URL` 需保持 `http://localhost`（启动守卫要求），`mock` 收银台 `pay_url` 为相对路径，从局域网通过 `http://<宿主IP>:<HTTP_PORT>` 访问同样可用。
+
+## 商业模型与会员状态机
+
+### 套餐与定价（单位 Token 价格按月卡 ≤ 加油包校验）
+
+| SKU | 价格 | 发放 Token | 折算单价（元/百万 Token） | 有效期 | 等级与权益 |
+|-----|------|-----------|---------------------------|--------|-----------|
+| `pro_monthly` 专业版月卡 | ¥19.90 | 1,200,000 | 16.58 | 30 天（续费顺延） | 升/续 `pro`：可用 `tutor-fast`、`tutor-pro`，最大并发 5 |
+| `max_monthly` 旗舰版月卡 | ¥99.00 | 8,000,000 | 12.38 | 30 天（续费顺延） | 升/续 `max`：可用 `tutor-fast`、`tutor-pro`，最大并发 15 |
+| `pack_500k` 50 万 Token 加油包 | ¥9.90 | 500,000 | 19.80 | 永久有效 | 不改变会员等级 |
+| `free` 体验版 | 免费 | 注册一次性赠 50,000 | — | 永久 | 仅可用 `tutor-fast`，最大并发 2 |
+
+- **可交付模型单一来源**：LiteLLM 实际只暴露 `tutor-fast`、`tutor-pro` 两个模型；`TIER_POLICIES` 不再使用 `"*"` 通配或未接入模型名。`tests/test_membership.py` 会强制校验目录模型集合与 `litellm/config.yaml` 的 `model_name` 完全一致。
+- **计费倍率**：`tutor-fast` ×1.0、`tutor-pro` ×2.0；未登记倍率的模型在 `/internal/check` 与 `calc_weighted_tokens` 均直接拒绝（fail-closed），不会按 1.0 静默计费。扣费金额 = 实际 Token × 倍率，从余额扣除。
+- **额度口径**：`TierPolicy.signup_bonus_tokens` 仅表示新用户首次建档一次性赠送（免费档 50,000）；月卡的发放在各自 SKU 的 `grant_tokens` 中一次性明确发放，**不存在自动按月重置/重复赠送**。管理员 `POST /api/admin/set_tier` 不再有 `grant_monthly_tokens` 字段，改为显式传入 `grant_tokens`（默认 0），重复调用不会凭空发额度。
+- **会员状态机**（`billing-service/app/membership.py`）：
+  - 归一：付费等级缺少到期时间或 `tier_expires_at <= now` 时自动降回 `free`（保留剩余 Token 余额，不删除流水）；`free` 无到期时间。
+  - 续费：同等级购买时从原到期时间顺延 `tier_days`。
+  - 升级：立即切换为新等级，并保留原等级剩余时长（新到期时间 = 原到期时间 + 新时长）。
+  - 低等级购买保护：当前高等级未到期时购买低等级月卡，只增加 Token 余额，**不降级、不缩短剩余时长**。
+  - 到期：`free` 档仍可继续使用 `tutor-fast`，剩余 Token 余额保留；前端展示 `tier_status`（`active` / `expired` / `free`）与带 UTC 偏移的 `tier_expires_at`。
+  - 目前不提供自动续费/到期自动扣款；退款与开票流程需在上线前按运营政策补齐（见上线检查清单）。
+
+## 上线前检查清单
+
+- [ ] 完成 P0 修复并通过 `pytest -q`（含身份边界、账务幂等、回调绑定、流式计费与重试）
+- [ ] 所有密钥使用强随机值，启动守卫无占位/空/短密钥告警；`PAYMENT_PROVIDER` 已切为真实渠道并关闭 `ALLOW_MOCK_PAYMENTS`
+- [ ] 真实支付沙箱端到端通过：重复回调只发一次、金额/商户号/通道不一致拒绝、异步回跳可查到账
+- [ ] 镜像 digest、`requirements.lock` 与配置提交一致；路由器/生产 `docker ps` 6 个服务均 `healthy`
+- [ ] 定价与权益文案复核：月卡单价不高于加油包；未宣称未交付模型/功能；页面与 README 一致
+- [ ] 备份任务已验证（`scripts/backup.sh` 可产出并校验归档），明确 RPO/RTO 与备份保留周期
+- [ ] 域名 HTTPS、管理员接口仅内网/白名单可达、限速与访问审计就绪
+- [ ] 准备退款/客诉/发票/服务变更通知口径与客服入口（当前系统仅提供订单与流水查询，退款需走支付渠道后台）
+- [ ] 配置监控与告警：billing `/health`、litellm、redis、支付回调失败日志与扣费死信文件 `DEDUCT_DEAD_LETTER_PATH`
 
 ## 镜像锁定、健康检查与运维
 
@@ -89,6 +123,7 @@ pytest -q
 - `test_payment_callbacks.py`：易支付/虎皮椒/模拟支付回调验签、金额/商户号/通道绑定、已支付订单篡改拒绝、GET/POST 与响应体口径
 - `test_stream_retry.py`：流式缺 usage 估算、多来源 usage 提取、扣费失败重试/死信、lease 透传
 - `test_health.py`：`/health` 正常返回 200、Redis 异常返回 503、`quota_engine.ping`
+- `test_membership.py`：SKU 定价不倒挂、可交付模型与 LiteLLM 配置一致、模型权限与未知模型 fail-closed、续费/升级/低等级购买/到期归一状态机、管理员显式 `grant_tokens`（重复 set_tier 不重复发额度）与 UTC 时间序列化
 - `test_deploy_assets.py`：overlay `.pth`、`DATA_ROOT` 绑定、可配置端口、镜像 digest 锁定、healthcheck 与 `service_healthy` 依赖、依赖锁文件与备份脚本
 
 CI：`.github/workflows/ci.yml` 在 push / PR 到 `main` 时使用 Python 3.12 安装依赖、执行编译检查和 `pytest -q`。

@@ -72,11 +72,11 @@ def test_epay_valid_callback_grants_and_is_idempotent(db_env):
     assert resp.headers.get("content-type", "").startswith("text/plain")
     assert get_order(session, "EP-1").status == "paid"
     assert get_order(session, "EP-1").trade_no == "E-TRADE-1"
-    assert balance(session, "u-ep") == 1_050_000  # 50k 初始 + 1M pro 月卡
+    assert balance(session, "u-ep") == 1_250_000  # 50k 初始 + 120 万 pro 月卡
 
     again = epay_call(session, signed_epay_params("EP-1", money="29.90", trade_no="E-TRADE-1"))
     assert again.status_code == 200 and again.body == b"success"
-    assert balance(session, "u-ep") == 1_050_000
+    assert balance(session, "u-ep") == 1_250_000
 
 
 def test_epay_tampered_amount_rejected_even_when_paid(db_env):
@@ -151,12 +151,12 @@ def test_xunhu_valid_callback_and_validation(db_env):
     ok = xunhu_call(session, signed_xunhu_params("XH-1", total_fee="99.00"))
     assert ok.status_code == 200 and ok.body == b"success"
     assert get_order(session, "XH-1").status == "paid"
-    assert balance(session, "u-xh1") == 5_050_000
+    assert balance(session, "u-xh1") == 8_050_000
 
     # 已支付订单金额被篡改仍拒绝
     wrong_paid = xunhu_call(session, signed_xunhu_params("XH-1", total_fee="0.01"))
     assert wrong_paid.status_code == 400 and wrong_paid.body == b"fail"
-    assert balance(session, "u-xh1") == 5_050_000
+    assert balance(session, "u-xh1") == 8_050_000
 
     add_order(session, "XH-2", "xunhu", 9900, "u-xh2", sku="max_monthly")
     assert xunhu_call(session, signed_xunhu_params("XH-2", appid="other-appid")).status_code == 400
