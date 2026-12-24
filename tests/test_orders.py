@@ -97,13 +97,18 @@ def test_expired_order_is_closed_and_cannot_be_paid(db_env, monkeypatch):
         )
     assert exc.value.status_code == 400
 
+    # H1：过期订单收到成功回调不自动履约，进迟到付款异常队列人工处置
     resp = asyncio.run(
         main.mock_notify(
             make_request(path="/api/pay/notify/mock", method="POST", form={"order_no": "O-EXP"}),
             db=session,
         )
     )
-    assert resp.status_code == 400 and resp.body == b"fail"
+    assert resp.status_code == 303
+    session.expire_all()
+    order = session.query(PaymentOrder).filter_by(order_no="O-EXP").first()
+    assert order.status == "closed" and order.late_payment_status == "queued"
+    assert _balance(session, "u-exp") is None  # 未自动履约
 
 
 def test_get_my_quota_closes_expired_orders_and_labels_status(db_env):
@@ -192,7 +197,7 @@ def test_refund_claws_back_tokens_marks_refunded_and_audits(db_env):
 
     out = main.admin_refund_order(
         "O-REFUND",
-        main.RefundRequest(reason="用户申请退款"),
+        main.RefundRequest(reason="用户申请退款", confirm_legacy=True),
         _admin_req(),
         db=session,
     )
@@ -233,7 +238,7 @@ def test_refund_clamps_balance_at_zero(db_env):
     assert main.fulfill_order_idempotent(session, "O-LOW", "T-LOW") is True
     session.query(UserQuota).filter_by(user_id="u-low").update({"token_balance": 100})
     session.commit()
-    out = main.admin_refund_order("O-LOW", main.RefundRequest(), _admin_req(), db=session)
+    out = main.admin_refund_order("O-LOW", main.RefundRequest(confirm_legacy=True), _admin_req(), db=session)
     assert out["clawback_tokens"] == 1_200_000 and out["token_balance"] == 0
     assert _balance(session, "u-low") == 0
 
