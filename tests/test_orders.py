@@ -199,12 +199,13 @@ def test_refund_claws_back_tokens_marks_refunded_and_audits(db_env):
     assert out["ok"] is True and out["status"] == "refunded"
     assert out["clawback_tokens"] == 1_200_000
     assert out["token_balance"] == 50_000
-    assert out["tier_unchanged"] is True
+    # 批1：退款冲销 entitlement 并重算等级（pro 单退掉后回落 free）
+    assert out["tier_unchanged"] is False and out["tier"] == "free"
     order = session.query(PaymentOrder).filter_by(order_no="O-REFUND").first()
     assert order.status == "refunded" and order.refunded_at is not None
     assert order.refund_reason == "用户申请退款"
     session.expire_all()
-    assert session.query(UserQuota).filter_by(user_id="u-refund").first().tier == "pro"
+    assert session.query(UserQuota).filter_by(user_id="u-refund").first().tier == "free"
 
     logs = session.query(AuditLog).filter_by(action="admin.refund_order").all()
     assert len(logs) == 1 and logs[0].target == "O-REFUND" and logs[0].actor == "admin"
