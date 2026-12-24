@@ -1189,8 +1189,10 @@ def admin_refund_order(
     request: Request,
     db: Session = Depends(get_db),
 ):
-    """人工退款登记：仅已支付订单可退款；按订单快照回收 Token（下限 0）、
-    冲销该单 entitlement 事件并重算等级，账本记 reversal 行。"""
+    """人工退款登记（仅全额退款，不支持部分退款）：仅已支付订单可退款；
+    按订单快照回收 Token（下限 0），账本 reversal 行记实际回收量
+    min(回收前余额, 应回收量)，保证账本与余额变动对账一致；
+    冲销该单 entitlement 事件并重算等级。"""
     order = db.query(PaymentOrder).filter(PaymentOrder.order_no == order_no).first()
     if not order:
         raise HTTPException(status_code=404, detail="订单不存在")
@@ -1213,25 +1215,34 @@ def admin_refund_order(
     if claimed.rowcount != 1:
         db.rollback()
         raise HTTPException(status_code=409, detail="订单状态已变更，请刷新后重试")
-    # 回收量以建单快照为准；legacy 订单无快照才回退当前 config
+    # 回收量以建单快照为准；legacy 订单无快照才回退当前 config。
+    # legacy 缺口（登记，H1/H3 前关闭）：无快照回收量可能与实际发放不一致，
+    # 且批1 前履约的订单无 entitlement 事件，退款后等级不自动重算，
+    # 需人工核对后用 set_tier 处置（见 README/ROADMAP 已知缺口）
+    legacy_refund = order.grant_tokens is None or order.pricing_version in (None, LEGACY_VERSION)
     if order.grant_tokens is not None:
         clawback = int(order.grant_tokens)
     else:
         sku = PRODUCT_SKUS.get(order.sku_id)
         clawback = sku.grant_tokens if sku else 0
-    if clawback > 0:
+    # 实际回收量：已消耗部分无法回收，账本只记实际从余额扣走的量，
+    # 否则 reversal 全额与余额实际变动对不上（差额不形成欠账）
+    user = db.query(UserQuota).filter(UserQuota.user_id == order.user_id).first()
+    balance_before = int(user.token_balance) if user else 0
+    actual_clawback = min(balance_before, clawback) if clawback > 0 else 0
+    if actual_clawback > 0:
         db.execute(
             update(UserQuota)
             .where(UserQuota.user_id == order.user_id)
             .values(
                 token_balance=case(
-                    (UserQuota.token_balance >= clawback, UserQuota.token_balance - clawback),
+                    (UserQuota.token_balance >= actual_clawback,
+                     UserQuota.token_balance - actual_clawback),
                     else_=0,
                 )
             )
             .execution_options(synchronize_session=False)
         )
-    user = db.query(UserQuota).filter(UserQuota.user_id == order.user_id).first()
     tier_before = user.tier if user else "free"
     # entitlement 冲销：该单发放事件 reversed + reversal 事件留痕 + 等级重算
     reversed_events = (
@@ -1269,8 +1280,8 @@ def admin_refund_order(
                 model="refund_reversal",
                 prompt_tokens=0,
                 completion_tokens=0,
-                total_tokens=-clawback,
-                weighted_tokens=-clawback,
+                total_tokens=-actual_clawback,
+                weighted_tokens=-actual_clawback,
                 request_id=f"refund:{order_no}",
                 pricing_version=order.pricing_version or LEGACY_VERSION,
                 multiplier=None,
@@ -1289,7 +1300,9 @@ def admin_refund_order(
         target=order_no,
         detail=(
             f"user={order.user_id} sku={order.sku_id} amount_fen={order.amount_fen} "
-            f"clawback_tokens={clawback} reason={(reason or '')[:120]}"
+            f"clawback_tokens={clawback} actual_clawback_tokens={actual_clawback} "
+            f"legacy={int(legacy_refund)} "
+            f"reason={(reason or '')[:120]}"
         ),
     )
     db.commit()
@@ -1301,6 +1314,13 @@ def admin_refund_order(
         "status": "refunded",
         "refunded_at": _iso_utc(now),
         "clawback_tokens": clawback,
+        "actual_clawback_tokens": actual_clawback,
+        "legacy": legacy_refund,
+        "legacy_warning": (
+            "legacy 订单无建单快照：回收量按当前 config 回退、等级未自动重算，"
+            "请人工核对后用 set_tier 处置"
+            if legacy_refund else None
+        ),
         "token_balance": int(fresh.token_balance if fresh else 0),
         "tier_unchanged": tier_after == tier_before,
         "tier": tier_after,
