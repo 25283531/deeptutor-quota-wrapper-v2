@@ -113,7 +113,7 @@
 | `frontend-injector` | `nginx:alpine@sha256:25a0ee12…c2c8` |
 | `redis` | `redis:7-alpine@sha256:7f7d30b7…7fbe` |
 | `litellm` | `ghcr.io/berriai/litellm:main-latest@sha256:19f8eb4a…dd60` |
-| `deeptutor` | `DEEPTUTOR_IMAGE_TAG=1.7.5@sha256:2b7cfd27…d425`（`.env` 可覆盖，格式 `tag@sha256:...`） |
+| `deeptutor` | `DEEPTUTOR_IMAGE_TAG=1.7.7@sha256:288c5a73…f594`（`.env` 可覆盖，格式 `tag@sha256:...`） |
 | `billing-service` | `FROM python:3.12-slim@sha256:5b5fe805…5016` |
 
 升级流程：查询新版本 digest → 同步更新 `docker-compose.yml` / `Dockerfile` / `.env.example` → `python -m pytest -q` → 路由器/宿主机 `docker compose up -d --build` → 核对 `docker ps` 全部 `healthy` 与 `/health` 返回。
