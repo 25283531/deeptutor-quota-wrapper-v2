@@ -20,6 +20,7 @@
     skus: [],
     skusError: false,
     busySku: null,
+    idempotencyKeys: {},
     busyOrder: null,
     paidTimer: null,
     pendingTimer: null,
@@ -498,6 +499,21 @@
     renderSkus();
   }
 
+  function idempotencyKeyFor(skuId) {
+    // 同一 SKU 的重试复用同一 Idempotency-Key，避免网络重试重复建单；
+    // 成功跳转后页面离开，失败保留 key 供重试（服务端终态释放）
+    if (!state.idempotencyKeys[skuId]) {
+      var rand = "";
+      if (window.crypto && window.crypto.randomUUID) {
+        rand = window.crypto.randomUUID();
+      } else {
+        rand = Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 14);
+      }
+      state.idempotencyKeys[skuId] = "vip-" + rand;
+    }
+    return state.idempotencyKeys[skuId];
+  }
+
   async function buySku(skuId) {
     if (state.busySku) return;
     state.busySku = skuId;
@@ -505,7 +521,10 @@
     try {
       var data = await api("/api/pay/create", {
         method: "POST",
-        headers: Object.assign({ "Content-Type": "application/json" }, authHeaders()),
+        headers: Object.assign(
+          { "Content-Type": "application/json", "Idempotency-Key": idempotencyKeyFor(skuId) },
+          authHeaders()
+        ),
         body: JSON.stringify({ sku_id: skuId }),
       });
       if (!data.pay_url) throw new Error("未获取到支付链接");

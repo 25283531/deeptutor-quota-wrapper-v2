@@ -125,6 +125,16 @@ class PaymentOrder(Base):
     """支付订单表：支持幂等回调发卡与超时关闭/退款状态机。"""
 
     __tablename__ = "payment_orders"
+    __table_args__ = (
+        # H1：渠道流水号全局唯一（空值不冲突，partial index，SQLite/PG 通用语法）
+        Index(
+            "uq_payment_orders_trade_no", "trade_no", unique=True,
+            sqlite_where=text("trade_no IS NOT NULL AND trade_no <> ''"),
+            postgresql_where=text("trade_no IS NOT NULL AND trade_no <> ''"),
+        ),
+        # H1：建单幂等键同用户唯一（NULL 不冲突）
+        Index("uq_payment_orders_user_idem", "user_id", "idempotency_key", unique=True),
+    )
 
     order_no = Column(String(64), primary_key=True, index=True)
     user_id = Column(String(128), index=True, nullable=False)
@@ -154,6 +164,34 @@ class PaymentOrder(Base):
     late_payment_status = Column(String(24), default="none", nullable=True)
     refund_amount_fen = Column(Integer, nullable=True)
     refund_trade_no = Column(String(128), nullable=True)
+    # H1 建单幂等键（客户端 Idempotency-Key）；订单 closed/failed 时释放以便复用
+    idempotency_key = Column(String(128), nullable=True)
+
+
+class LatePaymentCase(Base):
+    """迟到付款异常队列：过期/关闭订单收到成功回调时入队，不自动履约/退款，
+    管理员人工核对后二选一（按快照履约 / 渠道退款标记），目标 24 小时内处置。"""
+
+    __tablename__ = "late_payment_cases"
+    __table_args__ = (
+        Index("uq_late_payment_order", "order_no", unique=True),
+        Index("ix_late_payment_status_created", "status", "created_at"),
+    )
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    order_no = Column(String(64), nullable=False, index=True)
+    user_id = Column(String(128), nullable=False, index=True)
+    provider = Column(String(32), nullable=False)
+    trade_no = Column(String(128), nullable=True)
+    paid_amount_fen = Column(Integer, nullable=True)
+    # queued | fulfilled | refund_marked
+    status = Column(String(24), default="queued", nullable=False)
+    callback_count = Column(Integer, default=1, nullable=False)
+    created_at = Column(DateTime(timezone=True), default=utcnow, nullable=False)
+    updated_at = Column(DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False)
+    resolved_at = Column(DateTime(timezone=True), nullable=True)
+    resolved_by = Column(String(64), nullable=True)
+    resolution_note = Column(String(500), nullable=True)
 
 
 class AuditLog(Base):
@@ -177,6 +215,7 @@ _MIGRATION_COLUMNS = {
         "pricing_version", "grant_tokens", "snapshot_tier", "snapshot_tier_days",
         "paid_amount_fen", "callback_count", "last_callback_at",
         "late_payment_status", "refund_amount_fen", "refund_trade_no",
+        "idempotency_key",
     ),
     "token_ledgers": ("pricing_version", "multiplier", "entry_type", "order_no"),
 }
@@ -226,6 +265,35 @@ def migrate_db(bind_engine=None):
             ))
             conn.execute(text(
                 "UPDATE token_ledgers SET entry_type='usage' WHERE entry_type IS NULL"
+            ))
+        if "payment_orders" in tables:
+            # H1：空 trade_no 归一为 NULL（不参与唯一约束）
+            conn.execute(text(
+                "UPDATE payment_orders SET trade_no=NULL WHERE trade_no=''"
+            ))
+            # H1：历史重复 trade_no 去重（不丢数据）：同组保留最早一单原值，
+            # 其余追加 #dup-<order_no> 后缀保留原流水号前缀可追溯，再建唯一索引
+            dup_rows = conn.execute(text(
+                "SELECT trade_no FROM payment_orders WHERE trade_no IS NOT NULL "
+                "GROUP BY trade_no HAVING COUNT(*) > 1"
+            )).fetchall()
+            for (dup_trade_no,) in dup_rows:
+                rows = conn.execute(text(
+                    "SELECT order_no FROM payment_orders WHERE trade_no=:t "
+                    "ORDER BY created_at ASC, order_no ASC"
+                ), {"t": dup_trade_no}).fetchall()
+                for (dup_order_no,) in rows[1:]:
+                    conn.execute(text(
+                        "UPDATE payment_orders SET trade_no=:v WHERE order_no=:o"
+                    ), {"v": f"{dup_trade_no}#dup-{dup_order_no}"[:128], "o": dup_order_no})
+            conn.execute(text(
+                "CREATE UNIQUE INDEX IF NOT EXISTS uq_payment_orders_trade_no "
+                "ON payment_orders (trade_no) "
+                "WHERE trade_no IS NOT NULL AND trade_no <> ''"
+            ))
+            conn.execute(text(
+                "CREATE UNIQUE INDEX IF NOT EXISTS uq_payment_orders_user_idem "
+                "ON payment_orders (user_id, idempotency_key)"
             ))
         if eng.dialect.name == "sqlite" and "token_ledgers" in tables:
             conn.execute(text(
