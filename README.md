@@ -93,10 +93,12 @@
 | 方法与路径 | 说明 |
 |-----------|------|
 | `GET /api/admin/orders?status=&user_id=&limit=&offset=` | 订单列表（自动先关闭过期 pending 单），返回含 `status_label`、各 UTC 时间字段 |
-| `POST /api/admin/orders/{order_no}/refund` | 人工退款登记，body `{"reason":"..."}`；仅 `paid` 可退、**仅全额退款（不支持部分退款）**，原子改为 `refunded`，按订单快照回收发放 Token（下限 0，账本 reversal 记实际回收量），冲销该单 entitlement 并重算等级，记录 `refunded_at/refund_reason/refund_amount_fen` 与审计；返回 `clawback_tokens`（应回收）、`actual_clawback_tokens`（实际回收）、`tier_unchanged` 与重算后 `tier/tier_expires_at` |
+| `POST /api/admin/orders/{order_no}/refund` | 人工退款登记，body `{"reason":"..."}`（legacy 订单另须 `confirm_legacy=true`，可带 `manual_clawback_tokens/manual_tier/manual_tier_days`）；仅 `paid` 可退、**仅全额退款（不支持部分退款）**，原子改为 `refunded`，按订单快照回收发放 Token（下限 0，账本 reversal 记实际回收量），冲销该单 entitlement 并重算等级，记录 `refunded_at/refund_reason/refund_amount_fen` 与审计；返回 `clawback_tokens`（应回收）、`actual_clawback_tokens`（实际回收）、`tier_unchanged` 与重算后 `tier/tier_expires_at` |
 | `GET /api/admin/reconcile?date=YYYY-MM-DD` | 按订单创建时间（UTC 自然日）汇总：状态计数、各渠道支付/退款金额与净额 |
 | `GET /api/admin/reconcile/export?date=YYYY-MM-DD` | 导出对账 CSV（UTF-8 BOM，公式注入防护：以 `=/+/-/@` 开头的单元格加 `'` 前缀） |
 | `GET /api/admin/audit?action=&limit=` | 查询审计日志 |
+| `GET /api/admin/late_payments?status=queued` | 迟到付款异常队列（含 `age_seconds/overdue`，24h 处置目标） |
+| `POST /api/admin/late_payments/{order_no}/resolve` | 人工处置迟到付款：`action=fulfill` 按快照履约 / `action=refund_mark` 登记渠道已退款 |
 
 - 订单新增 `expire_at`（创建时 = 当前时间 + `ORDER_TTL_MINUTES`，默认 30 分钟）、`closed_at`、`refunded_at`、`refund_reason`；启动时 `init_db()` 自动为旧库补列（SQLite/PostgreSQL 通用 `ALTER TABLE ADD COLUMN`）。
 
@@ -104,15 +106,24 @@
 
 - **价格版本表 `pricing_versions`**：SKU 价格/发放/等级/天数与模型倍率以 JSON 快照存版本行；当前 config 播种为 `v1`，config 调价后下一次建单/扣费自动生成新版本（`v2`…），旧版本保留不改。订单建单写入 `pricing_version/amount_fen/grant_tokens/snapshot_tier/snapshot_tier_days/provider` 快照，**履约与退款回收以订单快照为准**，后续调价不影响已建订单。扣费账本 `token_ledgers` 写入当时 `pricing_version` 与 `multiplier` 快照。
 - **Entitlement 账本 `entitlement_events`**：履约写 `grant/deferred` 事件，当前等级由未冲销事件按序重放重算（同档续费顺延、升级保留剩余时长、低等级排队接续、退款冲销后回落）；排队接续记 `consume`、到期记 `expire`、退款记 `refund_reversal`。历史/管理员既有等级首次写事件时固化为 `baseline`（只确证等级与到期，不伪造来源）；管理员 `set_tier` supersede 既有事件并写 `manual` 事件。
-- **H1 预留字段**：订单表已一次加齐 `paid_amount_fen/callback_count/last_callback_at/late_payment_status/refund_amount_fen/refund_trade_no`，批1 不实现迟到付款队列等 H1 行为（`late_payment_status` 恒为 `none`）。
+- **H1 支付硬化（已落地）**：`paid_amount_fen/callback_count/last_callback_at/late_payment_status/refund_amount_fen/refund_trade_no` 已启用（见下「支付硬化（批H1）」）。
 - **迁移（幂等）**：`init_db()` → `migrate_db()` 建新表、为旧表逐列补齐（SQLite/PostgreSQL 通用），可重复执行。回填规则：历史订单/账本 `pricing_version='legacy'`；快照列（`grant_tokens/snapshot_tier/snapshot_tier_days/multiplier`）无法确证留 `NULL`，**不按当前 config 伪造**；账本 `entry_type` 历史行置 `usage`。无快照的 legacy 订单履约/退款回退当前 config（与批1 前行为一致）。
 - **备份与回滚**：迁移前先备份——SQLite 复制 DB 文件或跑 `scripts/backup.sh`（见下文），PostgreSQL 用 `pg_dump` 导出。回滚 = 停服务后恢复备份并切回上一版代码/镜像；新增表与列为纯增量，旧代码忽略新列也可运行，但批1 后产生的快照/事件数据在旧代码下不被使用，恢复备份是唯一完整回滚。
-- 过期 pending 单会在查询额度、创建/续付订单、管理查询、收银台打开与支付回调校验时被原子置为 `closed`；关闭后的订单不可支付、不可打开收银台、回调返回 fail。
+- 过期 pending 单会在查询额度、创建/续付订单、管理查询、收银台打开时被原子置为 `closed`；关闭后的订单不可续付、不可打开收银台；若仍收到支付成功回调（迟到付款），不自动履约/退款，进异常队列人工处置（见下）。
 - 退款只做站内 Token 回收、entitlement 冲销与状态留痕，**仅全额退款、不支持部分退款**，真实资金退款需在支付渠道后台操作后在此登记；等级按剩余 entitlement 事件自动重算，无需再用 `set_tier` 单独调整（管理员直设仍为权威覆盖，会 supersede 既有事件）。
-- **已知缺口（登记，须在批H1/H3 扩围与真实支付前关闭）**：
-  - **legacy 订单退款**：批1 前订单无建单快照、无 entitlement 事件，退款回收量只能回退当前 config（可能与实际发放不一致），且等级不自动重算。退款响应带 `legacy: true` 与 `legacy_warning`，审计 detail 记 `legacy=1`；处置为人工核对实际发放/剩余权益后用 `set_tier` 调整。关闭条件：H1/H3 前完成 legacy entitlement 回填方案或人工处置流程验证并留痕，在此之前 legacy 退款不得自动放行扩围。
-  - **Postgres 未真机验证**：批1 迁移/重放/退款仅在 SQLite 测试通过，PostgreSQL 路径（`ALTER TABLE`、时区、并发语义）未验证。批H1/H3 须补真 Postgres 组件测试（迁移幂等、履约/退款/重算）作为验收证据，未补前不得宣称 Postgres 已验证。
+- **已知缺口状态（批H1 更新）**：
+  - **legacy 订单退款（H1 已给正式处置，关闭自动放行风险）**：legacy 退款必须管理员显式 `confirm_legacy=true`（未确认 409 不改状态），可传 `manual_clawback_tokens`（人工核对实际发放量，不再回退 config）与 `manual_tier/manual_tier_days`（人工等级处置，写 manual 事件）；响应带 `legacy/legacy_warning`，审计记 `legacy/confirm_legacy/manual_*`。剩余：历史订单本身无快照的事实不变，未传手工值时仍回退 config 且等级不自动重算，靠人工核对兜底。
+  - **Postgres 真组件（H1 已验证一轮）**：`tests/test_postgres_h1.py` 在 embedded PostgreSQL 16.2 上验证迁移幂等（含重复 trade_no 去重）、唯一索引、迟到入队、人工履约、退款冲销；该测试需 `DT_PG_TEST_URL` 才运行，CI 未配置时跳过。生产 PG 的并发/连接池语义仍属 H3 范围，未宣称全面验证。
   - **批H3 待办（次要，只登记）**：读路径 `get_or_create_user` 内 recompute 并发写竞争；queued 事件窗口整体已过期时直接转 `expired`（未经历 consume）的状态/留痕口径；退首单（同档多单退最早一单）后到期时间提前的用户文案说明。
+
+### 支付硬化（批H1）
+
+- **resume 通道绑定**：续付（`/api/pay/resume`、建单幂等重放、mock 收银台）必须与订单建单 `provider` 一致；配置已切换通道时拒绝（409）并审计 `pay.resume_provider_mismatch`，不用新通道生成链接。
+- **回调统一校验**：签名与成功状态后依次校验订单存在、通道一致、商户号、金额与建单快照 `amount_fen` 精确一致、`trade_no` 未绑定其他订单；每次成功回调递增 `callback_count` 并记 `last_callback_at`，拒绝审计 `pay.callback_rejected`（含 reason）。已 paid 重放幂等回 success 不重复发放。
+- **迟到付款异常队列**：过期/`closed`/`failed` 订单收到成功回调不自动履约、不自动退款，写 `late_payment_cases` 队列并置 `late_payment_status=queued`、`paid_amount_fen`，回网关 success 停止重试；重复迟到回调幂等（队列唯一、计数递增）。管理员 `GET /api/admin/late_payments` 看队列（含 `age_seconds/overdue`，24 小时处置目标；无外部告警通道，靠巡检 `overdue` 字段与审计），`POST /api/admin/late_payments/{order_no}/resolve` 二选一：`fulfill` 按订单快照人工履约，或 `refund_mark` 登记渠道已退款（`refund_amount_fen/refund_trade_no`）；同动作重复处置幂等、改处置方式 409。
+- **trade_no 唯一**：`payment_orders.trade_no` partial unique index（空值不冲突，SQLite/PostgreSQL 通用）；迁移时历史重复流水号保留最早一单原值、其余追加 `#dup-<order_no>` 后缀不丢数据，空字符串归一为 NULL。
+- **建单幂等键**：`POST /api/pay/create` 支持 `Idempotency-Key` 头（`vip.js` 同 SKU 重试复用同一 key）；同用户同 key 同 SKU 返回原订单（pending 重新给支付链接、paid 返回回跳），同 key 不同 SKU 409 冲突并审计。key 保留至订单 paid/refunded，订单 closed/failed 时释放可复用。
+- **迁移/回滚/备份（H1 增量）**：迁移幂等新增 `late_payment_cases` 表、`idempotency_key` 列与两个唯一索引，可重复执行；回填仅空 trade_no→NULL 与重复 trade_no 加后缀，不伪造其他历史。迁移前备份同批1（SQLite 复制文件/`scripts/backup.sh`，PostgreSQL `pg_dump`）；回滚恢复备份并切回上一版，新增表/列/索引为纯增量旧代码可忽略，但迟到队列与幂等数据在旧代码下不被使用。
 
 ## 镜像锁定、健康检查与运维
 
@@ -175,6 +186,8 @@ pytest -q
 - `test_health.py`：`/health` 正常返回 200、Redis 异常返回 503、`quota_engine.ping`
 - `test_membership.py`：SKU 定价不倒挂、可交付模型与 LiteLLM 配置一致、模型权限与未知模型 fail-closed、续费/升级/低等级购买/到期归一状态机、管理员显式 `grant_tokens`（重复 set_tier 不重复发额度）与 UTC 时间序列化
 - `test_orders.py`：订单 `expire_at` 与超时关闭、续付归属/状态校验、退款 Token 回收（下限 0）与等级重算/状态/审计、管理员订单列表过滤、对账汇总与 CSV 导出（含公式注入防护）、审计列表、轻量摘要接口
+- `test_h1_payment_hardening.py`：resume 通道切换拒绝审计、回调计数/实付快照/重放、trade_no 冲突与迁移去重、迟到付款入队→人工履约/退款标记→overdue、建单幂等键、legacy 退款确认与手工处置
+- `test_postgres_h1.py`：Postgres 真组件（需 `DT_PG_TEST_URL`，CI 未配置跳过）：迁移幂等、唯一索引、迟到队列、履约/退款
 - `test_batch1_pricing_entitlement.py`：建单快照后调价履约仍按快照、账本版本/倍率快照、max 期间买 pro 排队接续、退款冲销等级回落（排队 pro/free/升级还原）、同档续费顺延、老库迁移幂等与 legacy 不伪造
 - `test_security_http.py`：滑动窗口限速与 429/`Retry-After`、安全响应头/CSP/缓存策略中间件、Caddy 安全头与 `/vip` 精确路由、`vip.html`/`vip.js`/`vip.css`/`widget.js` 前端安全与可访问性资产约束、新路由注册与静态资源类型
 - `test_deploy_assets.py`：overlay `.pth`、`DATA_ROOT` 绑定、可配置端口、镜像 digest 锁定、healthcheck 与 `service_healthy` 依赖、依赖锁文件与备份脚本
