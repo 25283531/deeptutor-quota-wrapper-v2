@@ -227,3 +227,165 @@ def test_migration_old_db_idempotent_and_legacy_not_fabricated(tmp_path):
         session.expire_all()
         assert session.query(PaymentOrder).filter_by(order_no="OLD-1").first().pricing_version == "legacy"
     engine.dispose()
+
+
+def _deduct(session, uid, tokens, request_id):
+    req = make_request(path="/internal/deduct", method="POST", headers=internal_headers(uid))
+    return main.internal_deduct(
+        main.DeductRequest(user_id=uid, model="tutor-fast", total_tokens=tokens,
+                           request_id=request_id),
+        req, db=session,
+    )
+
+
+def test_refund_after_partial_consumption_ledger_records_actual_clawback(db_env):
+    session = db_env.session
+    order = _create_order(session, "u-partial-use", "pro_monthly")
+    assert main.fulfill_order_idempotent(session, order.order_no, "T-PU") is True
+    assert _user(session, "u-partial-use").token_balance == 1_250_000
+    _deduct(session, "u-partial-use", 300_000, "use-pu")  # 部分消耗
+    assert _user(session, "u-partial-use").token_balance == 950_000
+
+    out = main.admin_refund_order(order.order_no, main.RefundRequest(reason="部分消耗后退款"),
+                                  _admin_req(), db=session)
+    # 应回收 1.2M，但余额只剩 950k：账本只记实际回收，余额归零，差额不欠账
+    assert out["clawback_tokens"] == 1_200_000
+    assert out["actual_clawback_tokens"] == 950_000
+    assert out["token_balance"] == 0 and _user(session, "u-partial-use").token_balance == 0
+    reversal = session.query(TokenLedger).filter_by(entry_type="refund_reversal").first()
+    assert reversal.total_tokens == -950_000 and reversal.weighted_tokens == -950_000
+    # entitlement 冲销与等级重算不受实际回收量影响
+    assert out["tier"] == "free"
+    grant = session.query(EntitlementEvent).filter_by(
+        order_no=order.order_no, event_type="grant").first()
+    assert grant.status == "reversed"
+    assert session.query(EntitlementEvent).filter_by(event_type="refund_reversal").count() == 1
+
+
+def test_refund_after_full_consumption_ledger_records_zero(db_env):
+    session = db_env.session
+    order = _create_order(session, "u-full-use", "pro_monthly")
+    assert main.fulfill_order_idempotent(session, order.order_no, "T-FU") is True
+    _deduct(session, "u-full-use", 1_250_000, "use-fu")  # 全部消耗（含赠送）
+    assert _user(session, "u-full-use").token_balance == 0
+
+    out = main.admin_refund_order(order.order_no, main.RefundRequest(),
+                                  _admin_req(), db=session)
+    assert out["clawback_tokens"] == 1_200_000
+    assert out["actual_clawback_tokens"] == 0
+    assert out["token_balance"] == 0 and out["tier"] == "free"
+    reversal = session.query(TokenLedger).filter_by(entry_type="refund_reversal").first()
+    assert reversal is not None
+    assert reversal.total_tokens == 0 and reversal.weighted_tokens == 0
+
+
+def test_refund_with_sufficient_balance_keeps_correct_remainder(db_env):
+    session = db_env.session
+    max_order = _create_order(session, "u-remain", "max_monthly")
+    assert main.fulfill_order_idempotent(session, max_order.order_no, "T-RM") is True
+    pro_order = _create_order(session, "u-remain", "pro_monthly")
+    assert main.fulfill_order_idempotent(session, pro_order.order_no, "T-RP") is True
+    _deduct(session, "u-remain", 500_000, "use-rm")
+    balance_before = _user(session, "u-remain").token_balance
+    assert balance_before == 50_000 + 8_000_000 + 1_200_000 - 500_000
+
+    out = main.admin_refund_order(max_order.order_no, main.RefundRequest(),
+                                  _admin_req(), db=session)
+    # 余额充足：实际回收 = 应回收全额，剩余 = 回收前 - 全额，排队 pro 接续
+    assert out["actual_clawback_tokens"] == 8_000_000
+    assert out["token_balance"] == balance_before - 8_000_000
+    assert out["tier"] == "pro"
+    reversal = session.query(TokenLedger).filter_by(entry_type="refund_reversal").first()
+    assert reversal.weighted_tokens == -8_000_000
+
+
+def _seed_legacy_tier(session, uid, tier="pro", days=10):
+    """批1 前既有等级：只有 user_quotas，无 entitlement 事件。"""
+    main.get_or_create_user(session, uid)
+    exp = datetime.now(timezone.utc) + timedelta(days=days)
+    session.query(UserQuota).filter_by(user_id=uid).update(
+        {"tier": tier, "tier_expires_at": exp})
+    session.commit()
+    session.expire_all()
+    return exp
+
+
+def test_baseline_renewal_recompute_does_not_extend_expiry_repeatedly(db_env):
+    session = db_env.session
+    orig_exp = _seed_legacy_tier(session, "u-base-renew", "pro", 10)
+    order = _create_order(session, "u-base-renew", "pro_monthly")
+    assert main.fulfill_order_idempotent(session, order.order_no, "T-BR") is True
+
+    user = _user(session, "u-base-renew")
+    expected = orig_exp + timedelta(days=30)
+    assert abs((ensure_utc(user.tier_expires_at) - expected).total_seconds()) < 2
+    baseline = session.query(EntitlementEvent).filter_by(event_type="baseline").first()
+    assert baseline is not None
+    # baseline 窗口固化不可变：不被续费合并分段回写延长
+    assert abs((ensure_utc(baseline.expires_at) - orig_exp).total_seconds()) < 2
+
+    for _ in range(2):  # 连续 recompute 两次，到期不变（阻断项回归）
+        tier, exp = recompute_entitlements(session, _user(session, "u-base-renew"))
+        session.commit()
+        assert tier == "pro"
+        assert abs((ensure_utc(exp) - expected).total_seconds()) < 2
+        session.expire_all()
+        baseline = session.query(EntitlementEvent).filter_by(event_type="baseline").first()
+        assert abs((ensure_utc(baseline.expires_at) - orig_exp).total_seconds()) < 2
+
+
+def test_baseline_upgrade_recompute_does_not_extend_expiry_repeatedly(db_env):
+    session = db_env.session
+    orig_exp = _seed_legacy_tier(session, "u-base-up", "pro", 10)
+    order = _create_order(session, "u-base-up", "max_monthly")
+    assert main.fulfill_order_idempotent(session, order.order_no, "T-BU") is True
+
+    user = _user(session, "u-base-up")
+    expected = orig_exp + timedelta(days=30)  # 升级保留剩余时长
+    assert user.tier == "max"
+    assert abs((ensure_utc(user.tier_expires_at) - expected).total_seconds()) < 2
+
+    for _ in range(2):
+        tier, exp = recompute_entitlements(session, _user(session, "u-base-up"))
+        session.commit()
+        assert tier == "max"
+        assert abs((ensure_utc(exp) - expected).total_seconds()) < 2
+        session.expire_all()
+        baseline = session.query(EntitlementEvent).filter_by(event_type="baseline").first()
+        assert baseline.tier == "pro"
+        assert abs((ensure_utc(baseline.expires_at) - orig_exp).total_seconds()) < 2
+
+
+def test_latest_pricing_version_numeric_sort_same_timestamp(db_env):
+    from app.pricing import latest_pricing_version
+
+    session = db_env.session
+    same = datetime.now(timezone.utc)
+    for version in ("v9", "v10", "v2"):
+        session.add(PricingVersion(version=version, effective_at=same,
+                                   snapshot_json="{}"))
+    session.commit()
+    # 字符串排序会把 v9 排在 v10 前，数值排序必须选 v10
+    assert latest_pricing_version(session).version == "v10"
+
+
+def test_legacy_order_refund_marked_for_manual_set_tier(db_env):
+    session = db_env.session
+    _seed_legacy_tier(session, "u-legacy-refund", "pro", 10)
+    session.add(PaymentOrder(
+        order_no="OLD-REFUND", user_id="u-legacy-refund", sku_id="pro_monthly",
+        title="历史订单", amount_fen=1990, provider="mock", status="paid",
+        pricing_version="legacy", grant_tokens=None,
+        snapshot_tier=None, snapshot_tier_days=None,
+    ))
+    session.commit()
+
+    out = main.admin_refund_order("OLD-REFUND", main.RefundRequest(reason="legacy退款"),
+                                  _admin_req(), db=session)
+    assert out["legacy"] is True and out["legacy_warning"]
+    assert "set_tier" in out["legacy_warning"]
+    # 无 entitlement 事件：等级不自动重算，靠人工 set_tier 处置（已知缺口）
+    assert out["tier_unchanged"] is True and out["tier"] == "pro"
+    from app.database import AuditLog
+    log = session.query(AuditLog).filter_by(action="admin.refund_order").first()
+    assert "legacy=1" in log.detail
