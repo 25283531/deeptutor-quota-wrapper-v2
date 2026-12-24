@@ -158,8 +158,17 @@ DeepTutor 二次开发有两条路线：
    pricing_version/amount/grant_tokens/tier/tier_days/provider，账本记版本与倍率
    快照；历史无法确证数据标 legacy/空，不伪造回填。延后权益（max 期间买 pro
    排队接续）与退款（冲销 entitlement 后重算等级）规则在本批定清并同步文案。
+   实现状态：价格版本表（config 变更自动生成新版本）、订单/账本快照、
+   entitlement 事件账本重放重算、退款冲销与幂等迁移已落地（见 README
+   「价格版本、权益账本与迁移」）；H1 订单字段（实付金额、回调计数、迟到付款
+   状态、退款流水号）本批只预留列，行为仍属批H1。
 3. **批H1 支付硬化**：resume 绑定订单 provider、trade_no 唯一、建单幂等键、
    late-payment 异常队列（不自动履约/退款，人工处置，目标 24 小时）。
+   已知缺口关闭项（批1 登记，H1/H3 扩围与真实支付前必须关闭）：legacy 订单
+   退款无快照/无 entitlement 事件，回收量回退当前 config 且等级不自动重算，
+   响应已带 `legacy` 标记，暂以人工核对 + `set_tier` 处置，H1/H3 前完成
+   legacy entitlement 回填或人工处置流程验证；Postgres 路径未真机验证，
+   H1/H3 补真 Postgres 组件测试（迁移幂等、履约/退款/重算）为验收证据。
 4. **批H2 身份/租约硬化**：canonical uid、exp 必填、callback 以签名头为准、
    fail 策略全 fail-closed（billing 不可达拒绝新的额度消耗型模型调用，已开始流式
    可结束，非模型页面不受影响）、流式租约续期、服务端 lease_id、限速只信受信
@@ -169,7 +178,9 @@ DeepTutor 二次开发有两条路线：
    降单请求最大输出，仍超限则阻断新的额度消耗型调用并告警，恢复后人工确认再放开。
 5. **批H3 并发与审计事务**：履约行锁/CAS、管理员写单事务审计同事务、密钥按
    provider 最小注入。main.py 渐进拆分：新逻辑不堆进 main.py，纯搬移与行为
-   变更分开提交。
+   变更分开提交。次要待办（批1 登记）：读路径 recompute 并发写竞争、queued
+   事件直接 expired 的状态/留痕口径、退首单到期提前的用户文案；legacy 退款
+   缺口与 Postgres 真机验证若 H1 未关闭，H3 前必须关闭。
 6. **批2 功能倍率**（P0-2）：先全 1.0，最低消费仅 research/question 小额，
    观察一周再调。**批3 统计**（P0-3）。批4 模型分配、额度真预留、main 全面
    拆分、P1 机构功能延后；P1 只读验证尖峰可并行不阻塞主线。

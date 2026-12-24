@@ -33,6 +33,7 @@ from .auth_utils import (
     resolve_authenticated_user,
     verify_internal_identity,
 )
+from . import config as cfg
 from .config import (
     ADMIN_API_KEY,
     EPAY_PID,
@@ -53,6 +54,7 @@ from .config import (
 )
 from .database import (
     AuditLog,
+    EntitlementEvent,
     PaymentOrder,
     SessionLocal,
     TokenLedger,
@@ -66,8 +68,16 @@ from .membership import (
     ensure_utc,
     normalize_tier,
     tier_changed,
+    tier_rank,
+)
+from .entitlements import (
+    ensure_baseline_event,
+    grant_events,
+    has_entitlement_events,
+    recompute_entitlements,
 )
 from .payment import create_payment_url, verify_epay_callback, verify_xunhu_callback
+from .pricing import LEGACY_VERSION, ensure_pricing_version
 from .quota_engine import quota_engine
 from .rate_limit import client_ip_from_headers, rate_limiter
 
@@ -234,6 +244,10 @@ def serialize_order(order: PaymentOrder) -> dict:
         "closed_at": _iso_utc(order.closed_at),
         "refunded_at": _iso_utc(order.refunded_at),
         "refund_reason": order.refund_reason,
+        "pricing_version": order.pricing_version,
+        "grant_tokens": order.grant_tokens,
+        "snapshot_tier": order.snapshot_tier,
+        "snapshot_tier_days": order.snapshot_tier_days,
     }
 
 
@@ -377,12 +391,18 @@ def get_or_create_user(db: Session, user_id: str) -> UserQuota:
             if not user:
                 raise
     else:
-        # 到期/缺到期时间的付费等级统一归一为 free（查询/读写路径一致投影）
-        normalized_tier, normalized_exp = normalize_tier(user.tier, user.tier_expires_at)
-        if tier_changed(user.tier, user.tier_expires_at, normalized_tier, normalized_exp):
-            user.tier = normalized_tier
-            user.tier_expires_at = normalized_exp
-            db.commit()
+        if has_entitlement_events(db, user.user_id):
+            # 有权益账本：按事件重放投影当前等级（含排队权益到期接续）
+            recompute_entitlements(db, user)
+            if db.dirty or db.new:
+                db.commit()
+        else:
+            # 到期/缺到期时间的付费等级统一归一为 free（查询/读写路径一致投影）
+            normalized_tier, normalized_exp = normalize_tier(user.tier, user.tier_expires_at)
+            if tier_changed(user.tier, user.tier_expires_at, normalized_tier, normalized_exp):
+                user.tier = normalized_tier
+                user.tier_expires_at = normalized_exp
+                db.commit()
     return user
 
 
@@ -411,11 +431,17 @@ def fulfill_order_idempotent(
         db.commit()
         return False
 
-    sku = PRODUCT_SKUS.get(order.sku_id)
-    if not sku:
-        order.status = "failed"
-        db.commit()
-        return False
+    # 履约以建单快照为准；无快照的历史订单（legacy）才回退当前 config，且不伪造快照
+    if order.grant_tokens is not None:
+        grant_tokens = int(order.grant_tokens)
+        snap_tier, snap_days = order.snapshot_tier, int(order.snapshot_tier_days or 0)
+    else:
+        sku = PRODUCT_SKUS.get(order.sku_id)
+        if not sku:
+            order.status = "failed"
+            db.commit()
+            return False
+        grant_tokens, snap_tier, snap_days = sku.grant_tokens, sku.upgrade_tier, sku.tier_days
 
     user = get_or_create_user(db, order.user_id)
     now = datetime.now(timezone.utc)
@@ -443,20 +469,37 @@ def fulfill_order_idempotent(
             .where(UserQuota.user_id == user.user_id)
             .values(
                 token_balance=case(
-                    (UserQuota.token_balance >= 0, UserQuota.token_balance + sku.grant_tokens),
-                    else_=sku.grant_tokens,
+                    (UserQuota.token_balance >= 0, UserQuota.token_balance + grant_tokens),
+                    else_=grant_tokens,
                 )
             )
             .execution_options(synchronize_session=False)
         )
 
-        # 2. 会员等级状态机：续费顺延、升级保留剩余时长、低等级购买不降级
-        if sku.upgrade_tier and sku.tier_days > 0:
-            new_tier, new_exp = apply_tier_entitlement(
-                user.tier, user.tier_expires_at, sku, now
+        # 2. 权益账本：写发放事件后按事件重放重算等级
+        #    （续费顺延、升级保留剩余、低等级购买排队接续；加油包只记 token 发放事件）
+        ensure_baseline_event(db, user, now)
+        current_tier, _ = normalize_tier(user.tier, user.tier_expires_at, now)
+        deferred = bool(
+            snap_tier and snap_days > 0 and tier_rank(snap_tier) < tier_rank(current_tier)
+        )
+        db.add(
+            EntitlementEvent(
+                user_id=user.user_id,
+                order_no=order_no,
+                event_type="deferred" if deferred else "grant",
+                tier=snap_tier,
+                tier_days=snap_days,
+                grant_tokens=grant_tokens,
+                pricing_version=order.pricing_version or LEGACY_VERSION,
+                status="queued" if deferred else "active",
+                source_key=f"order:{order_no}",
+                detail=f"sku={order.sku_id}",
+                created_at=now,
             )
-            user.tier = new_tier
-            user.tier_expires_at = new_exp
+        )
+        db.flush()
+        recompute_entitlements(db, user, now)
         record_audit(
             db,
             None,
@@ -601,6 +644,8 @@ def internal_deduct(req: DeductRequest, request: Request, db: Session = Depends(
                 "remaining_balance": int(user.token_balance),
             }
 
+    pricing = ensure_pricing_version(db)
+    multiplier_snapshot = cfg.MODEL_MULTIPLIERS.get(req.model)
     try:
         # 余额唯一真相源为数据库：原子扣减并钳制下限为 0，绝不整值回写覆盖并发更新
         db.execute(
@@ -624,6 +669,9 @@ def internal_deduct(req: DeductRequest, request: Request, db: Session = Depends(
                 total_tokens=total,
                 weighted_tokens=weighted,
                 request_id=req.request_id,
+                pricing_version=pricing.version,
+                multiplier=multiplier_snapshot,
+                entry_type="usage",
             )
         )
         db.commit()
@@ -819,6 +867,7 @@ async def create_order(req: CreateOrderRequest, request: Request, db: Session = 
 
     close_expired_orders(db, user_id=resolved_uid)
     now = datetime.now(timezone.utc)
+    pricing = ensure_pricing_version(db, now)
     order_no = f"DT{now.strftime('%Y%m%d%H%M%S')}{uuid.uuid4().hex[:8].upper()}"
     order = PaymentOrder(
         order_no=order_no,
@@ -829,6 +878,12 @@ async def create_order(req: CreateOrderRequest, request: Request, db: Session = 
         provider=PAYMENT_PROVIDER,
         status="pending",
         expire_at=now + timedelta(minutes=ORDER_TTL_MINUTES),
+        pricing_version=pricing.version,
+        grant_tokens=sku.grant_tokens,
+        snapshot_tier=sku.upgrade_tier,
+        snapshot_tier_days=sku.tier_days,
+        late_payment_status="none",
+        callback_count=0,
     )
     db.add(order)
     db.commit()
@@ -1019,6 +1074,28 @@ def admin_set_tier(req: SetTierRequest, request: Request, db: Session = Depends(
         raise HTTPException(status_code=400, detail="付费会员必须设置大于 0 天的有效期")
     user = get_or_create_user(db, req.user_id)
     now = datetime.now(timezone.utc)
+    # 管理员直设为权威覆盖：既有发放事件标 superseded，付费档写 manual 事件，
+    # 避免后续重算把管理员设置冲掉；free 则无有效事件、重算为 free。
+    for event in grant_events(db, user.user_id):
+        event.status = "superseded"
+    if req.tier != "free":
+        db.add(
+            EntitlementEvent(
+                user_id=user.user_id,
+                order_no=None,
+                event_type="manual",
+                tier=req.tier,
+                tier_days=req.days,
+                grant_tokens=0,
+                pricing_version=LEGACY_VERSION,
+                starts_at=now,
+                expires_at=now + timedelta(days=req.days),
+                status="active",
+                source_key=f"manual:{user.user_id}:{now.isoformat()}:{uuid.uuid4().hex[:8]}",
+                detail="admin set_tier",
+                created_at=now,
+            )
+        )
     user.tier = req.tier
     user.tier_expires_at = (
         now + timedelta(days=req.days) if req.tier != "free" else None
@@ -1112,7 +1189,10 @@ def admin_refund_order(
     request: Request,
     db: Session = Depends(get_db),
 ):
-    """人工退款登记：仅已支付订单可退款；回收该单发放的 Token（下限 0）并留痕。"""
+    """人工退款登记（仅全额退款，不支持部分退款）：仅已支付订单可退款；
+    按订单快照回收 Token（下限 0），账本 reversal 行记实际回收量
+    min(回收前余额, 应回收量)，保证账本与余额变动对账一致；
+    冲销该单 entitlement 事件并重算等级。"""
     order = db.query(PaymentOrder).filter(PaymentOrder.order_no == order_no).first()
     if not order:
         raise HTTPException(status_code=404, detail="订单不存在")
@@ -1124,26 +1204,94 @@ def admin_refund_order(
     claimed = db.execute(
         update(PaymentOrder)
         .where(PaymentOrder.order_no == order_no, PaymentOrder.status == "paid")
-        .values(status="refunded", refunded_at=now, refund_reason=reason)
+        .values(
+            status="refunded",
+            refunded_at=now,
+            refund_reason=reason,
+            refund_amount_fen=order.amount_fen,
+        )
         .execution_options(synchronize_session=False)
     )
     if claimed.rowcount != 1:
         db.rollback()
         raise HTTPException(status_code=409, detail="订单状态已变更，请刷新后重试")
-    sku = PRODUCT_SKUS.get(order.sku_id)
-    clawback = sku.grant_tokens if sku else 0
-    if clawback > 0:
+    # 回收量以建单快照为准；legacy 订单无快照才回退当前 config。
+    # legacy 缺口（登记，H1/H3 前关闭）：无快照回收量可能与实际发放不一致，
+    # 且批1 前履约的订单无 entitlement 事件，退款后等级不自动重算，
+    # 需人工核对后用 set_tier 处置（见 README/ROADMAP 已知缺口）
+    legacy_refund = order.grant_tokens is None or order.pricing_version in (None, LEGACY_VERSION)
+    if order.grant_tokens is not None:
+        clawback = int(order.grant_tokens)
+    else:
+        sku = PRODUCT_SKUS.get(order.sku_id)
+        clawback = sku.grant_tokens if sku else 0
+    # 实际回收量：已消耗部分无法回收，账本只记实际从余额扣走的量，
+    # 否则 reversal 全额与余额实际变动对不上（差额不形成欠账）
+    user = db.query(UserQuota).filter(UserQuota.user_id == order.user_id).first()
+    balance_before = int(user.token_balance) if user else 0
+    actual_clawback = min(balance_before, clawback) if clawback > 0 else 0
+    if actual_clawback > 0:
         db.execute(
             update(UserQuota)
             .where(UserQuota.user_id == order.user_id)
             .values(
                 token_balance=case(
-                    (UserQuota.token_balance >= clawback, UserQuota.token_balance - clawback),
+                    (UserQuota.token_balance >= actual_clawback,
+                     UserQuota.token_balance - actual_clawback),
                     else_=0,
                 )
             )
             .execution_options(synchronize_session=False)
         )
+    tier_before = user.tier if user else "free"
+    # entitlement 冲销：该单发放事件 reversed + reversal 事件留痕 + 等级重算
+    reversed_events = (
+        db.query(EntitlementEvent)
+        .filter(
+            EntitlementEvent.order_no == order_no,
+            EntitlementEvent.event_type.in_(("grant", "deferred")),
+            EntitlementEvent.status != "reversed",
+        )
+        .all()
+    )
+    for event in reversed_events:
+        event.status = "reversed"
+        event.reversed_at = now
+    db.add(
+        EntitlementEvent(
+            user_id=order.user_id,
+            order_no=order_no,
+            event_type="refund_reversal",
+            tier=order.snapshot_tier,
+            tier_days=int(order.snapshot_tier_days or 0),
+            grant_tokens=-clawback,
+            pricing_version=order.pricing_version or LEGACY_VERSION,
+            status="reversed",
+            source_key=f"refund:{order_no}",
+            detail=(reason or "")[:200] or None,
+            reversed_at=now,
+            created_at=now,
+        )
+    )
+    if clawback > 0:
+        db.add(
+            TokenLedger(
+                user_id=order.user_id,
+                model="refund_reversal",
+                prompt_tokens=0,
+                completion_tokens=0,
+                total_tokens=-actual_clawback,
+                weighted_tokens=-actual_clawback,
+                request_id=f"refund:{order_no}",
+                pricing_version=order.pricing_version or LEGACY_VERSION,
+                multiplier=None,
+                entry_type="refund_reversal",
+                order_no=order_no,
+            )
+        )
+    db.flush()  # autoflush=False：冲销状态先落库再重放
+    if user is not None and has_entitlement_events(db, order.user_id):
+        recompute_entitlements(db, user, now)
     record_audit(
         db,
         request,
@@ -1152,21 +1300,32 @@ def admin_refund_order(
         target=order_no,
         detail=(
             f"user={order.user_id} sku={order.sku_id} amount_fen={order.amount_fen} "
-            f"clawback_tokens={clawback} reason={(reason or '')[:120]}"
+            f"clawback_tokens={clawback} actual_clawback_tokens={actual_clawback} "
+            f"legacy={int(legacy_refund)} "
+            f"reason={(reason or '')[:120]}"
         ),
     )
     db.commit()
     fresh = db.query(UserQuota).filter(UserQuota.user_id == order.user_id).first()
+    tier_after = fresh.tier if fresh else "free"
     return {
         "ok": True,
         "order_no": order_no,
         "status": "refunded",
         "refunded_at": _iso_utc(now),
         "clawback_tokens": clawback,
+        "actual_clawback_tokens": actual_clawback,
+        "legacy": legacy_refund,
+        "legacy_warning": (
+            "legacy 订单无建单快照：回收量按当前 config 回退、等级未自动重算，"
+            "请人工核对后用 set_tier 处置"
+            if legacy_refund else None
+        ),
         "token_balance": int(fresh.token_balance if fresh else 0),
-        "tier_unchanged": True,
+        "tier_unchanged": tier_after == tier_before,
+        "tier": tier_after,
+        "tier_expires_at": _iso_utc(fresh.tier_expires_at) if fresh else None,
     }
-
 
 def _day_range(date_str: Optional[str]):
     if date_str:
