@@ -1,6 +1,6 @@
 # 基于官方镜像二次封装，不修改 DeepTutor 仓库任何源码
-# 默认锁定 1.7.5 的镜像 digest；升级时同步更新此默认值与 docker-compose.yml / .env.example
-ARG DEEPTUTOR_IMAGE_TAG=1.7.5@sha256:2b7cfd27ed6c0384ce6dc354d1e7b4a398fc9c3427c6dbfb4c216922ffa8d425
+# 默认锁定 1.7.7 的镜像 digest；升级时同步更新此默认值与 docker-compose.yml / .env.example
+ARG DEEPTUTOR_IMAGE_TAG=1.7.7@sha256:288c5a731cfbeed951a5676101372ef076db789cd1858e1ced6e9b84086af594
 FROM ghcr.io/hkuds/deeptutor:${DEEPTUTOR_IMAGE_TAG}
 
 RUN mkdir -p /opt/deeptutor-quota

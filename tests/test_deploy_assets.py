@@ -35,7 +35,7 @@ def test_env_example_documents_data_root_and_ports():
     assert "HTTP_PORT=80" in env_raw
     assert "HTTPS_PORT=443" in env_raw
     assert "DATA_ROOT=./data" in env_raw
-    assert "DEEPTUTOR_IMAGE_TAG=1.7.5@sha256:" in env_raw
+    assert "DEEPTUTOR_IMAGE_TAG=1.7.7@sha256:" in env_raw
 
 
 def _compose():
@@ -79,17 +79,17 @@ def test_images_pinned_by_digest():
 
     # deeptutor overlay：compose 默认值与 Dockerfile 默认 ARG 都锁定 digest
     tag = services["deeptutor"]["build"]["args"]["DEEPTUTOR_IMAGE_TAG"]
-    assert "1.7.5@sha256:" in tag and DIGEST_RE.search(tag)
+    assert "1.7.7@sha256:" in tag and DIGEST_RE.search(tag)
     overlay_df = (ROOT / "deeptutor-overlay" / "Dockerfile").read_text(encoding="utf-8")
     assert "FROM ghcr.io/hkuds/deeptutor:${DEEPTUTOR_IMAGE_TAG}" in overlay_df
-    assert re.search(r"ARG DEEPTUTOR_IMAGE_TAG=1\.7\.5@sha256:[0-9a-f]{64}", overlay_df)
+    assert re.search(r"ARG DEEPTUTOR_IMAGE_TAG=1\.7\.7@sha256:[0-9a-f]{64}", overlay_df)
 
     # billing-service 基础镜像 digest 锁定
     billing_df = (ROOT / "billing-service" / "Dockerfile").read_text(encoding="utf-8")
     assert re.search(r"FROM python:3\.12-slim@sha256:[0-9a-f]{64}", billing_df)
 
     env_raw = (ROOT / ".env.example").read_text(encoding="utf-8")
-    assert re.search(r"DEEPTUTOR_IMAGE_TAG=1\.7\.5@sha256:[0-9a-f]{64}", env_raw)
+    assert re.search(r"DEEPTUTOR_IMAGE_TAG=1\.7\.7@sha256:[0-9a-f]{64}", env_raw)
 
 
 def test_redis_persistent_and_memory_bounded():
