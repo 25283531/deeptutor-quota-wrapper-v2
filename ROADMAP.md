@@ -158,6 +158,10 @@ DeepTutor 二次开发有两条路线：
    pricing_version/amount/grant_tokens/tier/tier_days/provider，账本记版本与倍率
    快照；历史无法确证数据标 legacy/空，不伪造回填。延后权益（max 期间买 pro
    排队接续）与退款（冲销 entitlement 后重算等级）规则在本批定清并同步文案。
+   实现状态：价格版本表（config 变更自动生成新版本）、订单/账本快照、
+   entitlement 事件账本重放重算、退款冲销与幂等迁移已落地（见 README
+   「价格版本、权益账本与迁移」）；H1 订单字段（实付金额、回调计数、迟到付款
+   状态、退款流水号）本批只预留列，行为仍属批H1。
 3. **批H1 支付硬化**：resume 绑定订单 provider、trade_no 唯一、建单幂等键、
    late-payment 异常队列（不自动履约/退款，人工处置，目标 24 小时）。
 4. **批H2 身份/租约硬化**：canonical uid、exp 必填、callback 以签名头为准、

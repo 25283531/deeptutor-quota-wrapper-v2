@@ -48,7 +48,8 @@
   - 归一：付费等级缺少到期时间或 `tier_expires_at <= now` 时自动降回 `free`（保留剩余 Token 余额，不删除流水）；`free` 无到期时间。
   - 续费：同等级购买时从原到期时间顺延 `tier_days`。
   - 升级：立即切换为新等级，并保留原等级剩余时长（新到期时间 = 原到期时间 + 新时长）。
-  - 低等级购买保护：当前高等级未到期时购买低等级月卡，只增加 Token 余额，**不降级、不缩短剩余时长**。
+  - 低等级购买延后权益：当前高等级未到期时购买低等级月卡，Token 立即到账，**不降级、不缩短剩余时长**；低等级权益排队保存（entitlement 事件 `deferred/queued`），高等级到期后自动接续生效。
+  - 退款冲销：退款回收该单快照发放的 Token（下限 0），冲销该单 entitlement 事件并按剩余事件重算等级（如 max 退款后排队中的 pro 提前生效，无剩余权益则回落 `free`）；账本记 `refund_reversal` 行。
   - 到期：`free` 档仍可继续使用 `tutor-fast`，剩余 Token 余额保留；前端展示 `tier_status`（`active` / `expired` / `free`）与带 UTC 偏移的 `tier_expires_at`。
   - 目前不提供自动续费/到期自动扣款；退款与开票流程需在上线前按运营政策补齐（见上线检查清单）。
 
@@ -92,14 +93,22 @@
 | 方法与路径 | 说明 |
 |-----------|------|
 | `GET /api/admin/orders?status=&user_id=&limit=&offset=` | 订单列表（自动先关闭过期 pending 单），返回含 `status_label`、各 UTC 时间字段 |
-| `POST /api/admin/orders/{order_no}/refund` | 人工退款登记，body `{"reason":"..."}`；仅 `paid` 可退，原子改为 `refunded`，回收该单发放 Token（下限 0），记录 `refunded_at/refund_reason` 与审计；不自动变更会员等级（返回 `tier_unchanged:true`） |
+| `POST /api/admin/orders/{order_no}/refund` | 人工退款登记，body `{"reason":"..."}`；仅 `paid` 可退，原子改为 `refunded`，按订单快照回收发放 Token（下限 0），冲销该单 entitlement 并重算等级，记录 `refunded_at/refund_reason/refund_amount_fen` 与审计；返回 `tier_unchanged` 与重算后 `tier/tier_expires_at` |
 | `GET /api/admin/reconcile?date=YYYY-MM-DD` | 按订单创建时间（UTC 自然日）汇总：状态计数、各渠道支付/退款金额与净额 |
 | `GET /api/admin/reconcile/export?date=YYYY-MM-DD` | 导出对账 CSV（UTF-8 BOM，公式注入防护：以 `=/+/-/@` 开头的单元格加 `'` 前缀） |
 | `GET /api/admin/audit?action=&limit=` | 查询审计日志 |
 
 - 订单新增 `expire_at`（创建时 = 当前时间 + `ORDER_TTL_MINUTES`，默认 30 分钟）、`closed_at`、`refunded_at`、`refund_reason`；启动时 `init_db()` 自动为旧库补列（SQLite/PostgreSQL 通用 `ALTER TABLE ADD COLUMN`）。
+
+### 价格版本、权益账本与迁移（批1）
+
+- **价格版本表 `pricing_versions`**：SKU 价格/发放/等级/天数与模型倍率以 JSON 快照存版本行；当前 config 播种为 `v1`，config 调价后下一次建单/扣费自动生成新版本（`v2`…），旧版本保留不改。订单建单写入 `pricing_version/amount_fen/grant_tokens/snapshot_tier/snapshot_tier_days/provider` 快照，**履约与退款回收以订单快照为准**，后续调价不影响已建订单。扣费账本 `token_ledgers` 写入当时 `pricing_version` 与 `multiplier` 快照。
+- **Entitlement 账本 `entitlement_events`**：履约写 `grant/deferred` 事件，当前等级由未冲销事件按序重放重算（同档续费顺延、升级保留剩余时长、低等级排队接续、退款冲销后回落）；排队接续记 `consume`、到期记 `expire`、退款记 `refund_reversal`。历史/管理员既有等级首次写事件时固化为 `baseline`（只确证等级与到期，不伪造来源）；管理员 `set_tier` supersede 既有事件并写 `manual` 事件。
+- **H1 预留字段**：订单表已一次加齐 `paid_amount_fen/callback_count/last_callback_at/late_payment_status/refund_amount_fen/refund_trade_no`，批1 不实现迟到付款队列等 H1 行为（`late_payment_status` 恒为 `none`）。
+- **迁移（幂等）**：`init_db()` → `migrate_db()` 建新表、为旧表逐列补齐（SQLite/PostgreSQL 通用），可重复执行。回填规则：历史订单/账本 `pricing_version='legacy'`；快照列（`grant_tokens/snapshot_tier/snapshot_tier_days/multiplier`）无法确证留 `NULL`，**不按当前 config 伪造**；账本 `entry_type` 历史行置 `usage`。无快照的 legacy 订单履约/退款回退当前 config（与批1 前行为一致）。
+- **备份与回滚**：迁移前先备份——SQLite 复制 DB 文件或跑 `scripts/backup.sh`（见下文），PostgreSQL 用 `pg_dump` 导出。回滚 = 停服务后恢复备份并切回上一版代码/镜像；新增表与列为纯增量，旧代码忽略新列也可运行，但批1 后产生的快照/事件数据在旧代码下不被使用，恢复备份是唯一完整回滚。
 - 过期 pending 单会在查询额度、创建/续付订单、管理查询、收银台打开与支付回调校验时被原子置为 `closed`；关闭后的订单不可支付、不可打开收银台、回调返回 fail。
-- 退款只做站内 Token 回收与状态留痕，真实资金退款需在支付渠道后台操作后在此登记；会员等级需要管理员用 `set_tier` 单独调整。
+- 退款只做站内 Token 回收、entitlement 冲销与状态留痕，真实资金退款需在支付渠道后台操作后在此登记；等级按剩余 entitlement 事件自动重算，无需再用 `set_tier` 单独调整（管理员直设仍为权威覆盖，会 supersede 既有事件）。
 
 ## 镜像锁定、健康检查与运维
 
@@ -161,7 +170,8 @@ pytest -q
 - `test_stream_retry.py`：流式缺 usage 估算、多来源 usage 提取、扣费失败重试/死信、lease 透传
 - `test_health.py`：`/health` 正常返回 200、Redis 异常返回 503、`quota_engine.ping`
 - `test_membership.py`：SKU 定价不倒挂、可交付模型与 LiteLLM 配置一致、模型权限与未知模型 fail-closed、续费/升级/低等级购买/到期归一状态机、管理员显式 `grant_tokens`（重复 set_tier 不重复发额度）与 UTC 时间序列化
-- `test_orders.py`：订单 `expire_at` 与超时关闭、续付归属/状态校验、退款 Token 回收（下限 0）/上限状态/审计、管理员订单列表过滤、对账汇总与 CSV 导出（含公式注入防护）、审计列表、轻量摘要接口
+- `test_orders.py`：订单 `expire_at` 与超时关闭、续付归属/状态校验、退款 Token 回收（下限 0）与等级重算/状态/审计、管理员订单列表过滤、对账汇总与 CSV 导出（含公式注入防护）、审计列表、轻量摘要接口
+- `test_batch1_pricing_entitlement.py`：建单快照后调价履约仍按快照、账本版本/倍率快照、max 期间买 pro 排队接续、退款冲销等级回落（排队 pro/free/升级还原）、同档续费顺延、老库迁移幂等与 legacy 不伪造
 - `test_security_http.py`：滑动窗口限速与 429/`Retry-After`、安全响应头/CSP/缓存策略中间件、Caddy 安全头与 `/vip` 精确路由、`vip.html`/`vip.js`/`vip.css`/`widget.js` 前端安全与可访问性资产约束、新路由注册与静态资源类型
 - `test_deploy_assets.py`：overlay `.pth`、`DATA_ROOT` 绑定、可配置端口、镜像 digest 锁定、healthcheck 与 `service_healthy` 依赖、依赖锁文件与备份脚本
 
