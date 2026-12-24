@@ -38,11 +38,20 @@ def _snapshot_json(snapshot: dict) -> str:
     return json.dumps(snapshot, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
 
+def _version_number(version: Optional[str]) -> int:
+    if version and version.startswith("v") and version[1:].isdigit():
+        return int(version[1:])
+    return -1  # legacy 等非 vN 版本排在所有 vN 之前
+
+
 def latest_pricing_version(db: Session) -> Optional[PricingVersion]:
-    return (
-        db.query(PricingVersion)
-        .order_by(PricingVersion.effective_at.desc(), PricingVersion.version.desc())
-        .first()
+    # 版本号必须数值排序：字符串排序下同 effective_at 的 v9 > v10 会选错
+    rows = db.query(PricingVersion).all()
+    if not rows:
+        return None
+    return max(
+        rows,
+        key=lambda r: (r.effective_at, _version_number(r.version)),
     )
 
 

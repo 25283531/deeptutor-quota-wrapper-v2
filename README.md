@@ -49,7 +49,7 @@
   - 续费：同等级购买时从原到期时间顺延 `tier_days`。
   - 升级：立即切换为新等级，并保留原等级剩余时长（新到期时间 = 原到期时间 + 新时长）。
   - 低等级购买延后权益：当前高等级未到期时购买低等级月卡，Token 立即到账，**不降级、不缩短剩余时长**；低等级权益排队保存（entitlement 事件 `deferred/queued`），高等级到期后自动接续生效。
-  - 退款冲销：退款回收该单快照发放的 Token（下限 0），冲销该单 entitlement 事件并按剩余事件重算等级（如 max 退款后排队中的 pro 提前生效，无剩余权益则回落 `free`）；账本记 `refund_reversal` 行。
+  - 退款冲销：**仅支持全额退款，不支持部分退款**。退款回收该单快照发放的 Token（下限 0，已消耗部分无法回收、差额不形成欠账），冲销该单 entitlement 事件并按剩余事件重算等级（如 max 退款后排队中的 pro 提前生效，无剩余权益则回落 `free`）；账本 `refund_reversal` 行记**实际回收量** `min(回收前余额, 应回收量)`，与余额实际变动对账一致，响应/审计同时保留应回收量 `clawback_tokens` 与实际回收量 `actual_clawback_tokens`。
   - 到期：`free` 档仍可继续使用 `tutor-fast`，剩余 Token 余额保留；前端展示 `tier_status`（`active` / `expired` / `free`）与带 UTC 偏移的 `tier_expires_at`。
   - 目前不提供自动续费/到期自动扣款；退款与开票流程需在上线前按运营政策补齐（见上线检查清单）。
 
@@ -93,7 +93,7 @@
 | 方法与路径 | 说明 |
 |-----------|------|
 | `GET /api/admin/orders?status=&user_id=&limit=&offset=` | 订单列表（自动先关闭过期 pending 单），返回含 `status_label`、各 UTC 时间字段 |
-| `POST /api/admin/orders/{order_no}/refund` | 人工退款登记，body `{"reason":"..."}`；仅 `paid` 可退，原子改为 `refunded`，按订单快照回收发放 Token（下限 0），冲销该单 entitlement 并重算等级，记录 `refunded_at/refund_reason/refund_amount_fen` 与审计；返回 `tier_unchanged` 与重算后 `tier/tier_expires_at` |
+| `POST /api/admin/orders/{order_no}/refund` | 人工退款登记，body `{"reason":"..."}`；仅 `paid` 可退、**仅全额退款（不支持部分退款）**，原子改为 `refunded`，按订单快照回收发放 Token（下限 0，账本 reversal 记实际回收量），冲销该单 entitlement 并重算等级，记录 `refunded_at/refund_reason/refund_amount_fen` 与审计；返回 `clawback_tokens`（应回收）、`actual_clawback_tokens`（实际回收）、`tier_unchanged` 与重算后 `tier/tier_expires_at` |
 | `GET /api/admin/reconcile?date=YYYY-MM-DD` | 按订单创建时间（UTC 自然日）汇总：状态计数、各渠道支付/退款金额与净额 |
 | `GET /api/admin/reconcile/export?date=YYYY-MM-DD` | 导出对账 CSV（UTF-8 BOM，公式注入防护：以 `=/+/-/@` 开头的单元格加 `'` 前缀） |
 | `GET /api/admin/audit?action=&limit=` | 查询审计日志 |
@@ -108,7 +108,11 @@
 - **迁移（幂等）**：`init_db()` → `migrate_db()` 建新表、为旧表逐列补齐（SQLite/PostgreSQL 通用），可重复执行。回填规则：历史订单/账本 `pricing_version='legacy'`；快照列（`grant_tokens/snapshot_tier/snapshot_tier_days/multiplier`）无法确证留 `NULL`，**不按当前 config 伪造**；账本 `entry_type` 历史行置 `usage`。无快照的 legacy 订单履约/退款回退当前 config（与批1 前行为一致）。
 - **备份与回滚**：迁移前先备份——SQLite 复制 DB 文件或跑 `scripts/backup.sh`（见下文），PostgreSQL 用 `pg_dump` 导出。回滚 = 停服务后恢复备份并切回上一版代码/镜像；新增表与列为纯增量，旧代码忽略新列也可运行，但批1 后产生的快照/事件数据在旧代码下不被使用，恢复备份是唯一完整回滚。
 - 过期 pending 单会在查询额度、创建/续付订单、管理查询、收银台打开与支付回调校验时被原子置为 `closed`；关闭后的订单不可支付、不可打开收银台、回调返回 fail。
-- 退款只做站内 Token 回收、entitlement 冲销与状态留痕，真实资金退款需在支付渠道后台操作后在此登记；等级按剩余 entitlement 事件自动重算，无需再用 `set_tier` 单独调整（管理员直设仍为权威覆盖，会 supersede 既有事件）。
+- 退款只做站内 Token 回收、entitlement 冲销与状态留痕，**仅全额退款、不支持部分退款**，真实资金退款需在支付渠道后台操作后在此登记；等级按剩余 entitlement 事件自动重算，无需再用 `set_tier` 单独调整（管理员直设仍为权威覆盖，会 supersede 既有事件）。
+- **已知缺口（登记，须在批H1/H3 扩围与真实支付前关闭）**：
+  - **legacy 订单退款**：批1 前订单无建单快照、无 entitlement 事件，退款回收量只能回退当前 config（可能与实际发放不一致），且等级不自动重算。退款响应带 `legacy: true` 与 `legacy_warning`，审计 detail 记 `legacy=1`；处置为人工核对实际发放/剩余权益后用 `set_tier` 调整。关闭条件：H1/H3 前完成 legacy entitlement 回填方案或人工处置流程验证并留痕，在此之前 legacy 退款不得自动放行扩围。
+  - **Postgres 未真机验证**：批1 迁移/重放/退款仅在 SQLite 测试通过，PostgreSQL 路径（`ALTER TABLE`、时区、并发语义）未验证。批H1/H3 须补真 Postgres 组件测试（迁移幂等、履约/退款/重算）作为验收证据，未补前不得宣称 Postgres 已验证。
+  - **批H3 待办（次要，只登记）**：读路径 `get_or_create_user` 内 recompute 并发写竞争；queued 事件窗口整体已过期时直接转 `expired`（未经历 consume）的状态/留痕口径；退首单（同档多单退最早一单）后到期时间提前的用户文案说明。
 
 ## 镜像锁定、健康检查与运维
 

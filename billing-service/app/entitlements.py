@@ -29,6 +29,13 @@ def _event_time(event: EntitlementEvent) -> datetime:
 
 
 def _event_duration(event: EntitlementEvent) -> timedelta:
+    if event.event_type == "baseline":
+        # baseline 时长固化不可变：锚定 created_at→expires_at（固化时刻的剩余时长），
+        # 不用 starts_at/expires_at 窗口差，避免重放回写窗口后逐次延长到期
+        created, end = ensure_utc(event.created_at), ensure_utc(event.expires_at)
+        if created and end and end > created:
+            return end - created
+        return timedelta(0)
     if event.tier_days and event.tier_days > 0:
         return timedelta(days=event.tier_days)
     start, end = ensure_utc(event.starts_at), ensure_utc(event.expires_at)
@@ -169,8 +176,11 @@ def recompute_entitlements(
         # 同档续费/升级时事件窗口取其自身分段；被合并的原分段窗口由其事件保留
         seg = segs[-1]
         old_status = event.status
-        event.starts_at = seg.start
-        event.expires_at = seg.end
+        if event.event_type != "baseline":
+            # baseline 窗口是固化事实，重放不回写（续费/升级合并分段只投影到
+            # user 与新事件），否则下一次重放会把合并后时长当 baseline 时长再延长
+            event.starts_at = seg.start
+            event.expires_at = seg.end
         if seg.end <= now:
             event.status = "expired"
         elif seg.start > now:
