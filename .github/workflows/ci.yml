@@ -27,3 +27,31 @@ jobs:
 
       - name: Run tests
         run: pytest -q
+
+      # L-14 / C-1：CI 真跑 backup.sh 并断言归档含 billing.db（不只靠 pytest）
+      - name: Backup script real-run assertion
+        run: |
+          set -eu
+          DATA_ROOT="$(mktemp -d)/data"
+          BACKUP_DIR="$(mktemp -d)/backups"
+          mkdir -p "$DATA_ROOT/billing" "$DATA_ROOT/redis"
+          python3 - "$DATA_ROOT/billing/billing.db" <<'PY'
+          import sqlite3, sys
+          conn = sqlite3.connect(sys.argv[1])
+          conn.execute("create table probe (x text)")
+          conn.execute("insert into probe values ('ci-backup')")
+          conn.commit(); conn.close()
+          PY
+          echo dummy > "$DATA_ROOT/redis/dump.rdb"
+          DATA_ROOT="$DATA_ROOT" BACKUP_DIR="$BACKUP_DIR" sh scripts/backup.sh
+          ARCHIVE="$(ls "$BACKUP_DIR"/deeptutor-quota-backup-*.tar.gz)"
+          tar -tzf "$ARCHIVE" | grep -E '(^|/)billing/billing\.db$'
+          test "$(stat -c %a "$ARCHIVE")" = "600"
+          RESTORE="$(mktemp -d)"
+          tar -xzf "$ARCHIVE" -C "$RESTORE"
+          python3 - "$RESTORE/billing/billing.db" <<'PY'
+          import sqlite3, sys
+          conn = sqlite3.connect(sys.argv[1])
+          assert conn.execute("pragma integrity_check").fetchone()[0] == "ok"
+          assert conn.execute("select x from probe").fetchone()[0] == "ci-backup"
+          PY
