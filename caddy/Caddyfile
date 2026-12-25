@@ -3,7 +3,17 @@
     header {
         X-Content-Type-Options nosniff
         Referrer-Policy strict-origin-when-cross-origin
+        X-Frame-Options DENY
+        Permissions-Policy "camera=(), microphone=(), geolocation=()"
+        # HSTS 仅在 HTTPS 站点地址（真实域名+证书）时由浏览器采信；
+        # :80 通配/本地部署下浏览器忽略，不宣称已启用 HTTPS（M-5 登记）
+        Strict-Transport-Security "max-age=31536000; includeSubDomains"
         -Server
+    }
+    # M-5：请求体上限与超时（防慢速/大 body 占连接）；HTTPS 由
+    # SITE_ADDRESS=真实域名 时 Caddy 自动签发证书启用，部署核对见 README
+    request_body {
+        max_size 10MB
     }
 
     # 独立会员中心、悬浮球脚本、支付回调与管理员接口（显式匹配 /vip 与 /vip/*，避免吞掉 /vipfoo）

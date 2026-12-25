@@ -220,6 +220,73 @@
   - [ ] CI 以最新 head 绿
   - [ ] 小江审核通过后由小光验收合并
 
+### 并发与审计事务（批H3）
+
+- **履约行锁/CAS**：订单认领条件 UPDATE（pending→paid，迟到 queued→paid）原子 CAS，并发回调只一笔发放（权益事件 `source_key` 唯一兜底）；同用户写路径 PG `SELECT ... FOR UPDATE` 行锁，SQLite 靠 WAL+busy_timeout 写锁+CAS。并发回调测试覆盖。
+- **管理员写+审计同事务**：`set_tier/topup/debt_waive/refund/late_resolve/dead_letter` 写与审计同一事务提交，审计失败整体回滚（set_tier 原两次 commit 已合并）。
+- **读路径转移并发**：`get_or_create_user` 重算行锁+转移事件唯一约束撞冲突回滚重读，读路径不抛错。
+- **排队权益到期**：queued 窗口整体已过期直接转 `expired`、不激活、记 `expire` 留痕；退首单到期提前文案：退款后等级到期按剩余权益重算可能提前，`/api/vip/me` 权益列表可见各段状态/到期（M-9）。
+- **欠账并发**：debt 抵扣 CAS（期望 debt 值条件更新、冲突重读重试），豁免条件更新防超豁免；并发发放总抵扣不超 debt。
+- **第二次迟到 trade_no**：迟到队列已有首笔流水时，二次回调不同 trade_no 疑似第二笔付款，拒绝+审计 `pay.late_second_trade_no_rejected`，不覆盖首笔、不自动处置，人工核对。
+- **M-3 同步阻塞**：支付回调同步 DB 处理与 litellm 死信文件写经 `asyncio.to_thread` 移出事件循环；nonce DB 校验同样 to_thread。同步端点（def）由框架线程池执行。
+- **M-4 死信重放/终释放**：`GET /api/admin/dead_letters` 列待处理；`POST /api/admin/dead_letters/action`（`action=replay|abandon`）重放按账本幂等键补扣（已入账跳过、不双扣）、终释放标记放弃；sidecar 状态文件记录已处理 request_id，账本+审计同事务。compose billing 与 litellm 共用死信卷。
+- **M-5 Caddy/HTTPS**：安全头补齐（X-Frame-Options/Permissions-Policy/HSTS）、请求体上限 10MB、管理口仅内网来源。HTTPS 启用口径（不部署）：`SITE_ADDRESS` 填真实域名时 Caddy 自动签发证书；`:80`/localhost 下 HSTS 被浏览器忽略，不宣称已启用 HTTPS。部署核对：域名解析→SITE_ADDRESS=域名→证书签发日志→`curl -I https://域名` 核对 HSTS/安全头→mock 守卫确认公网组合拒绝。
+- **M-8 PG 索引**：订单（用户/创建时间、状态/过期、对账）、账本（用户/创建时间、类型/创建时间）、权益（用户/状态）、审计（actor/创建时间）、nonce（过期）索引补齐，迁移 `CREATE INDEX IF NOT EXISTS` 幂等，embedded PG 实跑。
+- **M-9 过期可见**：`/api/vip/me` 返回权益段列表（tier/status/起止/expired）与订单 expired 标记+迟到付款联系客服文案。
+- **M-10 日志/metrics**：HTTP 结构化 JSON 日志（method/path/status，不含密钥）；`GET /metrics`（管理员鉴权）Prometheus 文本：进程计数（多副本各自计数、抓取端求和，登记口径）+ 迟到队列/待支付 gauge 现查。
+- **nonce 多副本**：`internal_nonces` 表 DB 唯一约束为共享权威，内存缓存仅同进程快速拒绝；DB 不可用降级内存+告警+metrics 计数（单进程口径登记，不宣称多副本防重放）。
+- **iss/aud 填值**：`.env.example` 占位+注释，实际值待 DeepTutor 原生签发确认（不编造）。部署核对：原生登录抓真实 JWT 解 payload 核对 iss/aud/uid claim→填 `DEEPTUTOR_JWT_ISSUER/AUDIENCE/UID_CLAIM`→重启→真实登录验 `/api/vip/me`→旧 token 过期后复验；为空=不校验，不宣称已校验。
+- **canonical claim 存量核对**：`GET /api/admin/uid_audit` 与 `scripts/audit_uids.py` 只读统计存量 uid 形态（空/超长/空白/邮箱样）与样本；切换 claim 前对照原生签发，不一致先做 user_id 映射迁移。
+- **同 lease_id 重复 acquire 幂等（登记并入）**：租约仍有效时重复 acquire 直接成功，不重置 meta（创建时间/续期次数保留）、不延长到期、不重复占槽（并发上限已满也幂等成功）；过期后同 id 正常新占。
+- **审计分诊映射表（批H3，真落地对照；编号明细不在仓库的 L 项按本表定义登记）**：
+
+  | 编号 | 定义 | 实现/测试 | 状态 |
+  |---|---|---|---|
+  | 履约 CAS | 并发回调双发 | 条件 UPDATE 认领+source_key 唯一；`test_concurrent_fulfill_only_once`、PG 并发用例 | 真关闭 |
+  | 审计同事务 | 管理写与审计分开提交 | 单事务+审计失败回滚测试 | 真关闭（已列操作） |
+  | 读路径并发 | recompute 转移竞争 | 行锁+唯一冲突回滚重读；并发读测试 | 真关闭 |
+  | queued 过期 | 排队窗口整体过期口径 | 直接 expired+expire 留痕测试 | 真关闭 |
+  | debt 并发 | 抵扣/豁免竞态 | CAS+条件更新；并发抵扣测试 | 真关闭 |
+  | 迟到二次 trade_no | 第二笔付款覆盖首笔 | 拒绝+审计测试 | 真关闭（人工核对口径） |
+  | M-3 | 同步阻塞事件循环 | 回调/死信写/nonce to_thread；资产断言 | 真关闭（已列路径） |
+  | M-4 重放 | 死信无重放/终释放 | 接口+sidecar 幂等+审计测试 | 真关闭 |
+  | M-5 | Caddy HTTPS/安全头/来源限制 | 安全头/体上限/内网管理口+部署核对文档 | 配置真关闭；HTTPS 启用待部署（不部署） |
+  | M-8 | PG 索引缺失 | 索引+幂等迁移+embedded PG | 真关闭 |
+  | M-9 | 过期状态用户不可见 | me 权益/订单 expired 可见测试 | 真关闭 |
+  | M-10 | 无结构化日志/metrics | JSON 日志+/metrics 管理员鉴权 | 真关闭（计数进程内登记） |
+  | L-6 | 健康端点信息泄露（登记定义） | /health 只回 status/db/redis 布尔，不回版本/密钥（既有+复核） | 真关闭 |
+  | L-9 | 列表接口分页不全（登记定义） | 审计列表补 offset、limit 上限既有 | 真关闭 |
+  | L-10 | 导出无行数上限（登记定义） | 对账导出 limit 10000+公式注入防护既有 | 真关闭 |
+  | L-11 | 前端轮询无退避（登记定义） | 登记：paid 轮询为有界定时器，失败退避留前端批次，不宣称关闭 | 登记 open |
+  | L-13 | 日志含敏感标识（登记定义） | 结构化日志只记 method/path/status；审计脱敏 L-7 既有 | 真关闭（已列路径） |
+  | L-14 余 | 备份 CI 断言余项 | 热修已关闭真跑/恢复；H3 复核资产断言 | 真关闭（复核） |
+  | L-15 | .env.example 与配置不一致（登记定义） | iss/aud/dead-letter 占位同步+注释 | 真关闭 |
+  | L-16 | 运维工具缺失（登记定义） | scripts/audit_uids.py+uid_audit 接口 | 真关闭 |
+  | nonce 多副本 | 单进程 nonce 缓存 | DB 共享唯一约束+降级登记测试 | 真关闭（降级口径登记） |
+  | iss/aud | 实际值未填 | 占位+部署核对步骤，待原生确认 | 登记 open（不编造） |
+  | canonical 存量 | 存量 uid 未核对 | 核对工具/接口+迁移提醒 | 真关闭（工具）；实际核对部署时执行 |
+  | lease 幂等 | 同 lease_id 重复 acquire 重置 meta | Lua 幂等分支+FakeRedis 镜像测试 | 真关闭 |
+
+- **批H3 exit criteria**：
+  - [x] 履约 CAS 并发只发一次（SQLite+embedded PG）
+  - [x] 管理员写+审计同事务，审计失败回滚
+  - [x] 读路径 recompute 并发安全；queued 直接过期留痕
+  - [x] debt 抵扣/豁免并发 CAS
+  - [x] 迟到二次 trade_no 拒绝审计
+  - [x] M-3 同步阻塞移出事件循环（已列路径）
+  - [x] M-4 死信重放幂等+终释放+审计
+  - [x] M-5 Caddy 安全头/体上限/来源限制+HTTPS 部署核对（未部署）
+  - [x] M-8 索引迁移幂等+embedded PG 实跑
+  - [x] M-9 过期可见；M-10 结构化日志+/metrics
+  - [x] L-6/9/10/13/14余/15/16 关闭，L-11 登记 open
+  - [x] nonce DB 共享存储+降级登记；iss/aud 占位核对步骤（实际值待原生）
+  - [x] canonical 存量核对工具；同 lease_id 重复 acquire 幂等不重置 meta
+  - [x] 全量测试通过（含 embedded PG）
+  - [ ] CI 以最新 head 绿
+  - [ ] 小江审核通过后由小光验收合并
+- **迁移/回滚/备份（H3 增量）**：新增 `internal_nonces` 表与查询索引，迁移幂等纯增量；回滚恢复备份或切回上一版（旧代码忽略新表/索引，nonce 回单进程口径）。死信 sidecar 状态文件随死信卷备份。
+
+
 ## 镜像锁定、健康检查与运维
 
 ### 镜像 digest 锁定
@@ -299,6 +366,8 @@ pytest -q
 - `test_backup_hotfix.py`：backup.sh 真跑断言（归档含 billing.db、权限 600/700、WAL/SHM 不入档）、恢复演练（解归档 + integrity_check + 行数据）、billing 目录无 db 安全侧失败（C-1/L-14）
 - `test_asgi_payment.py`：支付接口经 ASGI 层（H-6 骨架 + H1 核心路径：建单幂等、mock 回调、迟到入队、resume 通道拒绝）、mock 一次性 HMAC token（无签名/过期/重放/订单金额不匹配拒绝）、公网可达+mock 启动守卫与 `.env.example` 默认安全侧（H-3）
 - `test_h2_identity_lease.py`：批H2 fail-closed/metadata 签名/租约续期/H-5 真实 IP/XFF 受信链/JWT exp·iss·aud/内部防重放/非 ASCII 头/金额格式/敞口公式/CSRF/body 上限/create_order 通用文案/ASGI 全权限矩阵（H-6）
+- `test_h3_concurrency_audit.py`：批H3 并发履约/审计同事务/读路径并发/queued 过期/debt CAS/迟到二次 trade_no/死信重放终释放/metrics/uid 核对/nonce 共享/租约幂等/索引资产
+- `test_postgres_h3.py`：Postgres 真组件（需 DT_PG_TEST_URL）：M-8 索引、并发履约 CAS、nonce 唯一
 - `test_h1_audit_items.py`：TTL 120/L-17、H-2 debt 记账抵扣豁免与迁移、M-6 回调时间窗、M-7 订单号熵、L-3 已退款回调止重试/缺金额流水号拒绝、金额格式、L-7 审计脱敏、L-12 配置报错、M-4 死信挂卷与可写校验
 
 CI：`.github/workflows/ci.yml` 在 push / PR 到 `main` 时使用 Python 3.12 安装依赖、执行编译检查、`pytest -q`，backup 真跑断言经 pytest（`test_backup_hotfix.py`）执行，断言归档含 `billing.db`、权限 600 与恢复完整性（L-14）。

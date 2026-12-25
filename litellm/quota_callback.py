@@ -501,7 +501,7 @@ class DeepTutorQuotaCallback(CustomLogger):
                     payload.get("request_id"),
                     exc,
                 )
-                self._dead_letter(user_id, payload, exc)
+                await asyncio.to_thread(self._dead_letter, user_id, payload, exc)  # M-3 同步文件写移出事件循环
                 return
             delay = max(0.01, DEDUCT_RETRY_BASE_SECONDS * (2 ** attempt))
             logger.warning(

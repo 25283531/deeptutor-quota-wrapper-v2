@@ -191,6 +191,10 @@ def recompute_entitlements(
             _append_transition(db, event, "consume", now)
         elif old_status == "active" and event.status == "expired":
             _append_transition(db, event, "expire", now)
+        elif old_status == "queued" and event.status == "expired":
+            # 批H3：排队窗口整体已过期（从未 consume 接续）直接 expired，
+            # 不激活、记 expire 留痕（source_key 唯一防重复）
+            _append_transition(db, event, "expire", now)
 
     current = next((s for s in segments if s.start <= now < s.end), None)
     if current is None:

@@ -31,6 +31,12 @@ local lease_id = ARGV[4]
 local meta_ttl_ms = tonumber(ARGV[5])
 
 redis.call('ZREMRANGEBYSCORE', lease_key, '-inf', now_ms)
+-- 批H3 登记：同 lease_id 重复 acquire 幂等（仍有效时直接成功，
+-- 不重置 meta 创建时间/续期次数、不延长到期、不重复占槽）
+local existing = redis.call('ZSCORE', lease_key, lease_id)
+if existing and tonumber(existing) > now_ms then
+    return {1, tonumber(redis.call('ZCARD', lease_key) or '0'), 'OK_IDEMPOTENT'}
+end
 local current = tonumber(redis.call('ZCARD', lease_key) or '0')
 if current >= max_conc then
     return {0, current, 'CONCURRENCY_LIMIT'}
