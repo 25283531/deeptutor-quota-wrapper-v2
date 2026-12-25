@@ -167,7 +167,7 @@ def test_pay_create_requires_verified_identity_and_rejects_body_user_id(db_env, 
             db=session,
         )
     )
-    assert out["pay_url"] == f"/api/pay/mock_checkout?order_no={out['order_no']}"
+    assert out["pay_url"].startswith(f"/api/pay/mock_checkout?order_no={out['order_no']}&token=")
     from app.database import PaymentOrder
 
     order = session.query(PaymentOrder).filter_by(order_no=out["order_no"]).first()

@@ -189,7 +189,9 @@ def test_mock_checkout_guards_and_html_escaping(db_env, monkeypatch):
     session.add(evil)
     session.commit()
 
-    html = main.mock_checkout_page("DT-EVIL", db=session)
+    html = main.mock_checkout_page(
+        "DT-EVIL", token=payment.make_mock_token("DT-EVIL", 2990), db=session
+    )
     assert "<script>alert(1)</script>" not in html
     assert "&lt;script&gt;" in html and "<img" not in html
 
@@ -227,7 +229,7 @@ def test_create_payment_url_mock_guard_and_relative_url(monkeypatch):
     monkeypatch.setattr(cfg, "ALLOW_MOCK_PAYMENTS", True)
     out = asyncio.run(payment.create_payment_url("DT1", "t", 990))
     assert out["provider"] == "mock"
-    assert out["pay_url"] == "/api/pay/mock_checkout?order_no=DT1"
+    assert out["pay_url"].startswith("/api/pay/mock_checkout?order_no=DT1&token=")
 
 
 def test_compose_secrets_required_and_anonymous_default_false():
@@ -252,7 +254,8 @@ def test_compose_secrets_required_and_anonymous_default_false():
 def test_env_example_and_caddy_admin_restriction():
     env_raw = (ROOT / ".env.example").read_text(encoding="utf-8")
     assert "QUOTA_ALLOW_ANONYMOUS=false" in env_raw
-    assert "ALLOW_MOCK_PAYMENTS=true" in env_raw
+    assert "ALLOW_MOCK_PAYMENTS=false" in env_raw  # H-3 默认安全侧
+    assert "SITE_ADDRESS=localhost" in env_raw
     assert "DEEPTUTOR_JWT_SECRET=" in env_raw
     caddy = (ROOT / "caddy" / "Caddyfile").read_text(encoding="utf-8")
     assert "remote_ip private_ranges" in caddy
