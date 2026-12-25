@@ -136,7 +136,7 @@ def _iso_utc(value: Optional[datetime]) -> Optional[str]:
 
 
 def fen_to_yuan(amount_fen) -> str:
-    """分→元展示统一口径（审计 L-3）：Decimal 精确两位小数，全站共用。"""
+    """分→元展示统一口径（顺带一致性改进，不对应审计编号）：Decimal 精确两位小数，已列展示路径共用。"""
     return f"{(Decimal(int(amount_fen or 0)) / Decimal(100)):.2f}"
 
 

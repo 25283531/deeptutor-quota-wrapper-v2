@@ -42,7 +42,7 @@
 | `free` 体验版 | 免费 | 注册一次性赠 50,000 | — | 永久 | 仅可用 `tutor-fast`，最大并发 2 |
 
 - **可交付模型单一来源**：LiteLLM 实际只暴露 `tutor-fast`、`tutor-pro` 两个模型；`TIER_POLICIES` 不再使用 `"*"` 通配或未接入模型名。`tests/test_membership.py` 会强制校验目录模型集合与 `litellm/config.yaml` 的 `model_name` 完全一致。
-- **计费倍率**：`tutor-fast` ×1.0、`tutor-pro` ×2.0；未登记倍率的模型在 `/internal/check` 与 `calc_weighted_tokens` 均直接拒绝（fail-closed），不会按 1.0 静默计费。扣费金额 = 实际 Token × 倍率，从余额扣除。
+- **计费倍率**：`tutor-fast` ×1.0、`tutor-pro` ×2.0；未登记倍率的模型在已列两处路径（`/internal/check` 的模型校验与 `calc_weighted_tokens`）直接拒绝（fail-closed），不按 1.0 静默计费；未列调用路径不在此宣称范围内。扣费金额 = 实际 Token × 倍率，从余额扣除。
 - **额度口径**：`TierPolicy.signup_bonus_tokens` 仅表示新用户首次建档一次性赠送（免费档 50,000）；月卡的发放在各自 SKU 的 `grant_tokens` 中一次性明确发放，**不存在自动按月重置/重复赠送**。管理员 `POST /api/admin/set_tier` 不再有 `grant_monthly_tokens` 字段，改为显式传入 `grant_tokens`（默认 0），重复调用不会凭空发额度。
 - **会员状态机**（`billing-service/app/membership.py`）：
   - 归一：付费等级缺少到期时间或 `tier_expires_at <= now` 时自动降回 `free`（保留剩余 Token 余额，不删除流水）；`free` 无到期时间。
@@ -72,7 +72,7 @@
 - **加载/失败/未登录**：额度、套餐、订单、流水加载时显示骨架屏；网络或接口失败显示页内错误卡片与“重试”按钮（不使用 `alert`）；未登录时显示登录说明、3 条权益与“前往 DeepTutor 登录”主 CTA，并禁用购买按钮。
 - **状态提示**：低余额（≤5,000 Token）、会员 3 天内到期、体验版状态以 `alert` 横幅展示；`?paid=<order_no>` 回跳时自动轮询确认到账并弹出“支付成功，Token 额度已到账”Toast；待支付订单展示“去支付”按钮（调用 `/api/pay/resume` 仅为本人未过期订单重新获取支付链接），页面可见且存在待支付订单时每 10 秒静默刷新，`pageshow`（bfcache）与 `visibilitychange` 恢复时也会刷新。
 - **订单状态**：`pending` 待支付 / `paid` 已支付 / `failed` 支付失败 / `closed` 已关闭 / `refunded` 已退款；订单记录带 `status_label`。时间统一标注北京时间（UTC+8），API 返回带 `+00:00` 的 UTC ISO 时间。
-- **XSS 防护**：`vip.js` 全部通过 DOM API 与 `textContent` 渲染，不使用 `innerHTML` 拼接服务端数据；`vip.html` 移除内联脚本与内联事件（`onclick`），脚本拆分为 `/vip/vip.js`、样式为 `/vip/vip.css`；mock 收银台所有字段 HTML 转义且无内联脚本，支付成功后 303 跳转 `/vip?paid=<order_no>`。
+- **XSS 防护**：`vip.js` 渲染服务端数据（额度/套餐/订单/流水）时通过 DOM API 与 `textContent`，该文件不使用 `innerHTML` 拼接服务端数据（悬浮球 `widget.js` 的静态模板 `innerHTML` 不在此列、未拼接服务端数据）；`vip.html` 移除内联脚本与内联事件（`onclick`），脚本拆分为 `/vip/vip.js`、样式为 `/vip/vip.css`；mock 收银台已列动态字段（订单号/token/用户/标题/有效期）经 HTML 转义且无内联脚本，支付成功后 303 跳转 `/vip?paid=<order_no>`。
 - **移动端与可访问性**：表格由 `.table-wrap` 包裹横向滚动并带 `<caption>`/`scope="col"`；按钮与链接最小高度 44px；状态色使用高对比度 `#15803d/#b45309/#b91c1c/#6b7280`，所有文本对比度 ≥4.5:1；页面提供 skip link、`aria-live`、`:focus-visible`、`prefers-reduced-motion` 与移动端两列指标布局。
 - **悬浮球**：改为真实 `<button type="button">` 并带动态 `aria-label`；使用 `env(safe-area-inset-*)`、`z-index:9999`、480px 以下收起“充值”字样、支持 `prefers-color-scheme: dark`；轮询轻量接口 `/api/vip/summary`（不再拉取流水/订单）；请求超时 8s、失败指数退避并显示“暂不可用 · 点击重试”，页面隐藏时暂停定时器，未登录状态用中性灰点与“登录 / 开通”区分，红点仅表示余额不足。点击悬浮球同窗跳转 `/vip`。
 
@@ -88,7 +88,7 @@
 
 ### 订单闭环（超时 / 退款 / 对账）管理接口
 
-以下接口均要求 `X-Admin-Key`，并经 Caddy `/api/admin/*` 内网来源限制；建议同时配置 `ADMIN_ALLOWED_CIDRS` 与 HTTPS：
+以下已列接口在应用层经 `verify_admin` 校验 `X-Admin-Key`；Caddy `/api/admin/*` 内网来源限制取决于部署配置是否启用、非应用层保证（完整硬化 H-5 归批H2），部署时应同时配置 `ADMIN_ALLOWED_CIDRS` 与 HTTPS 并实测来源限制生效：
 
 | 方法与路径 | 说明 |
 |-----------|------|
@@ -134,6 +134,27 @@
   - L-7 日志脱敏：审计 detail 落库前脱敏，`sign/hash/token/secret/key/password` 值全打码，`trade_no/refund_trade_no` 只留首尾。
   - L-12 配置报错可操作：启动守卫报错含变量名、当前值（非密钥）与修正方法；整数环境变量非法值给出 `.env` 修正指引而非裸 ValueError。
   - M-4 死信挂卷：`DEDUCT_DEAD_LETTER_PATH` 默认 `/data/litellm/dt_deduct_dead_letter.jsonl`，compose 挂载 `${DATA_ROOT}/litellm:/data/litellm` 持久卷（备份随 DATA_ROOT 覆盖）；回调插件启动校验目录可写，不可写仅 error 告警、不阻断网关启动（告警未处置时死信仍可能丢失，须巡检日志）；死信重放工具留批H3。
+- **审计分诊映射表（批H1，真落地对照）**：
+
+  | 分诊编号 | 分诊定义 | 实现位置/测试 | 状态 |
+  |---|---|---|---|
+  | TTL 放宽 | 订单有效期过短，`ORDER_TTL_MINUTES` 默认 30→120 分钟 | `config.py` 默认 120、`.env.example`/compose 同步；`test_h1_audit_items.py::test_order_ttl_default_relaxed_to_120` | 真关闭 |
+  | L-17 | 前端倒计时/过期提示与 TTL 不一致 | `vip.js` 以服务端 `expire_at` 倒计时、过期提示重新下单；`test_resume_expired_order_prompts_reorder` | 真关闭 |
+  | H-2 | 退款已消耗差额无欠账记录 | `debt_tokens` 列+迁移、退款记债/发放抵扣/管理员豁免（`main.py`/`database.py`）；`test_refund_consumed_tokens_accrue_debt_and_next_grant_offsets`、`test_admin_grant_offsets_debt_and_waive`、`test_debt_tokens_migration_idempotent` | 真关闭（并发抵扣竞态归 H3） |
+  | M-4 | 扣费死信未落持久卷 | 默认 `/data/litellm/dt_deduct_dead_letter.jsonl`+compose 挂卷+启动可写校验；`test_dead_letter_on_persistent_volume` | 挂卷真关闭；重放仍 open（批H3） |
+  | M-6 | 回调无时间窗防重放 | `PAYMENT_CALLBACK_WINDOW_SECONDS`（默认 900）校验已列时间字段、超窗拒绝审计；`test_callback_timestamp_window` | 真关闭（限带时间字段的回调；无时间字段靠签名/trade_no 唯一/paid 幂等） |
+  | M-7 | 订单号可预测/可枚举 | `DT`+14 位时间+16 位十六进制随机（64bit，`secrets`，`main.py` create_order）；`test_order_no_entropy_and_amount_format` | 真关闭 |
+  | M-11 | 管理员写操作审计不全 | 已列操作 `set_tier/topup/refund_order/late_payment_resolve/debt_waive` 同事务审计；`test_h1_audit_items.py`/`test_h1_payment_hardening.py` 相关用例 | 真关闭（限已列操作，未列不宣称） |
+  | L-3 | 已退款订单回调 ack（refunded 回 success 止网关重试） | `main.py` 回调处理审计 `pay.callback_after_refund`；`test_refunded_callback_acknowledges` | 真关闭 |
+  | L-7 | 审计 detail/日志敏感值未脱敏 | `_redact_detail` 落库前脱敏（签名/密钥类打码、trade_no 留首尾）；`test_audit_detail_redaction` | 真关闭（限审计 detail 落库路径） |
+  | L-12 | 配置校验报错不可操作 | 启动守卫报错含变量名/当前值（非密钥）/修正方法；`test_config_errors_actionable` | 真关闭 |
+  | H-5 | 管理口 IP 限制完整硬化 | 本 PR 未实现（仅应用层 `X-Admin-Key`+部署侧 Caddy/CIDRS 前提） | 仍 open（批H2） |
+  | H-6 | ASGI 层支付测试全覆盖 | 热修骨架+H1 核心路径（`test_asgi_payment.py` 建单幂等/回调/迟到入队/resume 拒绝） | 骨架+核心路径已落地；全量仍 open（批H2） |
+  | 无编号登记-1 | `create_order` 异常原文透出前端 | 本 PR 未实现，见下「仍 open 登记」① | 仍 open（批H2，H3 复核） |
+  | 无编号登记-2 | 回调 body 无大小上限 | 本 PR 未实现，见下「仍 open 登记」② | 仍 open（批H2，H3 复核） |
+  | 无编号登记-3 | cookie 鉴权写接口无 CSRF 防护 | 本 PR 未实现，见下「仍 open 登记」③ | 仍 open（批H2，H3 复核） |
+
+  注：金额展示分→元统一 `fen_to_yuan` 为顺带一致性改进，不对应任何审计编号（L-3 仅指已退款订单回调 ack）。
 - **仍 open 登记（审计分诊，未关闭）**：以下三项本 PR 未实现、不宣称关闭，登记批H2 关闭（H3 复核）：① `create_order` 异常透出——建单调网关失败时仍将异常原文放入 500 detail 返回前端（`billing-service/app/main.py` create_order），待改通用错误文案+服务端日志留痕；② 回调 body 大小上限——epay/xunhu/mock 回调入口直接解析 form，未设 body 字节上限，待加限流/413 拒绝与审计；③ CSRF 防护——cookie 鉴权的写接口（建单/resume 等）未加 CSRF token/Origin 校验，待随 H2 身份硬化一并落地。三项关闭前仅内部/沙箱验证、不扩大真实支付（与 H-5/H-6 全量同口径）。
 - **批H1 exit criteria**（下列打勾仅覆盖已列真关闭项；上列三项 open 不属 H1 关闭范围）：
   - [x] resume 绑定 provider、迟到队列、trade_no 唯一、建单幂等键、legacy 正式处置
