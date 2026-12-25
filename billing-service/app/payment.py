@@ -122,6 +122,8 @@ async def create_payment_url(order_no: str, title: str, amount_fen: int,
     """生成收银台跳转链接。provider 缺省用当前配置 PAYMENT_PROVIDER；
     resume 等续付通道必须显式传订单建单 provider 并先做一致性校验（H1）。"""
     provider = (provider or PAYMENT_PROVIDER or "").strip().lower()
+    if provider == "disabled":
+        raise ValueError("充值暂未开放（PAYMENT_PROVIDER=disabled）")
     money_yuan = f"{amount_fen / 100:.2f}"
 
     if provider == "mock":

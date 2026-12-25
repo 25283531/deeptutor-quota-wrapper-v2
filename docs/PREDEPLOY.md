@@ -52,7 +52,7 @@
 
 - [ ] `TRUSTED_PROXY_CIDRS` 只填 Caddy 容器实际网段（`docker network inspect` 查子网），不填整个 RFC1918，默认仅回环。
 - [ ] `ADMIN_ALLOWED_CIDRS` 填管理来源网段；公网可达且未配置时启动拒绝已验证。
-- [ ] mock 守卫：公网组合（wildcard SITE_ADDRESS/非本地 PUBLIC_BASE_URL + mock）启动拒绝；生产 `ALLOW_MOCK_PAYMENTS=false`。
+- [ ] mock 守卫：公网组合（wildcard SITE_ADDRESS/非本地 PUBLIC_BASE_URL + mock）启动拒绝；生产 `ALLOW_MOCK_PAYMENTS=false`。第一层支付关闭用 `PAYMENT_PROVIDER=disabled`（守卫跳双渠道密钥、建单/续付 503+审计、回调拒绝不履约），服务器不放未启用渠道假密钥；实测 create/resume 503、notify 拒绝、`/api/vip/me` 正常并留审计证据。
 - [ ] `SITE_ADDRESS`=真实域名，Caddy 证书签发成功，`curl -I https://域名` 核 HSTS/安全头；`/admin/usage` 仅内网。
 - [ ] Caddy 大文件需求核对（先核需求再定上限）：确认 DeepTutor 原生上传（教材/附件/图片等）实际业务最大文件、前端与上游各自限制；若业务需 >10MB，部署前评估并调整 `request_body max_size`（登记新值与理由、同步本清单与 README），不得部署后才发现上传全挂；若确认 ≤10MB，记录依据（产品口径/原生限制）存档。
 - [ ] Caddy 请求体上限 10MB 核对：`caddy/Caddyfile` 全站 `request_body { max_size 10MB }` 在位且 `caddy validate` 通过；注意支付回调另有应用层 `PAYMENT_CALLBACK_MAX_BODY_BYTES`（默认 16384）更严上限，两层不互相替代。
@@ -83,10 +83,10 @@
 ### 第一层：部署/切流量门槛（不含真实支付）
 - [ ] 第 1–5 项全过且证据存档（真实镜像冒烟含逐功能账本标签、PG 死锁 20 轮全绿、iss/aud、uid、配置/密钥/Caddy 大文件与双向实测），且第 7 项回滚演练（选定关停方案）已必做通过。
 - [ ] 小江复核、小光验收。
-- [ ] **张晓辉第一次独立确认**：仅确认部署/切流量（此时 `ALLOW_MOCK_PAYMENTS=false` 且真实渠道未启用或下单入口关闭），记录确认时间与范围。
+- [ ] **张晓辉第一次独立确认**：仅确认部署/切流量（此时 `PAYMENT_PROVIDER=disabled`、`ALLOW_MOCK_PAYMENTS=false` 且下单入口关闭（可叠加 Caddy 封下单片段双保险）），记录确认时间与范围。
 
 ### 第二层：真实支付开启门槛（在第一层已稳定运行后另行确认）
-- [ ] 支付渠道沙箱全链（建单/回调/退款/迟到/重复回调）通过，回调验签与时间窗开启；沙箱 key 与生产商户参数分离核对。
+- [ ] 支付渠道沙箱全链（建单/回调/退款/迟到/重复回调）通过，回调验签与时间窗开启；沙箱 key 与生产商户参数分离核对。启用四步缺一不可：第二次独立确认→provider 改 epay/xunhu 填真实商户参数（守卫恢复双渠道全查）→摘 Caddy 封下单片段（如有）→沙箱全链+小流量。
 - [ ] 对账与告警就位：订单/账本对账可查，迟到队列有人巡检（24h 目标），metrics 可见，死信巡检责任人明确。
 - [ ] **张晓辉第二次独立确认**：单独确认开真实支付（与部署确认分开记录，不得以部署确认代替），记录渠道、开启范围（先小流量/白名单）。
 - [ ] 先小流量/白名单开启，观察一周（功能倍率命中率、死信量、退款率）再扩围，扩围另行同步小光。
@@ -95,7 +95,7 @@
 
 实际关停（按序执行，先止血后恢复）：
 - [ ] 1. 关真实支付（二选一，部署前选定并写死在本清单，演练按选定方案执行）：
-  - **禁止**把 `PAYMENT_PROVIDER` 切回 mock 关停：`mock`+`ALLOW_MOCK_PAYMENTS=false` 会被启动守卫拒绝（billing 起不来），`mock`+`true` 公网组合同样被拒；关停期间保持 `PAYMENT_PROVIDER=epay/xunhu`、`ALLOW_MOCK_PAYMENTS=false` 不变。
+  - **禁止**把 `PAYMENT_PROVIDER` 切回 mock 关停：`mock`+`ALLOW_MOCK_PAYMENTS=false` 会被启动守卫拒绝（billing 起不来），`mock`+`true` 公网组合同样被拒；关停期间保持当前 provider 不变（第一层 `disabled`，或已开启支付的 `epay/xunhu`）、`ALLOW_MOCK_PAYMENTS=false` 不变。
   - 方案 A（kill switch）：新增 `PAYMENTS_ENABLED` 开关（**当前代码尚无此开关，选 A 须部署前先实现**：配置项+`/api/pay/create` 与 `/api/pay/resume` 关闭时拒绝建单/续付并审计+测试，回调 `/api/pay/notify/*` 不受开关影响）；关停=置 `PAYMENTS_ENABLED=false` 重启 billing。未实现前不得选 A 或宣称可一键关停。
   - 方案 B（Caddy 封下单，现可执行）：Caddy 对 `/api/pay/create` 与 `/api/pay/resume` 加 `handle` 直接 `respond 503`（维护文案），`caddy validate` 后 reload；`/api/pay/notify/*` 保持反代可达，渠道重试正常履约/入迟到队列；会员页公告暂停充值。恢复=摘除 503 handle 并 reload，小额建单验证。
   - 验证（两方案同）：新建单与续付被拒、已支付订单履约与回调处理不受影响、迟到队列只入队不自动履约；证据留存拒绝响应与回调入账/入队记录。

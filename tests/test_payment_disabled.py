@@ -1,0 +1,151 @@
+"""PAYMENT_PROVIDER=disabled（部署第一层支付关闭）：守卫跳双渠道、
+create/resume 503+审计不建单、notify 拒绝审计不履约、me 正常。"""
+
+import asyncio
+from urllib.parse import urlencode
+
+import pytest
+
+from app import config as cfg
+from app import main, payment
+from app.database import AuditLog, PaymentOrder, UserQuota
+from tests.helpers import jwt_headers
+from tests.test_asgi_payment import _asgi_call
+
+
+@pytest.fixture()
+def disabled_cfg(monkeypatch):
+    monkeypatch.setattr(cfg, "PAYMENT_PROVIDER", "disabled")
+    monkeypatch.setattr(cfg, "ALLOW_MOCK_PAYMENTS", False)
+    monkeypatch.setattr(cfg, "PUBLIC_BASE_URL", "http://250886.xyz:8080")
+    monkeypatch.setattr(cfg, "ADMIN_ALLOWED_CIDRS", "127.0.0.1/32")
+    return monkeypatch
+
+
+@pytest.fixture()
+def asgi_app(db_env):
+    def override_get_db():
+        yield db_env.session
+
+    main.app.dependency_overrides[main.get_db] = override_get_db
+    try:
+        yield main.app
+    finally:
+        main.app.dependency_overrides.pop(main.get_db, None)
+
+
+def test_guard_disabled_skips_channel_secrets(disabled_cfg, monkeypatch):
+    for name in ("EPAY_KEY", "XUNHU_APPID", "XUNHU_APPSECRET",
+                 "EPAY_API_URL", "EPAY_PID"):
+        monkeypatch.setattr(cfg, name, "")
+    cfg.validate_runtime_config()  # 无渠道密钥也放行
+    assert cfg.payments_disabled() is True
+    assert cfg.mock_payments_allowed() is False
+    # 占位渠道值同样不查（关闭期服务器可不填）
+    monkeypatch.setattr(cfg, "EPAY_KEY", "your-epay-md5-key")
+    monkeypatch.setattr(cfg, "EPAY_API_URL", "https://pay.example.com/submit.php")
+    cfg.validate_runtime_config()
+
+
+def test_guard_disabled_rejects_mock_switch_and_local_url(disabled_cfg, monkeypatch):
+    monkeypatch.setattr(cfg, "ALLOW_MOCK_PAYMENTS", True)
+    with pytest.raises(RuntimeError, match="ALLOW_MOCK_PAYMENTS=false"):
+        cfg.validate_runtime_config()
+    monkeypatch.setattr(cfg, "ALLOW_MOCK_PAYMENTS", False)
+    monkeypatch.setattr(cfg, "PUBLIC_BASE_URL", "http://localhost:8080")
+    with pytest.raises(RuntimeError, match="PUBLIC_BASE_URL"):
+        cfg.validate_runtime_config()
+
+
+def test_guard_epay_xunhu_still_check_both_channels(monkeypatch):
+    monkeypatch.setattr(cfg, "PUBLIC_BASE_URL", "https://shop.example.org")
+    monkeypatch.setattr(cfg, "ADMIN_ALLOWED_CIDRS", "127.0.0.1/32")
+    for provider in ("epay", "xunhu"):
+        monkeypatch.setattr(cfg, "PAYMENT_PROVIDER", provider)
+        monkeypatch.setattr(cfg, "XUNHU_APPSECRET", "")
+        with pytest.raises(RuntimeError):
+            cfg.validate_runtime_config()
+        monkeypatch.setattr(cfg, "XUNHU_APPSECRET", "f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1")
+        monkeypatch.setattr(cfg, "EPAY_API_URL", "")
+        with pytest.raises(RuntimeError):
+            cfg.validate_runtime_config()
+        monkeypatch.setattr(cfg, "EPAY_API_URL",
+                            "https://pay.realgateway.com/submit.php")
+        cfg.validate_runtime_config()
+
+
+def test_create_payment_url_disabled_rejected():
+    with pytest.raises(ValueError, match="disabled"):
+        asyncio.run(payment.create_payment_url("DT1", "t", 990,
+                                               provider="disabled"))
+
+
+def test_create_resume_503_audit_no_order_via_asgi(asgi_app, db_env, disabled_cfg):
+    headers = {"content-type": "application/json", **jwt_headers("u-disabled")}
+    status, _, body = asyncio.run(_asgi_call(
+        asgi_app, "POST", "/api/pay/create",
+        body=b'{"sku_id": "pack_500k"}', headers=headers))
+    assert status == 503
+    assert "充值暂未开放" in body.decode()
+
+    status, _, _ = asyncio.run(_asgi_call(
+        asgi_app, "POST", "/api/pay/resume",
+        body=b'{"order_no": "DT-NONE"}', headers=headers))
+    assert status == 503
+
+    db_env.session.expire_all()
+    assert db_env.session.query(PaymentOrder).count() == 0
+    audits = (db_env.session.query(AuditLog)
+              .filter_by(action="pay.disabled_rejected").all())
+    assert len(audits) == 2
+    assert {a.detail.split()[0] for a in audits} == {"via=create", "via=resume"}
+    assert all(a.actor == "u-disabled" for a in audits)
+
+
+def test_notify_all_channels_rejected_no_fulfill_via_asgi(
+        asgi_app, db_env, disabled_cfg):
+    session = db_env.session
+    session.add(PaymentOrder(
+        order_no="DT-DISABLED", user_id="u-disabled", sku_id="pro_monthly",
+        title="t", amount_fen=1990, provider="epay", status="pending"))
+    session.commit()
+
+    cases = [
+        ("POST", "/api/pay/notify/mock",
+         urlencode({"order_no": "DT-DISABLED", "token": "x"}).encode()),
+        ("POST", "/api/pay/notify/epay",
+         urlencode({"out_trade_no": "DT-DISABLED", "trade_status": "TRADE_SUCCESS",
+                    "money": "19.90", "pid": "1001", "trade_no": "T1"}).encode()),
+        ("POST", "/api/pay/notify/xunhu",
+         urlencode({"trade_order_id": "DT-DISABLED", "status": "OD",
+                    "total_fee": "19.90", "transaction_id": "T2"}).encode()),
+    ]
+    for method, path, body in cases:
+        status, _, resp = asyncio.run(_asgi_call(
+            asgi_app, method, path, body=body,
+            headers={"content-type": "application/x-www-form-urlencoded"}))
+        assert status == 503 and resp == b"fail", path
+
+    session.expire_all()
+    order = session.query(PaymentOrder).filter_by(order_no="DT-DISABLED").first()
+    assert order.status == "pending" and order.trade_no is None
+    assert session.query(UserQuota).filter_by(user_id="u-disabled").first() is None
+    audits = (session.query(AuditLog)
+              .filter_by(action="pay.disabled_rejected").all())
+    assert len(audits) == 3
+    assert {a.actor for a in audits} == {
+        "gateway:mock", "gateway:epay", "gateway:xunhu"}
+
+
+def test_vip_me_and_mock_checkout_in_disabled(asgi_app, db_env, disabled_cfg):
+    headers = jwt_headers("u-disabled-me")
+    status, _, body = asyncio.run(_asgi_call(
+        asgi_app, "GET", "/api/vip/me", headers=headers))
+    assert status == 200
+    assert b'"authenticated":true' in body.replace(b" ", b"")
+
+    # mock 收银台不可达（404），不因 disabled 暴露
+    status, _, _ = asyncio.run(_asgi_call(
+        asgi_app, "GET", "/api/pay/mock_checkout",
+        query=urlencode({"order_no": "DT-X", "token": "x"}).encode()))
+    assert status == 404

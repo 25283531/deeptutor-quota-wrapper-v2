@@ -1494,12 +1494,37 @@ async def _read_callback_params(request: Request, db: Session, provider: str) ->
     return params
 
 
+def _reject_if_payments_disabled(db: Session, request: Request, actor: str,
+                                 target: str, via: str) -> None:
+    """支付关闭模式（PAYMENT_PROVIDER=disabled）：建单/续付 503+审计，
+    不建单不生成支付链接。读 cfg 现值（与守卫同源）。"""
+    if cfg.PAYMENT_PROVIDER != "disabled":
+        return
+    record_audit(db, request, actor=actor, action="pay.disabled_rejected",
+                 target=target, detail=f"via={via} provider=disabled")
+    db.commit()
+    raise HTTPException(status_code=503, detail="充值暂未开放")
+
+
+def _notify_reject_if_payments_disabled(db: Session, request: Request,
+                                        provider: str):
+    """disabled 期回调一律拒绝+审计、不履约（防伪造回调在关闭期入账，
+    也不入迟到队列）；返回 503 fail 响应，None 表示未关闭继续原流程。"""
+    if cfg.PAYMENT_PROVIDER != "disabled":
+        return None
+    record_audit(db, request, actor=f"gateway:{provider}",
+                 action="pay.disabled_rejected", target="",
+                 detail=f"via=notify provider={provider} current_provider=disabled")
+    db.commit()
+    return PlainTextResponse("fail", status_code=503)
+
 @app.post("/api/pay/create")
 async def create_order(req: CreateOrderRequest, request: Request, db: Session = Depends(get_db)):
     resolved_uid = resolve_authenticated_user(request)
     if not resolved_uid:
         raise HTTPException(status_code=401, detail="请先登录 DeepTutor 账号")
     _require_csrf(request)
+    _reject_if_payments_disabled(db, request, resolved_uid, req.sku_id, "create")
 
     sku = PRODUCT_SKUS.get(req.sku_id)
     if not sku:
@@ -1626,6 +1651,7 @@ async def resume_order(req: ResumeOrderRequest, request: Request, db: Session = 
     if not resolved_uid:
         raise HTTPException(status_code=401, detail="请先登录 DeepTutor 账号")
     _require_csrf(request)
+    _reject_if_payments_disabled(db, request, resolved_uid, req.order_no, "resume")
 
     order = db.query(PaymentOrder).filter(PaymentOrder.order_no == req.order_no).first()
     if not order or order.user_id != resolved_uid:
@@ -1728,6 +1754,9 @@ def mock_checkout_page(order_no: str, token: str = "", db: Session = Depends(get
 
 @app.post("/api/pay/notify/mock")
 async def mock_notify(request: Request, db: Session = Depends(get_db)):
+    rejected = _notify_reject_if_payments_disabled(db, request, "mock")
+    if rejected is not None:
+        return rejected
     _ensure_mock_allowed()
     form = await _read_callback_params(request, db, "mock")
     order_no = str(form.get("order_no", ""))
@@ -1753,6 +1782,9 @@ async def mock_notify(request: Request, db: Session = Depends(get_db)):
 
 @app.api_route("/api/pay/notify/epay", methods=["GET", "POST"])
 async def epay_notify(request: Request, db: Session = Depends(get_db)):
+    rejected = _notify_reject_if_payments_disabled(db, request, "epay")
+    if rejected is not None:
+        return rejected
     params = await _read_callback_params(request, db, "epay")
 
     if not verify_epay_callback(params):
@@ -1784,6 +1816,9 @@ async def epay_notify(request: Request, db: Session = Depends(get_db)):
 
 @app.post("/api/pay/notify/xunhu")
 async def xunhu_notify(request: Request, db: Session = Depends(get_db)):
+    rejected = _notify_reject_if_payments_disabled(db, request, "xunhu")
+    if rejected is not None:
+        return rejected
     params = await _read_callback_params(request, db, "xunhu")
 
     if not verify_xunhu_callback(params):

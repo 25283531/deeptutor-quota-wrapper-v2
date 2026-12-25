@@ -13,7 +13,7 @@
    - 使用标准 `nginx:alpine` 的 `sub_filter` 在 HTML 的 `</body>` 前注入极简脚本（无需编译 `xcaddy`），并用 Shadow DOM 彻底隔离样式。
    - 实时显示当前会员等级与剩余 Token，低余额红点提醒，点击一键跳转 `/vip` 充值页。
 3. **可插拔支付回调与幂等发卡 (`payment.py` + `PaymentOrder`)**：
-   - 内置 `mock`（本地一键模拟支付）、`epay`（彩虹易支付）、`xunhu`（虎皮椒）三种模式。
+   - 内置 `mock`（本地一键模拟支付）、`epay`（彩虹易支付）、`xunhu`（虎皮椒）三种收款模式，另有 `disabled` 支付关闭模式（部署第一层：建单/续付 503+审计、回调拒绝不履约、守卫跳双渠道商户密钥，见「支付关闭模式」）。
    - 订单履约采用幂等校验，已列回调路径（已 paid 重放、迟到队列唯一约束）下同一订单多次回调不重复加额度；并发履约的行锁/CAS 属批H3，未在此宣称；会员状态机按等级比较处理续费/升级/低等级购买（详见下方"商业模型与会员状态机"）。
 
 ## 快速联调与验证
@@ -22,7 +22,7 @@
 2. 启动服务：`docker compose up -d --build`
 3. 打开 DeepTutor 首页并登录原生账号，确认右下角出现黑色圆角悬浮球并显示当前等级与余额。
 4. 点击悬浮球进入 `/vip`，选择任意套餐点击“立即购买” → 在模拟收银台点击“模拟支付成功”，返回 `/vip` 即可看到余额与会员等级实时到账。
-5. 正式上线收款时，在 `.env` 将 `PAYMENT_PROVIDER` 改为 `epay` 或 `xunhu`（并关闭 `ALLOW_MOCK_PAYMENTS=false`），填入真实商户参数、公网 `PUBLIC_BASE_URL` 与域名 `SITE_ADDRESS`；此时 mock 收银台/回调接口按配置返回 404（以 `ALLOW_MOCK_PAYMENTS=false` 且 provider 非 mock 为前提）；`/api/admin/*` 的内网来源限制依赖 Caddy 部署配置与 `ADMIN_ALLOWED_CIDRS`，管理口 IP 限制已随批H2 硬化（真实 IP 白名单+拒绝审计，见「身份/租约硬化（批H2）」）；公网可达部署必须配置 `ADMIN_ALLOWED_CIDRS`，否则启动拒绝。
+5. 部署第一层（不含真实支付）用 `PAYMENT_PROVIDER=disabled` + `ALLOW_MOCK_PAYMENTS=false` + 公网 `PUBLIC_BASE_URL` 上线，渠道参数可留空；正式上线收款时，在 `.env` 将 `PAYMENT_PROVIDER` 改为 `epay` 或 `xunhu`（并关闭 `ALLOW_MOCK_PAYMENTS=false`），填入真实商户参数、公网 `PUBLIC_BASE_URL` 与域名 `SITE_ADDRESS`；此时 mock 收银台/回调接口按配置返回 404（以 `ALLOW_MOCK_PAYMENTS=false` 且 provider 非 mock 为前提）；`/api/admin/*` 的内网来源限制依赖 Caddy 部署配置与 `ADMIN_ALLOWED_CIDRS`，管理口 IP 限制已随批H2 硬化（真实 IP 白名单+拒绝审计，见「身份/租约硬化（批H2）」）；公网可达部署必须配置 `ADMIN_ALLOWED_CIDRS`，否则启动拒绝。
 
 ## 部署与数据目录说明
 
@@ -355,6 +355,23 @@
   - [x] 参数校验（days/粒度/Top N 上限）+ 管理员鉴权
   - [x] 索引复用+复合索引迁移幂等，无新表无回填
   - [x] 管理员页面挂载（静态壳+鉴权接口，密钥不落 storage）
+  - [x] 全量测试通过
+  - [ ] CI 以最新 head 绿
+  - [ ] 小江审核通过后由小光验收合并
+
+## 支付关闭模式（PAYMENT_PROVIDER=disabled）
+
+部署第一层（切流量、不含真实支付）口径，真实支付开启须第二次独立确认（见 [docs/PREDEPLOY.md](docs/PREDEPLOY.md) 第 6 项）：
+
+- **守卫**：`disabled` 时跳过双渠道商户密钥全查（`EPAY_KEY`/`XUNHU_APPID`/`XUNHU_APPSECRET`/`EPAY_API_URL`/`EPAY_PID` 可留空，服务器不放未启用渠道的假密钥；compose 渠道变量亦为可选）；通用密钥（INTERNAL/ADMIN/JWT/LITELLM/UPSTREAM）仍全查。`ALLOW_MOCK_PAYMENTS` 必须 `false`，`PUBLIC_BASE_URL` 必须公网 http(s)（非 localhost），否则启动拒绝。
+- **接口**：`POST /api/pay/create`、`/api/pay/resume` 一律 503「充值暂未开放」+ 审计 `pay.disabled_rejected`，不建单、不生成支付链接；`/api/pay/notify/{mock,epay,xunhu}` 一律 503 `fail` + 审计、不履约不入迟到队列（防伪造回调关闭期入账）；mock 收银台 404。`/api/vip/me` 等非支付接口不受影响。Caddy 封下单片段（回滚方案 B）可叠加保留，双保险。
+- **启用真实支付四步缺一不可**：①第二次独立确认；②`PAYMENT_PROVIDER` 改 `epay`/`xunhu` 并填真实商户参数（守卫恢复双渠道全查）；③摘除 Caddy 封下单片段（如有）；④沙箱全链+小流量观察。禁止切回 `mock` 关停（守卫拒绝）。
+
+- **disabled exit criteria**：
+  - [x] 守卫：disabled 无渠道密钥放行、mock 开关/本机 URL 拒绝、epay/xunhu 双渠道全查不回退
+  - [x] create/resume 503+审计、不建单（ASGI）
+  - [x] notify 三渠道拒绝+审计、不履约（ASGI）
+  - [x] `/api/vip/me` 正常、mock 收银台 404
   - [x] 全量测试通过
   - [ ] CI 以最新 head 绿
   - [ ] 小江审核通过后由小光验收合并
