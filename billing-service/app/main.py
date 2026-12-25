@@ -103,6 +103,7 @@ from .h3_ops import (audit_stored_uids, dead_letter_key,
                      pending_dead_letters, render_metrics,
                      save_dead_letter_state, structured_log)
 from .quota_engine import quota_engine
+from .usage_stats import usage_stats
 from .rate_limit import client_ip_from_headers, rate_limiter
 
 def on_startup():
@@ -215,9 +216,10 @@ def apply_security_headers(response: Response, path: str, scheme: str = "http") 
         response.headers.setdefault(
             "Strict-Transport-Security", "max-age=31536000; includeSubDomains"
         )
-    if path.startswith("/api/") or path == "/vip":
+    if path.startswith("/api/") or path in ("/vip", "/admin/usage"):
         response.headers.setdefault("Cache-Control", "no-store")
-    elif path in ("/vip/widget.js", "/vip/vip.js", "/vip/vip.css"):
+    elif path in ("/vip/widget.js", "/vip/vip.js", "/vip/vip.css",
+                  "/admin/usage.js"):
         response.headers.setdefault("Cache-Control", "no-cache")
     content_type = response.headers.get("content-type", "")
     if content_type.startswith("text/html"):
@@ -2352,6 +2354,53 @@ def _reconcile_summary(db: Session, start: datetime, end: datetime) -> dict:
         "net_amount_fen": paid_total - refund_total,
         "net_amount_yuan": fen_to_yuan(paid_total - refund_total),
     }
+
+
+@app.get("/api/admin/usage_stats", dependencies=[Depends(verify_admin)])
+def admin_usage_stats(
+    days: Annotated[int, Query(ge=1, le=90)] = 7,
+    granularity: Annotated[str, Query(pattern="^(day|week)$")] = "day",
+    top_users: Annotated[int, Query(ge=1, le=100)] = 20,
+    user_id: Annotated[Optional[str], Query(max_length=128)] = None,
+    model: Annotated[Optional[str], Query(max_length=128)] = None,
+    feature: Annotated[Optional[str], Query(max_length=32)] = None,
+    db: Session = Depends(get_db),
+):
+    """批3 用量统计（P0-3）：按模型/功能/用户/时间聚合账本 usage 行。
+
+    调用量/weighted 消耗/占比/时间桶（UTC 日或 ISO 周）；功能维度用
+    批2 feature 快照，历史 NULL 归 legacy；可按 user_id/model/feature
+    筛选（feature=legacy 筛历史无标签行）。统计数与账本流水对账口径
+    见 README「用量统计（批3）」。"""
+    return usage_stats(db, days=days, granularity=granularity,
+                       top_users=top_users, user_id=user_id, model=model,
+                       feature=feature)
+
+
+@app.get("/admin/usage")
+def admin_usage_page():
+    """批3 管理员用量页（静态壳，无数据；数据走管理员鉴权接口）。
+
+    管理员在页面内填 X-Admin-Key 后由 JS 请求
+    /api/admin/usage_stats（verify_admin 校验密钥+真实 IP 白名单）；
+    密钥只存页面内存、不落 storage。"""
+    return FileResponse(
+        STATIC_DIR / "admin_usage.html",
+        media_type="text/html",
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@app.get("/admin/usage.js")
+def admin_usage_js():
+    """批3 管理员用量页脚本（外置文件）：页面 CSP 为 script-src 'self'
+    无 unsafe-inline，内联脚本会被浏览器拦截，故脚本独立成文件由
+    同源静态路由下发，不放宽 CSP。脚本无数据，数据仍走鉴权接口。"""
+    return FileResponse(
+        STATIC_DIR / "admin_usage.js",
+        media_type="application/javascript",
+        headers={"Cache-Control": "no-cache"},
+    )
 
 
 @app.get("/api/admin/feature_usage", dependencies=[Depends(verify_admin)])

@@ -70,6 +70,11 @@ class TokenLedger(Base):
         # M-8：用户流水/对账查询索引（PG/SQLite 通用）
         Index("ix_token_ledger_user_created", "user_id", "created_at"),
         Index("ix_token_ledger_entry_created", "entry_type", "created_at"),
+        # 批3 用量统计：按模型/功能聚合复用复合索引
+        Index("ix_token_ledger_entry_model_created",
+              "entry_type", "model", "created_at"),
+        Index("ix_token_ledger_entry_feature_created",
+              "entry_type", "feature", "created_at"),
     )
 
     id = Column(Integer, primary_key=True, autoincrement=True)
@@ -338,6 +343,8 @@ def migrate_db(bind_engine=None):
         for stmt in (
             "CREATE INDEX IF NOT EXISTS ix_token_ledger_user_created ON token_ledgers (user_id, created_at)",
             "CREATE INDEX IF NOT EXISTS ix_token_ledger_entry_created ON token_ledgers (entry_type, created_at)",
+            "CREATE INDEX IF NOT EXISTS ix_token_ledger_entry_model_created ON token_ledgers (entry_type, model, created_at)",
+            "CREATE INDEX IF NOT EXISTS ix_token_ledger_entry_feature_created ON token_ledgers (entry_type, feature, created_at)",
             "CREATE INDEX IF NOT EXISTS ix_entitlement_user_status ON entitlement_events (user_id, status)",
             "CREATE INDEX IF NOT EXISTS ix_payment_orders_user_created ON payment_orders (user_id, created_at)",
             "CREATE INDEX IF NOT EXISTS ix_payment_orders_status_expire ON payment_orders (status, expire_at)",

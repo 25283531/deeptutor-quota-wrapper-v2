@@ -78,7 +78,7 @@
 
 ### 安全响应头、限速与审计
 
-- **响应头**：billing-service 中间件统一返回 `X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY`、`Referrer-Policy`、`Permissions-Policy`、`Cross-Origin-Resource-Policy`；HTTPS 请求附带 HSTS。`/vip` 与 mock 收银台 HTML 使用 CSP（`script-src 'self'`，无 `unsafe-inline` 脚本）；`/api/*` 与 `/vip` 返回 `Cache-Control: no-store`，静态 JS/CSS 返回 `no-cache`。Caddy 全站补充 `nosniff`、`Referrer-Policy`、移除 `Server`，并将 `/vip` 路由收窄为 `/vip` 与 `/vip/*`（不再匹配 `/vipfoo`）。
+- **响应头**：billing-service 中间件统一返回 `X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY`、`Referrer-Policy`、`Permissions-Policy`、`Cross-Origin-Resource-Policy`；HTTPS 请求附带 HSTS。`/vip`、mock 收银台与 `/admin/usage` HTML 使用 CSP（`script-src 'self'`，无 `unsafe-inline` 脚本，脚本均外置同源文件）；`/api/*`、`/vip` 与 `/admin/usage` 返回 `Cache-Control: no-store`，静态 JS/CSS 返回 `no-cache`。Caddy 全站补充 `nosniff`、`Referrer-Policy`、移除 `Server`，并将 `/vip` 路由收窄为 `/vip` 与 `/vip/*`（不再匹配 `/vipfoo`）。
 - **限速**（应用层单进程滑动窗口，`RATE_LIMIT_ENABLED` 默认开启；多副本部署请在网关或 Redis 层限速）：
   - `/api/pay/notify/*`：300 次/分钟/IP，超限返回 429 纯文本 `fail`
   - `/api/pay/create`、`/api/pay/resume`、`/api/pay/mock_checkout`：30 次/分钟/IP
@@ -309,6 +309,53 @@
   命中率过高（>30%）说明最低消费偏高或短调用多，先降最低消费再谈倍率；
   某功能 weighted 占比与调用占比显著背离再小步调倍率（单次 ±0.25 内），
   调整走 env+新 pricing_version，调整前后各留一周数据对照，不回改历史。
+
+### 用量统计（批3，P0-3）
+
+- 接口 `GET /api/admin/usage_stats`（管理员鉴权 `X-Admin-Key` + 真实 IP
+  白名单）：按**模型/功能/用户/时间**聚合账本 `entry_type='usage'` 行，
+  返回 `totals`（调用量、total/weighted、prompt/completion、最低消费
+  命中、distinct 用户）与 `by_model`/`by_feature`/`by_user`（Top N）/
+  `by_time`，每桶含调用量、weighted 消耗、weighted/calls 占比、单次
+  均值、最低消费命中率；各维度 weighted 合计与 totals 对账一致
+  （by_user 受 Top N 截断时除外）。
+- 参数：`days` 1–90（默认 7）、`granularity=day|week`（UTC 日桶 / ISO
+  周桶，周一为桶首）、`top_users` 1–100（默认 20），可按 `user_id`/
+  `model`/`feature` 筛选；越界由 Query 校验拒绝（422）。Postgres 日桶
+  用 `date(timezone('UTC', created_at))`，不随会话时区错位（embedded
+  PG 非 UTC 会话时区边界测试覆盖）；SQLite 存 naive UTC 直接取日。
+- 功能维度用批2 `feature` 快照列，历史 NULL/空归 `legacy` 桶
+  （`feature=legacy` 可单独筛），不伪造；退款冲销/debt 等非 usage 行
+  不计入调用量。聚合走 SQL GROUP BY，复用
+  `ix_token_ledger_entry_created`/`ix_token_ledger_user_created` 并新增
+  复合索引 `ix_token_ledger_entry_model_created`/
+  `ix_token_ledger_entry_feature_created`（迁移幂等纯增量，回滚=回退
+  代码，索引保留无害；无新表无回填）。
+- 管理员页面 `GET /admin/usage`（静态壳无数据）：页面内填 Admin Key
+  后请求上述接口渲染四维表，密钥只存页面内存不落 storage。脚本外置
+  为 `GET /admin/usage.js` 同源静态路由（页面 CSP `script-src 'self'`
+  无 `unsafe-inline`，内联脚本会被拦截，不放宽 CSP）；Caddy 对
+  `/admin/usage` 与 `/admin/usage.js` 均加 `private_ranges` 内网限制
+  （其余 403），与 `/api/admin/*` 同口径。批2 `feature_usage` 观察
+  接口保留不变。
+
+  | 编号 | 项 | 实现 | 状态 |
+  |------|----|------|------|
+  | P0-3 | 用量统计看板 | usage_stats 聚合 API + /admin/usage 页 | 真关闭（待审核合并） |
+  | 批3-模型 | 按模型聚合 | by_model + 复合索引 | 真关闭 |
+  | 批3-功能 | TokenLedger 功能维度 | by_feature，NULL→legacy | 真关闭 |
+  | 批3-用户 | 按用户聚合 | by_user Top N + distinct_users | 真关闭 |
+  | 批3-时间 | 时间桶日/周 | by_time UTC 日/ISO 周 | 真关闭 |
+
+- **批3 exit criteria**：
+  - [x] 管理员可按模型/功能/用户/时间筛选查看，统计数与账本对得上
+  - [x] 调用量/weighted/占比/时间桶（日/周）齐备，legacy 不伪造
+  - [x] 参数校验（days/粒度/Top N 上限）+ 管理员鉴权
+  - [x] 索引复用+复合索引迁移幂等，无新表无回填
+  - [x] 管理员页面挂载（静态壳+鉴权接口，密钥不落 storage）
+  - [x] 全量测试通过
+  - [ ] CI 以最新 head 绿
+  - [ ] 小江审核通过后由小光验收合并
 
 ## 镜像锁定、健康检查与运维
 

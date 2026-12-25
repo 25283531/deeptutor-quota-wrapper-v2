@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>用量统计（批3）</title>
+<style>
+body{font-family:system-ui,sans-serif;margin:2rem;color:#1a1a1a}
+table{border-collapse:collapse;margin:.5rem 0 1.5rem}
+th,td{border:1px solid #ccc;padding:.3rem .6rem;text-align:right}
+th:first-child,td:first-child{text-align:left}
+label{margin-right:1rem} #err{color:#b00020}
+</style>
+</head>
+<body>
+<h1>用量统计</h1>
+<p>数据来自账本 usage 行（<code>GET /api/admin/usage_stats</code>，管理员鉴权）。
+密钥只存页面内存，不落 storage。</p>
+<label>Admin Key <input id="key" type="password" autocomplete="off"></label>
+<label>天数 <input id="days" type="number" min="1" max="90" value="7"></label>
+<label>粒度 <select id="gran"><option value="day">日</option><option value="week">周</option></select></label>
+<button id="load">查询</button>
+<p id="err"></p>
+<div id="out"></div>
+<script src="/admin/usage.js" defer></script>
+</body>
+</html>
