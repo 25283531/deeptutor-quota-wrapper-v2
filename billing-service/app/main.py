@@ -106,9 +106,31 @@ from .quota_engine import quota_engine
 from .usage_stats import usage_stats
 from .rate_limit import client_ip_from_headers, rate_limiter
 
+def _assert_disabled_never_enabled(db: Session) -> None:
+    """disabled 写死仅限从未启用真实支付的部署（第一层）：库中已有
+    epay/xunhu 真实渠道订单即证明真实支付开启过，此时禁止切
+    disabled 关停（会跳过双渠道密钥全查、回调只入队不履约），
+    启动拒绝；关停只能走方案 A（PAYMENTS_ENABLED kill switch，
+    须开启真实支付前实现）或方案 B（Caddy 封下单保留回调），
+    provider 保持 epay/xunhu 不变。"""
+    if cfg.PAYMENT_PROVIDER != "disabled":
+        return
+    exists = (db.query(PaymentOrder.order_no)
+              .filter(PaymentOrder.provider.in_(("epay", "xunhu")))
+              .first())
+    if exists is not None:
+        raise RuntimeError(
+            "PAYMENT_PROVIDER=disabled 仅限从未启用真实支付的部署："
+            "库中已有 epay/xunhu 真实渠道订单，禁止切 disabled 关停；"
+            "请恢复 PAYMENT_PROVIDER=epay/xunhu，关停走方案 A "
+            "PAYMENTS_ENABLED kill switch 或方案 B Caddy 封下单保留回调")
+
+
 def on_startup():
     validate_runtime_config()
     init_db()
+    with SessionLocal() as db:
+        _assert_disabled_never_enabled(db)
 
 
 @asynccontextmanager
@@ -206,6 +228,44 @@ def record_audit(
             ip=(resolved_ip or "")[:64] or None,
         )
     )
+
+
+# notify 未验签拒绝审计采样：notify 公网可达且隧道后源 IP 恒定，
+# 伪造回调可刷爆 audit_logs。每 (provider, reason) 每 60 秒最多落
+# 10 条，超出只计数不落库，下一条落库时 detail 带 suppressed=N
+# 汇总被抑制条数（不静默丢弃证据）。已验签路径审计不采样。
+_CALLBACK_REJECT_AUDIT_LIMIT = 10
+_CALLBACK_REJECT_AUDIT_WINDOW = 60.0
+_callback_reject_audit_state: dict = {}
+_callback_reject_audit_lock = threading.Lock()
+
+
+def _record_callback_rejected_audit(db: Session, request: Optional[Request],
+                                    provider: str, target: str,
+                                    reason: str, extra: str = "") -> bool:
+    """采样落库 notify 拒绝审计；返回是否落库。调用方负责 commit。"""
+    key = (provider, reason)
+    now = time.monotonic()
+    suppressed = 0
+    with _callback_reject_audit_lock:
+        window_start, count, pending_suppressed = \
+            _callback_reject_audit_state.get(key, (now, 0, 0))
+        if now - window_start >= _CALLBACK_REJECT_AUDIT_WINDOW:
+            window_start, count = now, 0
+            suppressed, pending_suppressed = pending_suppressed, 0
+        if count >= _CALLBACK_REJECT_AUDIT_LIMIT:
+            _callback_reject_audit_state[key] = (
+                window_start, count, pending_suppressed + 1)
+            return False
+        _callback_reject_audit_state[key] = (window_start, count + 1, 0)
+    detail = f"reason={reason} provider={provider}"
+    if extra:
+        detail += f" {extra}"
+    if suppressed:
+        detail += f" suppressed={suppressed}"
+    record_audit(db, request, actor=f"gateway:{provider}",
+                 action="pay.callback_rejected", target=target, detail=detail)
+    return True
 
 
 def apply_security_headers(response: Response, path: str, scheme: str = "http") -> Response:
@@ -1476,9 +1536,8 @@ async def _read_callback_params(request: Request, db: Session, provider: str) ->
     limit = max(1024, int(cfg.PAYMENT_CALLBACK_MAX_BODY_BYTES))
     params = {k: str(v) for k, v in request.query_params.items()}
     if len(request.url.query.encode("utf-8")) > limit:
-        record_audit(db, request, actor=f"gateway:{provider}",
-                     action="pay.callback_rejected", target="",
-                     detail=f"reason=body_too_large provider={provider} via=query")
+        _record_callback_rejected_audit(db, request, provider, "",
+                                        "body_too_large", "via=query")
         db.commit()
         raise HTTPException(status_code=413, detail="Callback body too large")
     if request.method == "POST":
@@ -1487,9 +1546,9 @@ async def _read_callback_params(request: Request, db: Session, provider: str) ->
         async for chunk in request.stream():
             total += len(chunk)
             if total > limit:
-                record_audit(db, request, actor=f"gateway:{provider}",
-                             action="pay.callback_rejected", target="",
-                             detail=f"reason=body_too_large provider={provider} bytes>{limit}")
+                _record_callback_rejected_audit(
+                    db, request, provider, "", "body_too_large",
+                    f"bytes>{limit}")
                 db.commit()
                 raise HTTPException(status_code=413, detail="Callback body too large")
             chunks.append(chunk)
@@ -1523,9 +1582,9 @@ def _reject_bad_signature(db: Session, request: Request, provider: str,
                           order_no: str):
     """回调验签失败拒绝+审计（伪造/无商户密钥时无法验签均走此路；
     与 disabled 无关，已验签回调不得在此拒绝）。"""
-    record_audit(db, request, actor=f"gateway:{provider}",
-                 action="pay.callback_rejected", target=str(order_no or "")[:128],
-                 detail=f"reason=bad_signature provider={provider}")
+    _record_callback_rejected_audit(db, request, provider,
+                                    str(order_no or "")[:128],
+                                    "bad_signature")
     db.commit()
     return PlainTextResponse("fail", status_code=400)
 
@@ -1797,10 +1856,9 @@ async def epay_notify(request: Request, db: Session = Depends(get_db)):
         return _reject_bad_signature(db, request, "epay",
                                      params.get("out_trade_no", ""))
     if not callback_timestamp_within_window(params):
-        record_audit(db, request, actor="gateway:epay",
-                     action="pay.callback_rejected",
-                     target=str(params.get("out_trade_no", ""))[:128],
-                     detail="reason=callback_timestamp_out_of_window provider=epay")
+        _record_callback_rejected_audit(
+            db, request, "epay", str(params.get("out_trade_no", ""))[:128],
+            "callback_timestamp_out_of_window")
         db.commit()
         return PlainTextResponse("fail", status_code=400)
     if params.get("trade_status") != "TRADE_SUCCESS":
@@ -1830,10 +1888,9 @@ async def xunhu_notify(request: Request, db: Session = Depends(get_db)):
         return _reject_bad_signature(db, request, "xunhu",
                                      params.get("trade_order_id", ""))
     if not callback_timestamp_within_window(params):
-        record_audit(db, request, actor="gateway:xunhu",
-                     action="pay.callback_rejected",
-                     target=str(params.get("trade_order_id", ""))[:128],
-                     detail="reason=callback_timestamp_out_of_window provider=xunhu")
+        _record_callback_rejected_audit(
+            db, request, "xunhu", str(params.get("trade_order_id", ""))[:128],
+            "callback_timestamp_out_of_window")
         db.commit()
         return PlainTextResponse("fail", status_code=400)
     if params.get("status") != "OD":

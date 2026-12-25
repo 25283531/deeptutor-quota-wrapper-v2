@@ -213,3 +213,65 @@ def test_vip_me_and_mock_checkout_in_disabled(asgi_app, db_env, disabled_cfg):
         asgi_app, "GET", "/api/pay/mock_checkout",
         query=urlencode({"order_no": "DT-X", "token": "x"}).encode()))
     assert status == 404
+
+
+def test_disabled_refused_when_real_orders_exist(db_env, disabled_cfg):
+    """disabled 仅从未启用真实支付可用：已有 epay/xunhu 订单启动拒绝，
+    开启后只能 A/B 关停；无真实订单（mock/空库）放行。"""
+    main._assert_disabled_never_enabled(db_env.session)  # 空库放行
+    db_env.session.add(PaymentOrder(
+        order_no="DT-MOCK-ONLY", user_id="u", sku_id="pro_monthly",
+        title="t", amount_fen=1990, provider="mock", status="paid"))
+    db_env.session.commit()
+    main._assert_disabled_never_enabled(db_env.session)
+    db_env.session.add(PaymentOrder(
+        order_no="DT-REAL-1", user_id="u", sku_id="pro_monthly",
+        title="t", amount_fen=1990, provider="epay", status="closed"))
+    db_env.session.commit()
+    with pytest.raises(RuntimeError, match="仅限从未启用真实支付"):
+        main._assert_disabled_never_enabled(db_env.session)
+
+
+def test_notify_reject_audit_sampling_and_body_limit(
+        asgi_app, db_env, disabled_cfg, monkeypatch):
+    """notify 防刷：超 body 上限 413；伪造回调拒绝审计采样落库
+    （每窗口上限条数），超出计数、下一窗口首条带 suppressed 汇总。"""
+    main._callback_reject_audit_state.clear()
+    forged = signed_epay_params("DT-FLOOD", money="19.90")
+    forged["sign"] = "0" * 32
+    body = urlencode(forged).encode()
+    total = main._CALLBACK_REJECT_AUDIT_LIMIT + 5
+    for _ in range(total):
+        status, _, resp = asyncio.run(_asgi_call(
+            asgi_app, "POST", "/api/pay/notify/epay", body=body,
+            headers={"content-type": "application/x-www-form-urlencoded"}))
+        assert status == 400 and resp == b"fail"
+    db_env.session.expire_all()
+    audits = (db_env.session.query(AuditLog)
+              .filter_by(action="pay.callback_rejected").all())
+    assert len(audits) == main._CALLBACK_REJECT_AUDIT_LIMIT
+    assert all("reason=bad_signature" in a.detail for a in audits)
+
+    # 窗口过期后首条落库并汇总被抑制条数
+    key = ("epay", "bad_signature")
+    start, count, suppressed = main._callback_reject_audit_state[key]
+    assert suppressed == 5
+    main._callback_reject_audit_state[key] = (
+        start - main._CALLBACK_REJECT_AUDIT_WINDOW - 1, count, suppressed)
+    status, _, _ = asyncio.run(_asgi_call(
+        asgi_app, "POST", "/api/pay/notify/epay", body=body,
+        headers={"content-type": "application/x-www-form-urlencoded"}))
+    assert status == 400
+    db_env.session.expire_all()
+    audits = (db_env.session.query(AuditLog)
+              .filter_by(action="pay.callback_rejected").all())
+    assert len(audits) == main._CALLBACK_REJECT_AUDIT_LIMIT + 1
+    assert any("suppressed=5" in a.detail for a in audits)
+
+    # body 超上限 413（不进验签）
+    monkeypatch.setattr(cfg, "PAYMENT_CALLBACK_MAX_BODY_BYTES", 1024)
+    status, _, _ = asyncio.run(_asgi_call(
+        asgi_app, "POST", "/api/pay/notify/epay", body=b"x" * 2048,
+        headers={"content-type": "application/x-www-form-urlencoded"}))
+    assert status == 413
+    main._callback_reject_audit_state.clear()

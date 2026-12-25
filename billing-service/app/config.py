@@ -337,9 +337,11 @@ def payments_disabled() -> bool:
     """支付关闭模式（部署第一层）：PAYMENT_PROVIDER=disabled 时不建单、
     不续付；真实渠道回调仍验签，已验签成功回调不自动履约、入迟到
     队列人工处置（不得一刀切拒绝丢弃已支付事实）；守卫跳过双渠道
-    商户密钥（服务器不放未启用渠道的假密钥；已启用过支付再关停时
-    须保留真实商户参数供回调验签），通用密钥与公网 PUBLIC_BASE_URL
-    仍强制。"""
+    商户密钥（服务器不放未启用渠道的假密钥），通用密钥与公网
+    PUBLIC_BASE_URL 仍强制。写死仅限从未启用真实支付的部署：
+    库中已有 epay/xunhu 订单时启动拒绝（main._assert_disabled_
+    never_enabled）；真实支付开启后禁止切 disabled 关停，只能走
+    方案 A PAYMENTS_ENABLED kill switch 或方案 B Caddy 封下单。"""
     return PAYMENT_PROVIDER == "disabled"
 
 

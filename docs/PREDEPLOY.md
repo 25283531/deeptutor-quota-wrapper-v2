@@ -52,7 +52,7 @@
 
 - [ ] `TRUSTED_PROXY_CIDRS` 只填 Caddy 容器实际网段（`docker network inspect` 查子网），不填整个 RFC1918，默认仅回环。
 - [ ] `ADMIN_ALLOWED_CIDRS` 填管理来源网段；公网可达且未配置时启动拒绝已验证。
-- [ ] mock 守卫：公网组合（wildcard SITE_ADDRESS/非本地 PUBLIC_BASE_URL + mock）启动拒绝；生产 `ALLOW_MOCK_PAYMENTS=false`。第一层支付关闭用 `PAYMENT_PROVIDER=disabled`（守卫跳双渠道密钥、建单/续付 503+审计），未启用过支付的服务器不放假密钥、已启用再关停保留真实商户参数供验签；实测 create/resume 503、已验签 notify 入迟到队列不履约回 success、伪造 notify 验签失败拒绝、`/api/vip/me` 正常并留审计证据。
+- [ ] mock 守卫：公网组合（wildcard SITE_ADDRESS/非本地 PUBLIC_BASE_URL + mock）启动拒绝；生产 `ALLOW_MOCK_PAYMENTS=false`。第一层支付关闭用 `PAYMENT_PROVIDER=disabled`（守卫跳双渠道密钥、建单/续付 503+审计），disabled 写死仅限从未启用真实支付（库中已有 epay/xunhu 订单启动拒绝，服务器不放假密钥）；实测 create/resume 503、已验签 notify 入迟到队列不履约回 success、伪造 notify 验签失败拒绝、notify 超 body 上限 413 且拒绝审计采样不刷爆、`/api/vip/me` 正常并留审计证据。
 - [ ] 站点地址与 TLS：有备案/443 可达时 `SITE_ADDRESS`=真实域名、Caddy 证书签发成功、`curl -I https://域名` 核 HSTS/安全头；无备案第一层按下方 5.1 阶段 B 形态（隧道或 8443 TLS），不得以明文端口登录/管理冒充已上线。`/admin/usage` 仅内网/隧道。
 - [ ] Caddy 大文件需求核对（先核需求再定上限）：确认 DeepTutor 原生上传（教材/附件/图片等）实际业务最大文件、前端与上游各自限制；若业务需 >10MB，部署前评估并调整 `request_body max_size`（登记新值与理由、同步本清单与 README），不得部署后才发现上传全挂；若确认 ≤10MB，记录依据（产品口径/原生限制）存档。
 - [ ] Caddy 请求体上限 10MB 核对：`caddy/Caddyfile` 全站 `request_body { max_size 10MB }` 在位且 `caddy validate` 通过；注意支付回调另有应用层 `PAYMENT_CALLBACK_MAX_BODY_BYTES`（默认 16384）更严上限，两层不互相替代。
@@ -106,8 +106,9 @@
 实际关停（按序执行，先止血后恢复）：
 - [ ] 1. 关真实支付（二选一，部署前选定并写死在本清单，演练按选定方案执行）：
   - **禁止**把 `PAYMENT_PROVIDER` 切回 mock 关停：`mock`+`ALLOW_MOCK_PAYMENTS=false` 会被启动守卫拒绝（billing 起不来），`mock`+`true` 公网组合同样被拒；关停期间保持当前 provider 不变（第一层 `disabled`，或已开启支付的 `epay/xunhu`）、`ALLOW_MOCK_PAYMENTS=false` 不变。
-  - 方案 A（kill switch）：`PAYMENT_PROVIDER=disabled` 即关停开关（建单/续付 503+审计，真实渠道回调验签后入迟到队列不自动履约）；关停=改 `disabled` 并保留真实商户参数供验签、重启 billing。不得另宣称尚不存在的 `PAYMENTS_ENABLED` 开关。
-  - 方案 B（Caddy 封下单，现可执行）：Caddy 对 `/api/pay/create` 与 `/api/pay/resume` 加 `handle` 直接 `respond 503`（维护文案），`caddy validate` 后 reload；`/api/pay/notify/*` 保持反代可达（provider 仍为 epay/xunhu 时渠道重试正常履约/入迟到队列；已切 disabled 时验签后只入迟到队列）；会员页公告暂停充值。恢复=摘除 503 handle 并 reload，小额建单验证。
+  - **禁止**真实支付开启后切 `PAYMENT_PROVIDER=disabled` 关停：disabled 仅限从未启用真实支付的第一层，库中已有 epay/xunhu 订单时启动守卫直接拒绝；关停只能走下面 A/B，provider 保持 epay/xunhu 与真实商户参数不变。
+  - 方案 A（kill switch）：`PAYMENTS_ENABLED=false`（当前代码尚无此开关，选 A 须在开启真实支付前先实现并审核：create/resume 503+审计、notify 验签照常履约/入迟到队列；未实现不得选 A、不得宣称一键关停）。
+  - 方案 B（Caddy 封下单，现可执行）：Caddy 对 `/api/pay/create` 与 `/api/pay/resume` 加 `handle` 直接 `respond 503`（维护文案），`caddy validate` 后 reload；`/api/pay/notify/*` 保持反代可达（provider 保持 epay/xunhu，渠道重试正常履约/入迟到队列）；会员页公告暂停充值。恢复=摘除 503 handle 并 reload，小额建单验证。
   - 验证（两方案同）：新建单与续付被拒、已验签回调入迟到队列只入队不自动履约并回 success、伪造回调验签失败拒绝；证据留存拒绝响应与回调入队记录。
 - [ ] 2. 止流量：Caddy 切回维护页/上一版本配置或摘除域名解析，切流量前先公告；保留 `/api/pay/*` 回调可达以便渠道重试落迟到队列，不直接断回调。
 - [ ] 3. 停写：停 billing-service 与 litellm 扣费路径（或置只读），确认无在途履约/扣费事务后再动 DB。
