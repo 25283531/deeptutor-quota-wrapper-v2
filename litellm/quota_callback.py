@@ -38,7 +38,30 @@ DEDUCT_DEAD_LETTER_PATH = os.getenv(
     "DEDUCT_DEAD_LETTER_PATH", "/data/litellm/dt_deduct_dead_letter.jsonl"
 )
 # 租约续期（批H2）：长流式期间周期 refresh_slot，间隔须小于 LEASE_TTL
+# （启动校验，不满足拒绝启动）；单租约最大总时长/最大续期次数超限
+# 停续期任务告警（服务端同口径封顶释放，防僵尸长流式永久占槽）
+LEASE_TTL_SECONDS = float(os.getenv("LEASE_TTL_SECONDS", "300") or "300")
 LEASE_REFRESH_INTERVAL_SECONDS = float(os.getenv("LEASE_REFRESH_INTERVAL_SECONDS", "60") or "60")
+LEASE_MAX_LIFETIME_SECONDS = float(os.getenv("LEASE_MAX_LIFETIME_SECONDS", "3600") or "3600")
+LEASE_MAX_REFRESH_COUNT = int(os.getenv("LEASE_MAX_REFRESH_COUNT", "60") or "60")
+
+
+def validate_lease_refresh_config() -> None:
+    if LEASE_REFRESH_INTERVAL_SECONDS <= 0 or LEASE_REFRESH_INTERVAL_SECONDS >= LEASE_TTL_SECONDS:
+        raise RuntimeError(
+            f"LEASE_REFRESH_INTERVAL_SECONDS={LEASE_REFRESH_INTERVAL_SECONDS} 必须大于 0 且小于 "
+            f"LEASE_TTL_SECONDS={LEASE_TTL_SECONDS}：请在 .env 中修正（如 60）后重启"
+        )
+    if LEASE_MAX_LIFETIME_SECONDS < LEASE_TTL_SECONDS:
+        raise RuntimeError(
+            f"LEASE_MAX_LIFETIME_SECONDS={LEASE_MAX_LIFETIME_SECONDS} 不得小于 "
+            f"LEASE_TTL_SECONDS={LEASE_TTL_SECONDS}：请在 .env 中修正（如 3600）后重启"
+        )
+    if LEASE_MAX_REFRESH_COUNT < 1:
+        raise RuntimeError("LEASE_MAX_REFRESH_COUNT 必须不少于 1：请在 .env 中修正（如 60）后重启")
+
+
+validate_lease_refresh_config()
 # 单请求最大输出（敞口公式）：pre_call 钳制 max_tokens，缺省也注入上限
 MAX_SINGLE_REQUEST_OUTPUT_TOKENS = int(os.getenv("MAX_SINGLE_REQUEST_OUTPUT_TOKENS", "32000") or "32000")
 
@@ -397,9 +420,19 @@ class DeepTutorQuotaCallback(CustomLogger):
 
     async def _lease_refresh_loop(self, user_id: str, lease_id: str):
         interval = max(0.05, float(LEASE_REFRESH_INTERVAL_SECONDS))
+        started = time.monotonic()
+        refreshes = 0
         try:
             while True:
                 await asyncio.sleep(interval)
+                if (refreshes >= LEASE_MAX_REFRESH_COUNT
+                        or time.monotonic() - started >= LEASE_MAX_LIFETIME_SECONDS):
+                    logger.error(
+                        "lease refresh cap exceeded, stop refreshing user=%s "
+                        "lease=%s refreshes=%s max_lifetime=%ss max_refresh=%s",
+                        user_id, lease_id, refreshes,
+                        LEASE_MAX_LIFETIME_SECONDS, LEASE_MAX_REFRESH_COUNT)
+                    return
                 payload = {"user_id": user_id, "lease_id": lease_id}
                 body = _post_body(payload)
                 try:
@@ -412,6 +445,13 @@ class DeepTutorQuotaCallback(CustomLogger):
                     if resp.status_code != 200 or not resp.json().get("refreshed"):
                         logger.error("lease refresh failed user=%s lease=%s status=%s",
                                      user_id, lease_id, resp.status_code)
+                        return
+                    refreshes += 1
+                    if refreshes >= LEASE_MAX_REFRESH_COUNT:
+                        logger.error(
+                            "lease refresh cap exceeded, stop refreshing "
+                            "user=%s lease=%s refreshes=%s max_refresh=%s",
+                            user_id, lease_id, refreshes, LEASE_MAX_REFRESH_COUNT)
                         return
                 except asyncio.CancelledError:
                     raise

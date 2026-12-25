@@ -111,7 +111,7 @@ ADMIN_API_KEY = os.getenv("ADMIN_API_KEY", "")
 ADMIN_ALLOWED_CIDRS = os.getenv("ADMIN_ALLOWED_CIDRS", "").strip()
 # 受信代理链（批H2）：仅这些 CIDR 的直连来源可透传 X-Forwarded-For；
 # 解析时从链尾剥离受信代理，首个非受信地址为真实 IP。默认仅回环，
-# compose 部署显式配置容器网段（Caddy 所在私网）。伪造 XFF 不生效。
+# compose 部署须显式配置 Caddy 容器网段（勿填整个 RFC1918）。伪造 XFF 不生效。
 TRUSTED_PROXY_CIDRS = os.getenv("TRUSTED_PROXY_CIDRS", "127.0.0.0/8,::1/128").strip()
 PUBLIC_BASE_URL = os.getenv("PUBLIC_BASE_URL", "http://localhost").rstrip("/")
 # 对外暴露面（审计 H-3）：Caddy 站点地址与宿主机映射端口。compose 会把三者透传给
@@ -161,6 +161,11 @@ PAYMENT_CALLBACK_WINDOW_SECONDS = _env_int("PAYMENT_CALLBACK_WINDOW_SECONDS", 90
 RATE_LIMIT_ENABLED = os.getenv("RATE_LIMIT_ENABLED", "true").strip().lower() == "true"
 # 内部接口防重放时间窗（批H2，秒）：签名时间戳偏差与 nonce 缓存时长
 INTERNAL_REPLAY_WINDOW_SECONDS = _env_int("INTERNAL_REPLAY_WINDOW_SECONDS", 300)
+# 租约续期上限（批H2 阻塞修复）：续期间隔必须小于 TTL（启动校验），
+# 单租约最大总时长/最大续期次数任一超限拒绝续期并释放（防永久占槽）
+LEASE_REFRESH_INTERVAL_SECONDS = _env_int("LEASE_REFRESH_INTERVAL_SECONDS", 60)
+LEASE_MAX_LIFETIME_SECONDS = _env_int("LEASE_MAX_LIFETIME_SECONDS", 3600)
+LEASE_MAX_REFRESH_COUNT = _env_int("LEASE_MAX_REFRESH_COUNT", 60)
 # 支付回调 body 字节上限（批H2）：超限 413 拒绝+审计
 PAYMENT_CALLBACK_MAX_BODY_BYTES = _env_int("PAYMENT_CALLBACK_MAX_BODY_BYTES", 16384)
 # 敞口公式数值（批H2，额度真预留延后期间）：
@@ -373,6 +378,18 @@ def validate_runtime_config() -> None:
         )
     if LEASE_TTL_SECONDS < 30:
         errors.append("LEASE_TTL_SECONDS 必须不少于 30 秒")
+    if LEASE_REFRESH_INTERVAL_SECONDS <= 0 or LEASE_REFRESH_INTERVAL_SECONDS >= LEASE_TTL_SECONDS:
+        errors.append(
+            f"LEASE_REFRESH_INTERVAL_SECONDS={LEASE_REFRESH_INTERVAL_SECONDS} 必须大于 0 且小于 "
+            f"LEASE_TTL_SECONDS={LEASE_TTL_SECONDS}：请在 .env 中修正（如 60）后重启"
+        )
+    if LEASE_MAX_LIFETIME_SECONDS < LEASE_TTL_SECONDS:
+        errors.append(
+            f"LEASE_MAX_LIFETIME_SECONDS={LEASE_MAX_LIFETIME_SECONDS} 不得小于 "
+            f"LEASE_TTL_SECONDS={LEASE_TTL_SECONDS}：请在 .env 中修正（如 3600）后重启"
+        )
+    if LEASE_MAX_REFRESH_COUNT < 1:
+        errors.append("LEASE_MAX_REFRESH_COUNT 必须不少于 1：请在 .env 中修正（如 60）后重启")
     if not (1 <= ORDER_TTL_MINUTES <= 1440):
         errors.append(f"ORDER_TTL_MINUTES={ORDER_TTL_MINUTES} 必须在 1~1440 分钟之间：请在 .env 中修正（如 120）后重启")
 

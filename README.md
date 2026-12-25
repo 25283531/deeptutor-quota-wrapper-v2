@@ -172,10 +172,10 @@
 ### 身份/租约硬化（批H2）
 
 - **fail-closed**：billing 不可达时 overlay 守卫路径与 LiteLLM pre_call 均拒绝新的额度消耗调用（503/402），不再降级放行；已开始流式不经事前检查可完成，非守卫（非模型）页面不受影响。守卫路径身份校验失败拒绝不放行。metadata 不可信字段不作计费依据：`dt_user_id/dt_lease_id/dt_deduct_id/dt_prompt_est` 须带 HMAC 签名（`dt_meta_sig`，pre_call 签发）才采信，metadata 内 headers 一律忽略，身份只认签名头。
-- **租约续期**：LiteLLM pre_call 占槽后启动续期任务，每 `LEASE_REFRESH_INTERVAL_SECONDS`（默认 60，须小于 `LEASE_TTL_SECONDS`）调用 `/internal/refresh_slot`，成功/失败事件取消；租约过期释放后 refresh 返回 False 停任务并告警。长流式不因租约过期误杀，过期租约在下次 acquire 时清理释放。
-- **管理员真实 IP（H-5）+ XFF 受信代理**：真实 IP 仅当直连来源在 `TRUSTED_PROXY_CIDRS` 内才解析 X-Forwarded-For，从链尾剥离受信代理取首个非受信地址，伪造链首不生效；审计/限速/管理口共用同一真实 IP。`ADMIN_ALLOWED_CIDRS` 配置时必须命中；未配置仅回环/RFC1918/ULA 放行；公网可达部署未配置白名单启动拒绝。非白名单/密钥错误拒绝并审计 `admin.rejected`。
+- **租约续期**：LiteLLM pre_call 占槽后启动续期任务，每 `LEASE_REFRESH_INTERVAL_SECONDS`（默认 60）调用 `/internal/refresh_slot`，成功/失败事件取消；续期间隔必须小于 `LEASE_TTL_SECONDS`，billing 与 LiteLLM 两侧启动校验、不满足拒绝启动。单租约最大总时长 `LEASE_MAX_LIFETIME_SECONDS`（默认 3600）与最大续期次数 `LEASE_MAX_REFRESH_COUNT`（默认 60）任一超限：服务端拒绝续期并释放槽位、客户端停续期任务并 error 告警，防僵尸长流式永久占槽。租约过期释放后 refresh 返回 False 停任务并告警；过期租约在下次 acquire 时清理释放。
+- **管理员真实 IP（H-5）+ XFF 受信代理**：真实 IP 仅当直连来源在 `TRUSTED_PROXY_CIDRS` 内才解析 X-Forwarded-For，从链尾剥离受信代理取首个非受信地址，伪造链首不生效；审计/限速/管理口共用同一真实 IP。`TRUSTED_PROXY_CIDRS` 默认仅回环（`127.0.0.0/8,::1/128`，compose 同默认）；部署时必须显式填 Caddy 容器所在网段（`docker network inspect` 查实际子网），切勿填整个 RFC1918，否则同私网任意来源可伪造 XFF。`ADMIN_ALLOWED_CIDRS` 配置时必须命中；未配置仅回环/RFC1918/ULA 放行；公网可达部署未配置白名单启动拒绝。非白名单/密钥错误拒绝并审计 `admin.rejected`。
 - **JWT exp/iss/aud + canonical uid 单 claim**：`exp` 必填且须数值型，无 exp/过期拒绝；`DEEPTUTOR_JWT_ISSUER`/`DEEPTUTOR_JWT_AUDIENCE` 配置后必须精确匹配（aud 支持数组），**为空表示不校验 iss/aud，不宣称已校验**（原生签发未确认前登记口径，部署确认后应填）。uid 只认 `DEEPTUTOR_JWT_UID_CLAIM`（默认 `sub`）单 claim，不再多 claim 兜底；**存量迁移提醒**：切换前核对原生签发实际 claim，存量 uid 由其他 claim 派生时先做 user_id 映射迁移或将配置改为实际 claim 名，否则用户被拆成新计费主体。billing 与 overlay 两侧一致。
-- **内部接口防重放**：`/internal/check|deduct|release_slot|refresh_slot` 须带 `X-DT-Timestamp`+`X-DT-Nonce`+`X-DT-Signature`（HMAC 绑定方法/路径/body 哈希），时间窗 `INTERNAL_REPLAY_WINDOW_SECONDS`（默认 300），nonce 单进程缓存防重放（单 worker 口径，多副本共享存储登记 H3）；仅密钥无签名一律拒绝。overlay/LiteLLM 客户端已同步签名。
+- **内部接口防重放**：`/internal/check|deduct|release_slot|refresh_slot` 须带 `X-DT-Timestamp`+`X-DT-Nonce`+`X-DT-Signature`（HMAC 绑定方法/路径/body 哈希），时间窗 `INTERNAL_REPLAY_WINDOW_SECONDS`（默认 300），nonce 缓存过期取 `max(now, ts)+window`（+1 秒边界余量），未来时间戳签名在全部有效期内 nonce 不提前失效、窗内重放拒绝；nonce 单进程缓存（单 worker 口径，多副本共享存储登记 H3）；仅密钥无签名一律拒绝。overlay/LiteLLM 客户端已同步签名。
 - **非 ASCII 头**：身份/Authorization 头含非 ASCII 安全拒绝不崩不绕过；非 ASCII uid 经 b64url 签名令牌承载。
 - **金额字段强制**：回调金额仅接受 ASCII 十进制字符串（无符号/指数/千分位/前导零，小数至多 2 位）或 int 元，float/bool/非 ASCII 数字拒绝（缺失拒绝为 H1 已有）。
 - **H1 仍 open 三项关闭**：① `create_order` 网关异常改通用文案「支付网关暂不可用，请稍后重试」，异常原文只进服务端日志；② 回调 body 上限 `PAYMENT_CALLBACK_MAX_BODY_BYTES`（默认 16384，含 query 与 chunked 流式累计），超限 413+审计 `pay.callback_rejected`（reason=body_too_large）；③ cookie 鉴权写接口（建单/resume）CSRF：要求自定义头 `X-DT-Requested-With: fetch`（vip.js 已带）且 Origin/Referer 若带必须同源，Bearer/内部签名豁免。
@@ -187,10 +187,13 @@
   | fail-closed | billing 不可达降级放行 | overlay+LiteLLM 拒绝新调用；`test_sitecustomize_billing_unreachable_fail_closed`、`test_litellm_pre_call_billing_unreachable_fail_closed` | 真关闭 |
   | metadata 信任 | metadata 字段作计费依据 | dt_* HMAC 签名才采信、metadata headers 忽略；`test_metadata_untrusted_not_billing_basis` | 真关闭 |
   | 租约续期 | 长流式租约过期误杀 | pre_call 续期任务+事件取消；`test_lease_refresh_loop_and_stop` | 真关闭 |
+  | 租约续期上限（H2 阻塞） | 无限续期永久占槽、续期间隔可 ≥TTL | 最大总时长/次数双封顶（服务端释放+客户端停任务告警）、间隔<TTL 两侧启动拒绝；`test_lease_refresh_caps_server_side`、`test_lease_refresh_interval_startup_guard`、`test_lease_refresh_loop_cap_stops_and_alerts` | 真关闭 |
+  | 受信代理默认过宽（H2 阻塞） | compose 默认整个 RFC1918 可透传 XFF | 默认收窄仅回环、部署显式填 Caddy 网段；`test_trusted_proxy_default_loopback_only` | 真关闭 |
+  | nonce 未来时间戳（H2 阻塞） | nonce 按 now+window 过期，未来 ts 签名仍有效时可重放 | 过期改 max(now,ts)+window；`test_nonce_future_timestamp_replay_rejected` | 真关闭 |
   | H-5 | 管理口 IP 限制 | 真实 IP 白名单+拒绝审计+公网未配置启动拒绝；`test_admin_real_ip_and_xff_spoof` | 真关闭 |
-  | XFF 受信代理 | XFF 首地址无条件信任 | 受信链尾剥离；`test_security_http.py`+H2 用例 | 真关闭 |
+  | XFF 受信代理 | XFF 首地址无条件信任 | 受信链尾剥离、默认仅回环；`test_security_http.py`+H2 用例 | 真关闭 |
   | JWT exp/iss/aud | exp 可缺、iss/aud 不校验、多 claim 兜底 | exp 必填、iss/aud 配置化（空不校验登记）、单 claim；`test_jwt_exp_required_and_iss_aud`、`test_canonical_uid_single_claim` | 真关闭（iss/aud 以配置为准） |
-  | 内部防重放 | 内部接口可重放 | 时间戳+nonce+HMAC 绑定 body；`test_internal_replay_protection_via_asgi` | 真关闭（nonce 单进程，多副本 H3） |
+  | 内部防重放 | 内部接口可重放 | 时间戳+nonce+HMAC 绑定 body、nonce 过期覆盖未来 ts；`test_internal_replay_protection_via_asgi`、`test_nonce_future_timestamp_replay_rejected` | 真关闭（nonce 单进程，多副本 H3） |
   | 非 ASCII 头 | 非 ASCII 身份头崩溃/绕过 | 安全拒绝+b64url 承载；`test_non_ascii_identity_header_safe` | 真关闭 |
   | 金额格式强制 | 回调金额格式宽松 | ASCII 十进制严格格式；`test_amount_format_strict` | 真关闭 |
   | H-6 全量 | ASGI 权限覆盖不全 | 全权限冒烟矩阵（未登录/普通/管理员/内部）；`test_asgi_permission_matrix` | 真关闭（限已列接口） |
@@ -202,7 +205,9 @@
 
 - **批H2 exit criteria**：
   - [x] fail-closed（billing 不可达拒绝新调用、已开始流式可完成、非模型页不受影响）+ metadata 不作计费依据
-  - [x] 租约续期/过期释放
+  - [x] 租约续期/过期释放；续期最大时长/次数封顶、间隔<TTL 启动校验（H2 阻塞修复）
+  - [x] 受信代理默认仅回环、部署显式填 Caddy 网段（H2 阻塞修复）
+  - [x] nonce 过期覆盖未来时间戳、窗内重放拒绝（H2 阻塞修复）
   - [x] H-5 管理员真实 IP 白名单+拒绝审计；XFF 仅受信代理链
   - [x] JWT exp 必填、iss/aud 配置化、canonical uid 单 claim+存量迁移提醒
   - [x] 内部接口 nonce/时间窗防重放

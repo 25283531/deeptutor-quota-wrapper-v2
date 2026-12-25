@@ -383,7 +383,7 @@ def internal_request_signature(secret: str, method: str, path: str,
     return hmac.new(secret.encode("utf-8"), msg, hashlib.sha256).hexdigest()
 
 
-def _nonce_seen(nonce: str, now: float) -> bool:
+def _nonce_seen(nonce: str, now: float, ts: float = None) -> bool:
     window = max(30, int(cfg.INTERNAL_REPLAY_WINDOW_SECONDS))
     with _internal_nonces_lock:
         expired = [k for k, exp in _internal_nonces.items() if exp <= now]
@@ -391,7 +391,12 @@ def _nonce_seen(nonce: str, now: float) -> bool:
             del _internal_nonces[k]
         if nonce in _internal_nonces:
             return True
-        _internal_nonces[nonce] = now + window
+        # 过期须覆盖签名全部有效期：未来时间戳（ts>now，窗内合法）的
+        # 最后有效时刻为 ts+window，若按 now+window 过期，nonce 会在
+        # 签名仍有效时提前失效被重放。故取 max(now, ts)+window 并加
+        # 1 秒边界余量。
+        base = max(now, float(ts)) if ts is not None else now
+        _internal_nonces[nonce] = base + window + 1
         return False
 
 
@@ -415,7 +420,7 @@ async def verify_internal_request(request: Request):
         INTERNAL_API_SECRET, request.method, request.url.path, body, ts, nonce)
     if not hmac.compare_digest(expected, sig):
         raise HTTPException(status_code=403, detail="Invalid internal replay signature")
-    if _nonce_seen(nonce, now):
+    if _nonce_seen(nonce, now, ts=int(ts)):
         raise HTTPException(status_code=403, detail="Internal request replay detected")
 
 

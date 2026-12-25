@@ -202,7 +202,9 @@ DeepTutor 二次开发有两条路线：
    XFF 受信链、exp 必填+iss/aud 配置化+单 claim、内部防重放、非 ASCII
    头、金额格式强制、H-6 ASGI 全权限矩阵、敞口公式（单用户最坏
    960,000 加权 Token，上限守卫）及 H1 三项关闭；映射表与 exit
-   criteria 见 README。仍 open：M-4 死信重放（H3）、nonce 多副本共享
+   criteria 见 README。H2 审核阻塞修复：受信代理默认收窄仅回环（部署
+   显式填 Caddy 网段）、租约续期最大时长/次数封顶+间隔<TTL 启动校验、
+   nonce 过期覆盖未来时间戳。仍 open：M-4 死信重放（H3）、nonce 多副本共享
    存储（H3）、iss/aud 实际值待原生签发确认后配置。
 5. **批H3 并发与审计事务**：履约行锁/CAS、管理员写单事务审计同事务、密钥按
    provider 最小注入。main.py 渐进拆分：新逻辑不堆进 main.py，纯搬移与行为
