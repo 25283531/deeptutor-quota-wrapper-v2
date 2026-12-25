@@ -125,14 +125,14 @@
 - **trade_no 唯一**：`payment_orders.trade_no` partial unique index（空值不冲突，SQLite/PostgreSQL 通用）；迁移时历史重复流水号保留最早一单原值、其余追加 `#dup-<order_no>` 后缀不丢数据，空字符串归一为 NULL。
 - **建单幂等键**：`POST /api/pay/create` 支持 `Idempotency-Key` 头（`vip.js` 同 SKU 重试复用同一 key）；同用户同 key 同 SKU 返回原订单（pending 重新给支付链接、paid 返回回跳），同 key 不同 SKU 409 冲突并审计。key 保留至订单 paid/refunded，订单 closed/failed 时释放可复用。
 - **退款欠账 debt_tokens（审计 H-2）**：仅全额退款；应回收量超出余额的已消耗差额记入用户 `debt_tokens`（账本 `debt_accrual`、退款响应 `debt_tokens_increment/debt_tokens`、审计含 `debt_increment`）。后续经已列路径的发放（订单履约含迟到人工履约、管理员 `topup`/`set_tier` 的 `grant_tokens`）先抵扣 debt 再入余额，抵扣写账本 `debt_offset` 行（`grant = offset + net` 对账），响应/审计含 `debt_offset/net_grant`。管理员 `POST /api/admin/users/{user_id}/debt/waive` 可部分/全部豁免（账本 `debt_waive` + 审计）。`/api/vip/me|summary` 返回 `debt_tokens`，前端有欠账时展示。迁移幂等为 `user_quotas` 补 `debt_tokens` 列（server_default 0，历史用户 0）。
-- **审计并入项（H1，编号与定义以审计分诊表为准，本段仅为 PR 映射；如有冲突以分诊表为准）**：真关闭（本 PR 实现+测试）：TTL 放宽+L-17、H-2、M-4（挂卷部分，重放仍 open 留 H3）、M-6（带时间字段时）、M-7、M-11（已列操作）、L-3（refunded 回调 ack）、L-7（审计 detail 脱敏）、L-12。仍 open（未关闭、不得记为已关闭，见下「仍 open 登记」）：`create_order` 异常透出、回调 body 大小上限、CSRF 防护；另 H-5/H-6 全量归 H2、M-4 重放归 H3。
+- **审计并入项（H1，编号以本段映射表为权威（PM 拍板））**：真关闭（本 PR 实现+测试）：TTL 放宽+L-17、H-2、M-4（挂卷部分，重放仍 open 留 H3）、M-6（带时间字段时）、M-7、M-11（已列操作）、L-3（refunded 回调 ack）、L-7（审计 detail 脱敏）、L-12。仍 open（未关闭、不得记为已关闭，见下「仍 open 登记」）：`create_order` 异常透出、回调 body 大小上限、CSRF 防护；另 H-5/H-6 全量归 H2、M-4 重放归 H3。
   - TTL 放宽 + L-17：`ORDER_TTL_MINUTES` 默认 30→120（可配置，`.env.example`/compose 同步）；前端待支付倒计时以服务端 `expire_at` 为准显示剩余时长，过期订单 resume/收银台明确提示「请重新下单」；迟到付款窗口口径不变（过期后成功回调入异常队列）。
   - M-6 回调时间窗：`PAYMENT_CALLBACK_WINDOW_SECONDS`（默认 900）校验回调 `timestamp/notify_time/pay_time/time/ts` 字段偏差，超窗拒绝并审计 `pay.callback_rejected`（reason=callback_timestamp_out_of_window）；渠道未带时间字段时本项不拦截（无时间可校验），仅靠签名 + `trade_no` 唯一 + 已 paid 幂等防重放，不宣称时间窗全覆盖。
   - M-7 订单号熵：`DT` + 14 位时间 + 16 位十六进制随机（64bit，`secrets`），不可预测/枚举。
-  - M-11 管理员写审计（限下列已列操作）：`set_tier/topup/refund_order/late_payment_resolve/debt_waive` 写操作均审计（含 debt 抵扣/豁免量），与业务同事务提交。
+  - M-11 管理员写审计（限下列已列操作）：`set_tier/topup/refund_order/late_payment_resolve/debt_waive` 写操作均审计（含 debt 抵扣/豁免量）。
   - L-3 已退款订单回调：`refunded` 订单收到成功回调回 success 止网关重试（不重复发放），审计 `pay.callback_after_refund`。金额展示分→元统一 `fen_to_yuan` 为顺带一致性改进，不对应审计编号。
   - L-7 日志脱敏：审计 detail 落库前脱敏，`sign/hash/token/secret/key/password` 值全打码，`trade_no/refund_trade_no` 只留首尾。
-  - L-12 配置报错可操作：启动守卫报错含变量名、当前值（非密钥）与修正方法；整数环境变量非法值给出 `.env` 修正指引而非裸 ValueError。
+  - L-12 配置报错可操作：已列启动守卫报错含变量名与修正方法（限已覆盖变量，未列不宣称）；已列整数环境变量非法值给出 `.env` 修正指引。
   - M-4 死信挂卷：`DEDUCT_DEAD_LETTER_PATH` 默认 `/data/litellm/dt_deduct_dead_letter.jsonl`，compose 挂载 `${DATA_ROOT}/litellm:/data/litellm` 持久卷（备份随 DATA_ROOT 覆盖）；回调插件启动校验目录可写，不可写仅 error 告警、不阻断网关启动（告警未处置时死信仍可能丢失，须巡检日志）；死信重放工具留批H3。
 - **审计分诊映射表（批H1，真落地对照）**：
 
@@ -144,10 +144,10 @@
   | M-4 | 扣费死信未落持久卷 | 默认 `/data/litellm/dt_deduct_dead_letter.jsonl`+compose 挂卷+启动可写校验；`test_dead_letter_on_persistent_volume` | 挂卷真关闭；重放仍 open（批H3） |
   | M-6 | 回调无时间窗防重放 | `PAYMENT_CALLBACK_WINDOW_SECONDS`（默认 900）校验已列时间字段、超窗拒绝审计；`test_callback_timestamp_window` | 真关闭（限带时间字段的回调；无时间字段靠签名/trade_no 唯一/paid 幂等） |
   | M-7 | 订单号可预测/可枚举 | `DT`+14 位时间+16 位十六进制随机（64bit，`secrets`，`main.py` create_order）；`test_order_no_entropy_and_amount_format` | 真关闭 |
-  | M-11 | 管理员写操作审计不全 | 已列操作 `set_tier/topup/refund_order/late_payment_resolve/debt_waive` 同事务审计；`test_h1_audit_items.py`/`test_h1_payment_hardening.py` 相关用例 | 真关闭（限已列操作，未列不宣称） |
+  | M-11 | 管理员写操作审计不全 | 已列操作 `set_tier/topup/refund_order/late_payment_resolve/debt_waive` 审计；`test_h1_audit_items.py`/`test_h1_payment_hardening.py` 相关用例 | 真关闭（限已列操作，未列不宣称） |
   | L-3 | 已退款订单回调 ack（refunded 回 success 止网关重试） | `main.py` 回调处理审计 `pay.callback_after_refund`；`test_refunded_callback_acknowledges` | 真关闭 |
   | L-7 | 审计 detail/日志敏感值未脱敏 | `_redact_detail` 落库前脱敏（签名/密钥类打码、trade_no 留首尾）；`test_audit_detail_redaction` | 真关闭（限审计 detail 落库路径） |
-  | L-12 | 配置校验报错不可操作 | 启动守卫报错含变量名/当前值（非密钥）/修正方法；`test_config_errors_actionable` | 真关闭 |
+  | L-12 | 配置校验报错不可操作 | 已列守卫报错含变量名/修正方法（限已覆盖变量）；`test_config_errors_actionable` | 真关闭 |
   | H-5 | 管理口 IP 限制完整硬化 | 本 PR 未实现（仅应用层 `X-Admin-Key`+部署侧 Caddy/CIDRS 前提） | 仍 open（批H2） |
   | H-6 | ASGI 层支付测试全覆盖 | 热修骨架+H1 核心路径（`test_asgi_payment.py` 建单幂等/回调/迟到入队/resume 拒绝） | 骨架+核心路径已落地；全量仍 open（批H2） |
   | 无编号登记-1 | `create_order` 异常原文透出前端 | 本 PR 未实现，见下「仍 open 登记」① | 仍 open（批H2，H3 复核） |
@@ -205,7 +205,7 @@
   tar -tzf backups/deeptutor-quota-backup-<时间戳>.tar.gz | grep billing/billing.db
   ```
 - 恢复：`docker compose -p <项目名> down` → 将备份包解压覆盖 `DATA_ROOT`（`tar -xzf backups/xxx.tar.gz -C "$DATA_ROOT"`）→ `docker compose -p <项目名> up -d`。
-- 恢复演练（上线前与每次备份策略变更后各做一次）：解归档到临时目录 → `sqlite3 <临时目录>/billing/billing.db "PRAGMA integrity_check;"` 应为 `ok` → 抽查订单/账本行数与线上量级一致 → 记录演练日期与归档名。CI 与 `tests/test_backup_hotfix.py` 已真跑备份+恢复断言（L-14）。
+- 恢复演练（上线前与每次备份策略变更后各做一次）：解归档到临时目录 → `sqlite3 <临时目录>/billing/billing.db "PRAGMA integrity_check;"` 应为 `ok` → 抽查订单/账本行数与线上量级一致 → 记录演练日期与归档名。经 pytest（`tests/test_backup_hotfix.py`，CI 中运行）真跑备份+恢复断言（L-14）。
 - 升级回滚：记录当前 `.env` 的镜像 digest 与 `docker-compose.yml` 提交哈希；出问题时切回上一版 digest，`docker compose up -d --build` 即可回滚（数据库 schema 变更从 `create_all` 出发，建议升级前先执行一次 `scripts/backup.sh`）。
 - 审计热修 exit criteria（C-1/H-3/L-14/H-6 骨架）：
   - [x] `tar -tzf` 归档含 `billing/billing.db`，结尾自检大小 > 0，失败删半成品
