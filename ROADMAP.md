@@ -189,7 +189,7 @@ DeepTutor 二次开发有两条路线：
    为准，README 为 PR 映射。仍 open、未关闭（不得记为已关闭）：`create_order`
    异常透出、回调 body 大小上限、CSRF 防护，登记批H2 关闭、H3 复核；
    M-4 仅挂卷真关闭、重放仍 open。
-4. **批H2 身份/租约硬化**：canonical uid、exp 必填、callback 以签名头为准、
+4. **批H2 身份/租约硬化（已实施，待审核合并）**：canonical uid、exp 必填、callback 以签名头为准、
    H-5 管理口 IP 限制、H-6 ASGI 全量，以及 H1 仍 open 三项——`create_order`
    异常透出改通用文案、回调 body 大小上限、CSRF 防护（token/Origin 校验），
    fail 策略全 fail-closed（billing 不可达拒绝新的额度消耗型模型调用，已开始流式
@@ -198,6 +198,12 @@ DeepTutor 二次开发有两条路线：
    超额敞口并告警，公式与上限数值写进每批 PR（阈值按最低余额门槛、单请求
    最大输出、并发上限三者乘积设定并留安全边际）；超限处置：先降并发，其次
    降单请求最大输出，仍超限则阻断新的额度消耗型调用并告警，恢复后人工确认再放开。
+   批H2 落地：fail-closed、metadata 签名、租约续期、H-5 真实 IP、
+   XFF 受信链、exp 必填+iss/aud 配置化+单 claim、内部防重放、非 ASCII
+   头、金额格式强制、H-6 ASGI 全权限矩阵、敞口公式（单用户最坏
+   960,000 加权 Token，上限守卫）及 H1 三项关闭；映射表与 exit
+   criteria 见 README。仍 open：M-4 死信重放（H3）、nonce 多副本共享
+   存储（H3）、iss/aud 实际值待原生签发确认后配置。
 5. **批H3 并发与审计事务**：履约行锁/CAS、管理员写单事务审计同事务、密钥按
    provider 最小注入。main.py 渐进拆分：新逻辑不堆进 main.py，纯搬移与行为
    变更分开提交。次要待办（批1 登记）：读路径 recompute 并发写竞争、queued

@@ -50,28 +50,23 @@ def test_image_digest_consistent_across_compose_dockerfile_env():
     assert m and m.group(1) == EXPECTED_TAG
 
 
-def test_canonical_uid_priority():
-    # canonical uid 取值优先级：sub > user_id > uid > id > username > email，
-    # overlay 与 billing 两侧必须一致，否则同一用户会被拆成两个计费主体。
+def test_canonical_uid_single_claim(monkeypatch):
+    # 批H2：canonical uid 收敛单 claim（默认 sub），其他 claim 不再兜底，
+    # overlay 与 billing 两侧必须一致，否则同一用户拆成两个计费主体。
+    from app import auth_utils as au
+    from app import config as cfg
+
+    monkeypatch.setattr(cfg, "DEEPTUTOR_JWT_UID_CLAIM", "sub")
     sc = load_sitecustomize()
-    full = {
-        "sub": "s",
-        "user_id": "u",
-        "uid": "i",
-        "id": "d",
-        "username": "n",
-        "email": "e",
-    }
-    expected = ["s", "u", "i", "d", "n", "e"]
-    payload = dict(full)
-    for want in expected:
-        assert sc._pick_uid(payload) == want
-        assert au._pick_uid(payload) == want
-        payload.pop(next(iter(payload)))
-    assert sc._pick_uid({}) == "" and au._pick_uid({}) == ""
-    # 数值型 id 统一转字符串、空白裁剪，两侧一致
-    assert sc._pick_uid({"id": 42}) == au._pick_uid({"id": 42}) == "42"
+    full = {"sub": "s", "user_id": "u", "uid": "i", "id": "d",
+            "username": "n", "email": "e"}
+    assert sc._pick_uid(full) == au._pick_uid(full) == "s"
+    for payload in ({k: v for k, v in full.items() if k != "sub"}, {}):
+        assert sc._pick_uid(payload) == au._pick_uid(payload) == ""
+    assert sc._pick_uid({"sub": 42}) == au._pick_uid({"sub": 42}) == "42"
     assert sc._pick_uid({"sub": " alice "}) == au._pick_uid({"sub": " alice "}) == "alice"
+    assert sc._pick_uid({"sub": True}) == au._pick_uid({"sub": True}) == ""
+    assert sc._pick_uid({"sub": {"id": 1}}) == au._pick_uid({"sub": {"id": 1}}) == ""
 
 
 def test_expired_jwt_rejected_both_sides(monkeypatch):

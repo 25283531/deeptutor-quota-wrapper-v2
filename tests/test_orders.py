@@ -306,8 +306,11 @@ def test_admin_reconcile_and_csv_export(db_env):
     assert exc.value.status_code == 400
 
 
-def test_admin_topup_and_set_tier_write_audit_with_ip(db_env):
+def test_admin_topup_and_set_tier_write_audit_with_ip(db_env, monkeypatch):
     session = db_env.session
+    from app import config as cfg
+    # 受信代理链含回环+私网代理时，审计 IP 为链中真实 IP
+    monkeypatch.setattr(cfg, "TRUSTED_PROXY_CIDRS", "127.0.0.0/8,10.0.0.0/8")
     main.admin_topup(
         main.TopupRequest(user_id="u-audit", tokens=1234),
         make_request(path="/api/admin/topup", method="POST", headers={"x-forwarded-for": "203.0.113.20, 10.0.0.1"}),

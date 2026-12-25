@@ -100,6 +100,7 @@ def test_stream_missing_usage_estimates_instead_of_one_token(cb_env, monkeypatch
         "dt_deduct_id": "deduct-stable-id",
         "dt_prompt_est": 25,
     }
+    qc._sign_metadata(meta)
     long_text = "深度学习推理过程需要逐步分析。" * 40
     response = Obj(
         id=None,
@@ -130,6 +131,7 @@ def test_stream_missing_usage_estimates_instead_of_one_token(cb_env, monkeypatch
 def test_usage_dict_object_and_original_response_fallbacks(cb_env, monkeypatch):
     qc, cb = _load_cb(monkeypatch)
     meta = {"dt_user_id": "alice", "dt_lease_id": "L", "dt_deduct_id": "did", "dt_prompt_est": 10}
+    qc._sign_metadata(meta)
 
     FakeAsyncClient.reset()
     resp_dict = Obj(
@@ -177,6 +179,7 @@ def test_usage_dict_object_and_original_response_fallbacks(cb_env, monkeypatch):
 def test_deduct_failure_retries_then_succeeds(cb_env, monkeypatch):
     qc, cb = _load_cb(monkeypatch)
     meta = {"dt_user_id": "alice", "dt_lease_id": "LEASE-1", "dt_deduct_id": "did", "dt_prompt_est": 3}
+    qc._sign_metadata(meta)
     response = Obj(id="r-1", model="tutor-fast", usage={"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}, choices=[])
     FakeAsyncClient.reset(
         scripted=[FakeResponse(500, text="boom"), FakeResponse(200, {"ok": True})]
@@ -198,6 +201,7 @@ def test_deduct_failure_retries_then_succeeds(cb_env, monkeypatch):
 def test_deduct_retry_exhaustion_writes_dead_letter(cb_env, monkeypatch):
     qc, cb = _load_cb(monkeypatch)
     meta = {"dt_user_id": "alice", "dt_lease_id": "LEASE-1", "dt_deduct_id": "did", "dt_prompt_est": 3}
+    qc._sign_metadata(meta)
     response = Obj(id="r-1", model="tutor-fast", usage={"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}, choices=[])
     FakeAsyncClient.reset(scripted=[FakeResponse(503, text="down")] * 6)
     asyncio.run(
@@ -222,6 +226,7 @@ def test_deduct_retry_exhaustion_writes_dead_letter(cb_env, monkeypatch):
 def test_deduct_network_exception_retried(cb_env, monkeypatch):
     qc, cb = _load_cb(monkeypatch)
     meta = {"dt_user_id": "alice", "dt_lease_id": "L", "dt_deduct_id": "did", "dt_prompt_est": 3}
+    qc._sign_metadata(meta)
     response = Obj(id="r-exc", model="tutor-fast", usage={"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}, choices=[])
     FakeAsyncClient.reset(scripted=[RuntimeError("network down"), FakeResponse(200, {"ok": True})])
     asyncio.run(
@@ -244,6 +249,7 @@ def test_missing_identity_skips_deduct(cb_env, monkeypatch):
 def test_failure_event_releases_lease_id(cb_env, monkeypatch):
     qc, cb = _load_cb(monkeypatch)
     meta = {"dt_user_id": "alice", "dt_lease_id": "LEASE-FAIL"}
+    qc._sign_metadata(meta)
     FakeAsyncClient.reset()
     asyncio.run(
         cb.async_log_failure_event({"litellm_params": {"metadata": dict(meta)}}, None, None, None)

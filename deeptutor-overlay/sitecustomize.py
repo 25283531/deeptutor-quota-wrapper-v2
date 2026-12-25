@@ -30,6 +30,11 @@ BILLING_SERVICE_URL = os.getenv("BILLING_SERVICE_URL", "http://billing-service:8
 INTERNAL_API_SECRET = os.getenv("INTERNAL_API_SECRET", "")
 DEEPTUTOR_JWT_SECRET = os.getenv("DEEPTUTOR_JWT_SECRET", "").strip()
 DEEPTUTOR_JWT_ALG = os.getenv("DEEPTUTOR_JWT_ALG", "HS256").strip().upper()
+# canonical uid 单 claim（批H2，与 billing 一致）。存量迁移提醒：切换前
+# 核对原生签发 claim，存量 uid 由其他 claim 派生时先映射迁移或改本项。
+DEEPTUTOR_JWT_UID_CLAIM = os.getenv("DEEPTUTOR_JWT_UID_CLAIM", "sub").strip() or "sub"
+DEEPTUTOR_JWT_ISSUER = os.getenv("DEEPTUTOR_JWT_ISSUER", "").strip()
+DEEPTUTOR_JWT_AUDIENCE = os.getenv("DEEPTUTOR_JWT_AUDIENCE", "").strip()
 LLM_PROXY_HOSTS = {
     h.strip().lower()
     for h in os.getenv("LLM_PROXY_HOSTS", "litellm,new-api,one-api").split(",")
@@ -70,11 +75,14 @@ def _b64url_encode(raw: bytes) -> str:
 
 
 def _pick_uid(payload: dict) -> str:
-    for key in ("sub", "user_id", "uid", "id", "username", "email"):
-        val = payload.get(key)
-        if val:
-            return str(val).strip()
-    return ""
+    """canonical uid 单 claim（批H2，与 billing 一致）。"""
+    val = payload.get(DEEPTUTOR_JWT_UID_CLAIM)
+    if isinstance(val, bool) or not isinstance(val, (str, int)):
+        return ""
+    uid = str(val).strip()
+    if not uid or len(uid) > 128 or any(ord(c) < 32 or ord(c) == 127 for c in uid):
+        return ""
+    return uid
 
 
 def _verify_jwt(token: str) -> Optional[dict]:
@@ -103,9 +111,20 @@ def _verify_jwt(token: str) -> Optional[dict]:
             return None
         now = time.time()
         exp = payload.get("exp")
-        if exp is not None and now > float(exp) + _JWT_LEEWAY_SECONDS:
+        if isinstance(exp, bool) or not isinstance(exp, (int, float)):
+            return None  # exp 必填（批H2）
+        if now > float(exp) + _JWT_LEEWAY_SECONDS:
             return None
+        if DEEPTUTOR_JWT_ISSUER and str(payload.get("iss") or "") != DEEPTUTOR_JWT_ISSUER:
+            return None
+        if DEEPTUTOR_JWT_AUDIENCE:
+            aud = payload.get("aud")
+            auds = aud if isinstance(aud, list) else [aud]
+            if DEEPTUTOR_JWT_AUDIENCE not in [str(a) for a in auds]:
+                return None
         nbf = payload.get("nbf")
+        if nbf is not None and (isinstance(nbf, bool) or not isinstance(nbf, (int, float))):
+            return None
         if nbf is not None and now + _JWT_LEEWAY_SECONDS < float(nbf):
             return None
         return payload
@@ -139,6 +158,19 @@ def _internal_headers(user_id: str) -> dict:
     return headers
 
 
+def _signed_internal_headers(user_id: str, method: str, path: str, body: bytes) -> dict:
+    """内部请求头：密钥+签名身份+防重放签名（批H2，绑定方法/路径/body）。"""
+    headers = _internal_headers(user_id)
+    ts = str(int(time.time()))
+    nonce = uuid.uuid4().hex
+    msg = f"{ts}.{nonce}.{method.upper()}.{path}.".encode("ascii") + hashlib.sha256(body or b"").hexdigest().encode("ascii")
+    headers["X-DT-Timestamp"] = ts
+    headers["X-DT-Nonce"] = nonce
+    headers["X-DT-Signature"] = hmac.new(
+        INTERNAL_API_SECRET.encode("utf-8"), msg, hashlib.sha256).hexdigest()
+    return headers
+
+
 def _strip_untrusted_headers(scope: dict) -> dict:
     """移除客户端可能伪造的身份头，避免透传到下游应用或代理。"""
     raw_headers = scope.get("headers") or []
@@ -156,6 +188,8 @@ def _extract_user_id_from_scope(scope: dict) -> str:
 
     # 1. Authorization: Bearer <已验签 JWT>
     auth_header = headers.get("authorization", "")
+    if auth_header and not auth_header.isascii():
+        return ANONYMOUS_USER_ID if ALLOW_ANONYMOUS else ""
     if auth_header.lower().startswith("bearer "):
         uid = _uid_from_jwt(auth_header[7:])
         if uid:
@@ -208,18 +242,22 @@ async def _check_quota_pre_request(user_id: str) -> tuple[bool, str]:
     token = _bypass_hook.set(True)
     try:
         async with httpx.AsyncClient(timeout=3.0) as client:
+            body = json.dumps({"user_id": user_id}, separators=(",", ":")).encode("utf-8")
             resp = await client.post(
                 f"{BILLING_SERVICE_URL}/internal/check",
-                json={"user_id": user_id},
-                headers=_internal_headers(user_id),
+                content=body,
+                headers={**_signed_internal_headers(user_id, "POST", "/internal/check", body),
+                         "Content-Type": "application/json"},
             )
             if resp.status_code == 200:
                 data = resp.json()
                 return bool(data.get("allowed", False)), data.get("reason", "")
             return False, f"计费服务异常 (HTTP {resp.status_code})"
     except Exception as exc:
-        logger.warning("调用计费服务失败，降级放行: %s", exc)
-        return True, "billing_unreachable_fallback"
+        # fail-closed（批H2）：billing 不可达拒绝新额度消耗调用；
+        # 已开始流式不经此路径可完成，非守卫（非模型）页不受影响。
+        logger.warning("调用计费服务失败，fail-closed 拒绝新调用: %s", exc)
+        return False, "计费服务暂不可用，请稍后再试"
     finally:
         _bypass_hook.reset(token)
 

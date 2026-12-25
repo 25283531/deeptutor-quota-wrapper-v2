@@ -3,7 +3,10 @@
 """
 
 import csv
+import hashlib
 import hmac
+import logging
+import threading
 import io
 import re
 import secrets
@@ -16,7 +19,7 @@ from decimal import Decimal, InvalidOperation
 from html import escape as html_escape
 from pathlib import Path
 from typing import Annotated, Optional
-from urllib.parse import quote
+from urllib.parse import parse_qs, quote, urlparse
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import (
@@ -106,8 +109,9 @@ async def _lifespan(_app: FastAPI):
 
 app = FastAPI(title="DeepTutor External Billing & Payment Service", version="2.0.0", lifespan=_lifespan)
 STATIC_DIR = Path(__file__).parent / "static"
+logger = logging.getLogger("billing.main")
 
-LOW_BALANCE_THRESHOLD = 5000
+LOW_BALANCE_THRESHOLD = cfg.MIN_BALANCE_THRESHOLD_TOKENS
 ORDER_STATUS_LABELS = {
     "pending": "待支付",
     "paid": "已支付",
@@ -163,9 +167,11 @@ def _redact_detail(detail: str) -> str:
 
 
 def _client_ip(request: Request) -> str:
+    """真实 IP：仅受信代理链解析 XFF（批H2），审计/限速/管理口共用。"""
     return client_ip_from_headers(
         {k.lower(): v for k, v in request.headers.items()},
         request.client.host if request.client else "",
+        trusted_proxy_cidrs=cfg.TRUSTED_PROXY_CIDRS,
     )
 
 
@@ -333,16 +339,84 @@ def verify_internal(x_internal_secret: Optional[str] = Header(default=None)):
         raise HTTPException(status_code=403, detail="Invalid internal secret")
 
 
+def _audit_best_effort(action: str, target: str, detail: str, ip: str) -> None:
+    """守卫拒绝审计（无请求 db 会话时独立会话写入，失败不掩盖拒绝）。"""
+    try:
+        db = SessionLocal()
+        try:
+            record_audit(db, None, actor="guard", action=action,
+                         target=target, detail=detail, ip=ip)
+            db.commit()
+        finally:
+            db.close()
+    except Exception:
+        logger.warning("guard audit write failed action=%s", action)
+
+
 def verify_admin(request: Request, x_admin_key: Optional[str] = Header(default=None)):
+    # 管理员真实 IP（审计 H-5）：以受信代理链解析的真实 IP 校验白名单，
+    # 非白名单拒绝+审计；密钥错误同样拒绝（不区分原因给调用方细节）。
+    real_ip = _client_ip(request)
     if (
         not ADMIN_API_KEY
         or not x_admin_key
+        or not x_admin_key.isascii()
         or not hmac.compare_digest(x_admin_key, ADMIN_API_KEY)
     ):
+        _audit_best_effort("admin.rejected", request.url.path,
+                           "reason=invalid_admin_key", real_ip)
         raise HTTPException(status_code=403, detail="Invalid admin key")
-    client_host = request.client.host if request.client else ""
-    if not is_admin_ip_allowed(client_host):
+    if not is_admin_ip_allowed(real_ip):
+        _audit_best_effort("admin.rejected", request.url.path,
+                           "reason=source_ip_not_allowed", real_ip)
         raise HTTPException(status_code=403, detail="Admin source not allowed")
+
+
+# ---- 内部接口防重放（批H2）：时间戳+nonce+HMAC 签名（绑定方法/路径/body）----
+_internal_nonces: dict = {}
+_internal_nonces_lock = threading.Lock()
+
+
+def internal_request_signature(secret: str, method: str, path: str,
+                               body: bytes, ts: str, nonce: str) -> str:
+    msg = f"{ts}.{nonce}.{method.upper()}.{path}.".encode("ascii") + hashlib.sha256(body or b"").hexdigest().encode("ascii")
+    return hmac.new(secret.encode("utf-8"), msg, hashlib.sha256).hexdigest()
+
+
+def _nonce_seen(nonce: str, now: float) -> bool:
+    window = max(30, int(cfg.INTERNAL_REPLAY_WINDOW_SECONDS))
+    with _internal_nonces_lock:
+        expired = [k for k, exp in _internal_nonces.items() if exp <= now]
+        for k in expired:
+            del _internal_nonces[k]
+        if nonce in _internal_nonces:
+            return True
+        _internal_nonces[nonce] = now + window
+        return False
+
+
+async def verify_internal_request(request: Request):
+    """内部接口依赖：密钥 + 防重放签名。旧的仅密钥调用一律拒绝
+    （fail-closed）；nonce 单进程缓存（单 worker 部署口径，多副本
+    需共享存储，登记 H3）。"""
+    verify_internal(request.headers.get("x-internal-secret"))
+    ts = (request.headers.get("x-dt-timestamp") or "").strip()
+    nonce = (request.headers.get("x-dt-nonce") or "").strip()
+    sig = (request.headers.get("x-dt-signature") or "").strip()
+    if not ts.isdigit() or not nonce or len(nonce) > 64 or not sig:
+        raise HTTPException(status_code=403, detail="Missing internal replay signature")
+    if not (ts + nonce + sig).isascii():
+        raise HTTPException(status_code=403, detail="Invalid internal replay signature")
+    now = time.time()
+    if abs(now - int(ts)) > max(30, int(cfg.INTERNAL_REPLAY_WINDOW_SECONDS)):
+        raise HTTPException(status_code=403, detail="Internal request timestamp out of window")
+    body = await request.body()
+    expected = internal_request_signature(
+        INTERNAL_API_SECRET, request.method, request.url.path, body, ts, nonce)
+    if not hmac.compare_digest(expected, sig):
+        raise HTTPException(status_code=403, detail="Invalid internal replay signature")
+    if _nonce_seen(nonce, now):
+        raise HTTPException(status_code=403, detail="Internal request replay detected")
 
 
 def _ensure_mock_allowed():
@@ -378,14 +452,7 @@ def validate_callback_order(
         if str(merchant_id or "").strip() != str(expected_merchant_id).strip():
             return False
     if amount_value is not None:
-        try:
-            paid_yuan = Decimal(str(amount_value).strip())
-        except (InvalidOperation, ValueError):
-            return False
-        if not paid_yuan.is_finite():
-            return False
-        expected_yuan = Decimal(int(order.amount_fen)) / Decimal(100)
-        if paid_yuan != expected_yuan:
+        if _parse_amount_fen(amount_value) != int(order.amount_fen):
             return False
     if order.status == "pending":
         if _order_is_expired(order):
@@ -628,20 +695,29 @@ def fulfill_order_idempotent(
 LATE_PAYMENT_SLA_HOURS = 24
 
 
+_AMOUNT_RE = re.compile(r"^(0|[1-9][0-9]{0,9})(\.[0-9]{1,2})?$")
+
+
 def _parse_amount_fen(amount_value) -> Optional[int]:
-    """回调金额（元）→ 分，Decimal 精确；无法解析/非有限/非整数分返回 None。"""
-    if amount_value is None:
+    """回调金额（元）→ 分，格式/类型强制（批H2）：仅接受 ASCII 十进制
+    字符串（整数部无前导零/符号/指数/千分位，小数至多 2 位）或 int 元；
+    float/bool/非 ASCII 数字/超长一律拒绝。Decimal 精确换算。"""
+    if amount_value is None or isinstance(amount_value, bool):
+        return None
+    if isinstance(amount_value, int):
+        return amount_value * 100 if 0 <= amount_value <= 9999999999 else None
+    if not isinstance(amount_value, str):
+        return None
+    text = amount_value.strip()
+    if not text.isascii() or not _AMOUNT_RE.match(text):
         return None
     try:
-        yuan = Decimal(str(amount_value).strip())
+        yuan = Decimal(text)
     except (InvalidOperation, ValueError):
         return None
     if not yuan.is_finite():
         return None
-    fen = yuan * 100
-    if fen != fen.to_integral_value():
-        return None
-    return int(fen)
+    return int(yuan * 100)
 
 
 _CALLBACK_TS_FIELDS = ("timestamp", "notify_time", "pay_time", "time", "ts")
@@ -946,7 +1022,7 @@ class DebtWaiveRequest(BaseModel):
 
 # -------------------- 内部接口 --------------------
 
-@app.post("/internal/check", dependencies=[Depends(verify_internal)])
+@app.post("/internal/check", dependencies=[Depends(verify_internal_request)])
 def internal_check(req: CheckRequest, request: Request, db: Session = Depends(get_db)):
     require_signed_identity(request, req.user_id)
     user = get_or_create_user(db, req.user_id)
@@ -960,6 +1036,12 @@ def internal_check(req: CheckRequest, request: Request, db: Session = Depends(ge
             "reason": f"当前等级 [{policy.display_name}] 不支持模型 {req.model}，请前往 /vip 升级会员",
         }
 
+    # 最低余额门槛（敞口公式）：占槽的新额度消耗调用须余额达门槛，
+    # 否则拒绝（已开始流式不受影响，非模型页不走此路径）。
+    if req.acquire_slot and int(user.token_balance or 0) < cfg.MIN_BALANCE_THRESHOLD_TOKENS:
+        return {"allowed": False, "tier": user.tier,
+                "balance": int(user.token_balance or 0),
+                "reason": "您的 Token 额度已用尽，请前往 /vip 充值或升级会员"}
     lease_id = req.lease_id or req.request_id
     allowed, bal, code, granted_lease = quota_engine.check(
         user_id=user.user_id,
@@ -982,7 +1064,7 @@ def internal_check(req: CheckRequest, request: Request, db: Session = Depends(ge
     return result
 
 
-@app.post("/internal/deduct", dependencies=[Depends(verify_internal)])
+@app.post("/internal/deduct", dependencies=[Depends(verify_internal_request)])
 def internal_deduct(req: DeductRequest, request: Request, db: Session = Depends(get_db)):
     require_signed_identity(request, req.user_id)
     user = get_or_create_user(db, req.user_id)
@@ -1069,7 +1151,7 @@ def internal_deduct(req: DeductRequest, request: Request, db: Session = Depends(
     return {"ok": True, "weighted_deducted": weighted, "remaining_balance": int(user.token_balance)}
 
 
-@app.post("/internal/release_slot", dependencies=[Depends(verify_internal)])
+@app.post("/internal/release_slot", dependencies=[Depends(verify_internal_request)])
 def internal_release_slot(req: ReleaseSlotRequest, request: Request):
     require_signed_identity(request, req.user_id)
     lease_id = req.lease_id or req.request_id
@@ -1077,7 +1159,7 @@ def internal_release_slot(req: ReleaseSlotRequest, request: Request):
     return {"ok": True, "released": released}
 
 
-@app.post("/internal/refresh_slot", dependencies=[Depends(verify_internal)])
+@app.post("/internal/refresh_slot", dependencies=[Depends(verify_internal_request)])
 def internal_refresh_slot(req: ReleaseSlotRequest, request: Request):
     require_signed_identity(request, req.user_id)
     lease_id = req.lease_id or req.request_id
@@ -1223,11 +1305,63 @@ def get_my_summary(request: Request, db: Session = Depends(get_db)):
 
 # -------------------- 支付下单与回调接口 --------------------
 
+def _require_csrf(request: Request) -> None:
+    """CSRF 防护（批H2）：cookie 鉴权写接口要求自定义头
+    X-DT-Requested-With（跨站表单无法携带）且 Origin/Referer（若带）
+    必须同源；Bearer/内部签名鉴权不依赖 cookie，豁免。"""
+    if request.headers.get(IDENTITY_HEADER):
+        return
+    auth = request.headers.get("authorization") or ""
+    if auth.lower().startswith("bearer "):
+        return
+    host = (request.headers.get("host") or "").strip().lower()
+    for header in ("origin", "referer"):
+        value = (request.headers.get(header) or "").strip()
+        if value:
+            origin_host = (urlparse(value).netloc or "").lower()
+            if not origin_host or (host and origin_host != host):
+                raise HTTPException(status_code=403, detail="CSRF origin check failed")
+    if (request.headers.get("x-dt-requested-with") or "").strip().lower() != "fetch":
+        raise HTTPException(status_code=403, detail="CSRF token check failed")
+
+
+async def _read_callback_params(request: Request, db: Session, provider: str) -> dict:
+    """回调参数读取+body 字节上限（批H2）：超限 413 拒绝+审计；
+    流式累计读取，chunked 无 content-length 同样受限。"""
+    limit = max(1024, int(cfg.PAYMENT_CALLBACK_MAX_BODY_BYTES))
+    params = {k: str(v) for k, v in request.query_params.items()}
+    if len(request.url.query.encode("utf-8")) > limit:
+        record_audit(db, request, actor=f"gateway:{provider}",
+                     action="pay.callback_rejected", target="",
+                     detail=f"reason=body_too_large provider={provider} via=query")
+        db.commit()
+        raise HTTPException(status_code=413, detail="Callback body too large")
+    if request.method == "POST":
+        chunks = []
+        total = 0
+        async for chunk in request.stream():
+            total += len(chunk)
+            if total > limit:
+                record_audit(db, request, actor=f"gateway:{provider}",
+                             action="pay.callback_rejected", target="",
+                             detail=f"reason=body_too_large provider={provider} bytes>{limit}")
+                db.commit()
+                raise HTTPException(status_code=413, detail="Callback body too large")
+            chunks.append(chunk)
+        body = b"".join(chunks)
+        if body:
+            parsed = parse_qs(body.decode("utf-8", errors="replace"),
+                              keep_blank_values=True)
+            params.update({k: v[0] for k, v in parsed.items()})
+    return params
+
+
 @app.post("/api/pay/create")
 async def create_order(req: CreateOrderRequest, request: Request, db: Session = Depends(get_db)):
     resolved_uid = resolve_authenticated_user(request)
     if not resolved_uid:
         raise HTTPException(status_code=401, detail="请先登录 DeepTutor 账号")
+    _require_csrf(request)
 
     sku = PRODUCT_SKUS.get(req.sku_id)
     if not sku:
@@ -1320,9 +1454,13 @@ async def create_order(req: CreateOrderRequest, request: Request, db: Session = 
             .first()
         ) if idem_key else None
         if existing and existing.sku_id == req.sku_id and existing.status == "pending":
-            pay_info = await create_payment_url(
-                existing.order_no, existing.title, existing.amount_fen,
-                provider=existing.provider)
+            try:
+                pay_info = await create_payment_url(
+                    existing.order_no, existing.title, existing.amount_fen,
+                    provider=existing.provider)
+            except Exception:
+                logger.exception("create_order gateway failed order_no=%s", existing.order_no)
+                raise HTTPException(status_code=500, detail="支付网关暂不可用，请稍后重试")
             return {"order_no": existing.order_no,
                     "expire_at": _iso_utc(existing.expire_at),
                     "idempotent_replay": True, **pay_info}
@@ -1331,11 +1469,14 @@ async def create_order(req: CreateOrderRequest, request: Request, db: Session = 
     try:
         pay_info = await create_payment_url(order_no, sku.title, sku.price_fen,
                                             provider=order.provider)
-    except Exception as exc:
+    except Exception:
+        # 通用错误文案（批H2 关闭 create_order 异常透出）：异常原文只进
+        # 服务端日志，前端只见通用提示。
+        logger.exception("create_order gateway failed order_no=%s", order_no)
         order.status = "failed"
         order.idempotency_key = None  # 释放 key，允许同 key 重试新建
         db.commit()
-        raise HTTPException(status_code=500, detail=str(exc))
+        raise HTTPException(status_code=500, detail="支付网关暂不可用，请稍后重试")
 
     return {"order_no": order_no, "expire_at": _iso_utc(order.expire_at), **pay_info}
 
@@ -1346,6 +1487,7 @@ async def resume_order(req: ResumeOrderRequest, request: Request, db: Session = 
     resolved_uid = resolve_authenticated_user(request)
     if not resolved_uid:
         raise HTTPException(status_code=401, detail="请先登录 DeepTutor 账号")
+    _require_csrf(request)
 
     order = db.query(PaymentOrder).filter(PaymentOrder.order_no == req.order_no).first()
     if not order or order.user_id != resolved_uid:
@@ -1449,7 +1591,7 @@ def mock_checkout_page(order_no: str, token: str = "", db: Session = Depends(get
 @app.post("/api/pay/notify/mock")
 async def mock_notify(request: Request, db: Session = Depends(get_db)):
     _ensure_mock_allowed()
-    form = await request.form()
+    form = await _read_callback_params(request, db, "mock")
     order_no = str(form.get("order_no", ""))
     # 一次性 HMAC token（审计 H-3）：绑定 order_no+amount，用后失效；
     # 无签名/过期/重放/不匹配一律拒绝，不履约。
@@ -1472,10 +1614,7 @@ async def mock_notify(request: Request, db: Session = Depends(get_db)):
 
 @app.api_route("/api/pay/notify/epay", methods=["GET", "POST"])
 async def epay_notify(request: Request, db: Session = Depends(get_db)):
-    params = dict(request.query_params)
-    if request.method == "POST":
-        form = await request.form()
-        params.update({k: str(v) for k, v in form.items()})
+    params = await _read_callback_params(request, db, "epay")
 
     if not verify_epay_callback(params):
         return PlainTextResponse("fail", status_code=400)
@@ -1505,8 +1644,7 @@ async def epay_notify(request: Request, db: Session = Depends(get_db)):
 
 @app.post("/api/pay/notify/xunhu")
 async def xunhu_notify(request: Request, db: Session = Depends(get_db)):
-    form = await request.form()
-    params = {k: str(v) for k, v in form.items()}
+    params = await _read_callback_params(request, db, "xunhu")
 
     if not verify_xunhu_callback(params):
         return PlainTextResponse("fail", status_code=400)

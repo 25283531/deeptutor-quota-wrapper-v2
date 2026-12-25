@@ -109,6 +109,10 @@ REDIS_URL = os.getenv("REDIS_URL", "redis://redis:6379/0")
 INTERNAL_API_SECRET = os.getenv("INTERNAL_API_SECRET", "")
 ADMIN_API_KEY = os.getenv("ADMIN_API_KEY", "")
 ADMIN_ALLOWED_CIDRS = os.getenv("ADMIN_ALLOWED_CIDRS", "").strip()
+# 受信代理链（批H2）：仅这些 CIDR 的直连来源可透传 X-Forwarded-For；
+# 解析时从链尾剥离受信代理，首个非受信地址为真实 IP。默认仅回环，
+# compose 部署显式配置容器网段（Caddy 所在私网）。伪造 XFF 不生效。
+TRUSTED_PROXY_CIDRS = os.getenv("TRUSTED_PROXY_CIDRS", "127.0.0.0/8,::1/128").strip()
 PUBLIC_BASE_URL = os.getenv("PUBLIC_BASE_URL", "http://localhost").rstrip("/")
 # 对外暴露面（审计 H-3）：Caddy 站点地址与宿主机映射端口。compose 会把三者透传给
 # billing-service，仅查 PUBLIC_BASE_URL 不能证明服务未通过容器端口/反代对外可达。
@@ -119,6 +123,15 @@ HTTPS_PORT = os.getenv("HTTPS_PORT", "").strip()
 # 身份认证：DeepTutor 原生账号 JWT 验签配置
 DEEPTUTOR_JWT_SECRET = os.getenv("DEEPTUTOR_JWT_SECRET", "").strip()
 DEEPTUTOR_JWT_ALG = os.getenv("DEEPTUTOR_JWT_ALG", "HS256").strip().upper()
+# canonical uid 单 claim（批H2）：只认此 claim，不再多 claim 优先级兜底。
+# 存量迁移提醒：切换前须核对原生签发实际 claim；若存量用户 uid 由其他
+# claim 派生，先做 user_id 映射迁移或将本项设为实际 claim 名再上线，
+# 否则同一用户会被拆成新计费主体（余额/订单查不到）。
+DEEPTUTOR_JWT_UID_CLAIM = os.getenv("DEEPTUTOR_JWT_UID_CLAIM", "sub").strip() or "sub"
+# iss/aud 配置化校验（批H2）：配置后必须精确匹配；为空表示不校验
+# iss/aud（原生签发未确认前不误 claim 已校验，见 README 登记口径）。
+DEEPTUTOR_JWT_ISSUER = os.getenv("DEEPTUTOR_JWT_ISSUER", "").strip()
+DEEPTUTOR_JWT_AUDIENCE = os.getenv("DEEPTUTOR_JWT_AUDIENCE", "").strip()
 # 服务间签名身份令牌（X-DT-Internal-Identity）有效期（秒）
 IDENTITY_TOKEN_TTL_SECONDS = int(os.getenv("IDENTITY_TOKEN_TTL", "60") or "60")
 # 并发槽位租约有效期（秒），超长流式请求可在到期前调用 /internal/refresh_slot 续期
@@ -146,6 +159,30 @@ ORDER_TTL_MINUTES = _env_int("ORDER_TTL_MINUTES", 120)
 PAYMENT_CALLBACK_WINDOW_SECONDS = _env_int("PAYMENT_CALLBACK_WINDOW_SECONDS", 900)
 # 应用层速率限制开关（默认开启；单进程内存限速，多副本部署请改用网关/WAF 限速）
 RATE_LIMIT_ENABLED = os.getenv("RATE_LIMIT_ENABLED", "true").strip().lower() == "true"
+# 内部接口防重放时间窗（批H2，秒）：签名时间戳偏差与 nonce 缓存时长
+INTERNAL_REPLAY_WINDOW_SECONDS = _env_int("INTERNAL_REPLAY_WINDOW_SECONDS", 300)
+# 支付回调 body 字节上限（批H2）：超限 413 拒绝+审计
+PAYMENT_CALLBACK_MAX_BODY_BYTES = _env_int("PAYMENT_CALLBACK_MAX_BODY_BYTES", 16384)
+# 敞口公式数值（批H2，额度真预留延后期间）：
+#   单用户最坏敞口 = max_concurrency(最高档) × MAX_SINGLE_REQUEST_OUTPUT_TOKENS
+#                    × max(模型倍率)
+#   最坏超额 = max(0, 单用户最坏敞口 - MIN_BALANCE_THRESHOLD_TOKENS)
+# 守卫：单用户最坏敞口不得超过 MAX_EXPOSURE_TOKENS_PER_USER，超限启动
+# 拒绝（先降并发、其次降单请求最大输出）；内部/沙箱口径，不扩大真实支付。
+MIN_BALANCE_THRESHOLD_TOKENS = _env_int("MIN_BALANCE_THRESHOLD_TOKENS", 5000)
+MAX_SINGLE_REQUEST_OUTPUT_TOKENS = _env_int("MAX_SINGLE_REQUEST_OUTPUT_TOKENS", 32000)
+MAX_EXPOSURE_TOKENS_PER_USER = _env_int("MAX_EXPOSURE_TOKENS_PER_USER", 1000000)
+
+
+def exposure_tokens_per_user() -> int:
+    """单用户最坏敞口（加权 Token）：最高并发 × 单请求最大输出 × 最高倍率。"""
+    max_conc = max(p.max_concurrency for p in TIER_POLICIES.values())
+    max_mult = max(MODEL_MULTIPLIERS.values()) if MODEL_MULTIPLIERS else 1.0
+    return int(max_conc * MAX_SINGLE_REQUEST_OUTPUT_TOKENS * max_mult)
+
+
+def worst_overdraft_tokens() -> int:
+    return max(0, exposure_tokens_per_user() - MIN_BALANCE_THRESHOLD_TOKENS)
 
 # 上游 / LiteLLM 密钥（用于启动配置守卫，不在本服务业务逻辑中使用）
 LITELLM_MASTER_KEY = os.getenv("LITELLM_MASTER_KEY", "").strip()
@@ -242,17 +279,14 @@ def mock_payments_allowed() -> bool:
     )
 
 
-def is_admin_ip_allowed(host: str) -> bool:
-    """可选的管理员来源 IP/CIDR 白名单；未配置时由网关层限制。"""
-    if not ADMIN_ALLOWED_CIDRS:
-        return True
+def ip_in_cidrs(host: str, cidrs: str) -> bool:
     import ipaddress
 
     try:
         ip = ipaddress.ip_address((host or "").strip())
     except ValueError:
         return False
-    for item in ADMIN_ALLOWED_CIDRS.split(","):
+    for item in (cidrs or "").split(","):
         item = item.strip()
         if not item:
             continue
@@ -265,6 +299,23 @@ def is_admin_ip_allowed(host: str) -> bool:
         except ValueError:
             continue
     return False
+
+
+def is_admin_ip_allowed(host: str) -> bool:
+    """管理员来源 IP 白名单（审计 H-5）：以真实 IP（受信代理链解析）
+    为准；配置 ADMIN_ALLOWED_CIDRS 时必须命中；未配置时仅回环/私网
+    来源放行，公网来源一律拒绝（不再默认全放行）。"""
+    if ADMIN_ALLOWED_CIDRS:
+        return ip_in_cidrs(host, ADMIN_ALLOWED_CIDRS)
+    import ipaddress
+
+    try:
+        ip = ipaddress.ip_address((host or "").strip())
+    except ValueError:
+        return False
+    # 注意 ip.is_private 含文档网段（203.0.113.0/24 等），须显式 RFC1918/ULA
+    return bool(ip.is_loopback or ip_in_cidrs(
+        host, "10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,fc00::/7"))
 
 
 def validate_runtime_config() -> None:
@@ -325,6 +376,22 @@ def validate_runtime_config() -> None:
     if not (1 <= ORDER_TTL_MINUTES <= 1440):
         errors.append(f"ORDER_TTL_MINUTES={ORDER_TTL_MINUTES} 必须在 1~1440 分钟之间：请在 .env 中修正（如 120）后重启")
 
+    if not (30 <= INTERNAL_REPLAY_WINDOW_SECONDS <= 3600):
+        errors.append(f"INTERNAL_REPLAY_WINDOW_SECONDS={INTERNAL_REPLAY_WINDOW_SECONDS} 必须在 30~3600 秒之间：请在 .env 中修正（如 300）后重启")
+    if not (1024 <= PAYMENT_CALLBACK_MAX_BODY_BYTES <= 1048576):
+        errors.append(f"PAYMENT_CALLBACK_MAX_BODY_BYTES={PAYMENT_CALLBACK_MAX_BODY_BYTES} 必须在 1024~1048576 之间：请在 .env 中修正（如 16384）后重启")
+    if MIN_BALANCE_THRESHOLD_TOKENS < 0 or MAX_SINGLE_REQUEST_OUTPUT_TOKENS <= 0 or MAX_EXPOSURE_TOKENS_PER_USER <= 0:
+        errors.append("敞口数值必须为正：请修正 MIN_BALANCE_THRESHOLD_TOKENS/MAX_SINGLE_REQUEST_OUTPUT_TOKENS/MAX_EXPOSURE_TOKENS_PER_USER 后重启")
+    elif exposure_tokens_per_user() > MAX_EXPOSURE_TOKENS_PER_USER:
+        errors.append(
+            f"单用户最坏敞口 {exposure_tokens_per_user()} 加权 Token 超过上限 "
+            f"MAX_EXPOSURE_TOKENS_PER_USER={MAX_EXPOSURE_TOKENS_PER_USER}："
+            "先降最高档并发、其次降 MAX_SINGLE_REQUEST_OUTPUT_TOKENS，"
+            "仍超限则阻断扩围并告警，恢复后人工确认再放开"
+        )
+    # 管理口真实 IP（H-5）：公网可达部署必须显式配置管理员白名单
+    if public_exposure_reasons() and not ADMIN_ALLOWED_CIDRS:
+        errors.append("公网可达部署必须配置 ADMIN_ALLOWED_CIDRS 管理员来源白名单（审计 H-5）：请在 .env 中设置（如 127.0.0.1/32）后重启")
     errors.extend(validate_catalog())
 
     if errors:

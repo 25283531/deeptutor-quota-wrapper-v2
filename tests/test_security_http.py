@@ -48,7 +48,12 @@ def test_rate_limit_rules_and_client_ip():
     assert rule_for_path("/health") is None
     assert RULES["pay"][0] <= RULES["notify"][0]
 
-    assert client_ip_from_headers({"x-forwarded-for": "203.0.113.1, 10.0.0.1"}, "172.18.0.2") == "203.0.113.1"
+    # 受信代理链（批H2）：直连为受信代理时剥离链尾受信地址取真实 IP；
+    # 直连非受信时伪造 XFF 不生效
+    trusted = "172.16.0.0/12,10.0.0.0/8"
+    assert client_ip_from_headers({"x-forwarded-for": "203.0.113.1, 10.0.0.1"}, "172.18.0.2", trusted) == "203.0.113.1"
+    assert client_ip_from_headers({"x-forwarded-for": "203.0.113.1"}, "198.51.100.7", trusted) == "198.51.100.7"
+    assert client_ip_from_headers({"x-forwarded-for": "1.2.3.4, 203.0.113.1"}, "172.18.0.2", trusted) == "203.0.113.1"
     assert client_ip_from_headers({}, "172.18.0.2") == "172.18.0.2"
     assert client_ip_from_headers({}, "") == "unknown"
 

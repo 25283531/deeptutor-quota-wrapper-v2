@@ -98,9 +98,16 @@ class FakeAsyncClient:
     async def __aexit__(self, *args):
         return False
 
-    async def post(self, url, json=None, headers=None, data=None):
+    async def post(self, url, json=None, headers=None, data=None, content=None):
+        if json is None and content:
+            import json as _json
+            try:
+                json = _json.loads(content.decode("utf-8"))
+            except Exception:
+                json = None
         FakeAsyncClient.calls.append(
-            {"url": url, "json": json, "headers": headers or {}, "data": data}
+            {"url": url, "json": json, "headers": headers or {}, "data": data,
+             "content": content}
         )
         if FakeAsyncClient.scripted:
             nxt = FakeAsyncClient.scripted.pop(0)
