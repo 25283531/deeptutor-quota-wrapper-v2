@@ -96,9 +96,12 @@ from .payment import (
     verify_xunhu_callback,
 )
 from .pricing import LEGACY_VERSION, ensure_pricing_version
-from .h3_ops import (audit_stored_uids, dead_letter_key, inc_metric,
-                     load_dead_letter_state, pending_dead_letters,
-                     render_metrics, save_dead_letter_state, structured_log)
+from .h3_ops import (audit_stored_uids, dead_letter_key,
+                     dead_letter_state_key, dead_letter_token_value,
+                     dead_letter_user_id, inc_metric,
+                     is_malformed_dead_letter, load_dead_letter_state,
+                     pending_dead_letters, render_metrics,
+                     save_dead_letter_state, structured_log)
 from .quota_engine import quota_engine
 from .rate_limit import client_ip_from_headers, rate_limiter
 
@@ -2485,76 +2488,102 @@ class DeadLetterActionRequest(BaseModel):
 
 
 @app.get("/api/admin/dead_letters", dependencies=[Depends(verify_admin)])
-def admin_list_dead_letters():
-    """M-4 死信列表：待处理记录（已重放/终释放的不再列）。"""
+def admin_list_dead_letters(
+        limit: Annotated[int, Query(ge=1, le=1000)] = 100):
+    """M-4 死信列表：先过滤已处置/畸形再截 limit，队首毒丸不挡后续
+    正常记录；畸形记录单列 malformed_records 供 abandon 终释放。"""
     pending = pending_dead_letters(cfg.DEDUCT_DEAD_LETTER_PATH)
-    return {"pending": len(pending), "records": pending[:100]}
+    actionable = [r for r in pending if not is_malformed_dead_letter(r)]
+    malformed = [r for r in pending if is_malformed_dead_letter(r)]
+    return {"pending": len(pending),
+            "pending_actionable": len(actionable),
+            "pending_malformed": len(malformed),
+            "records": actionable[:limit],
+            "malformed_records": malformed[:limit]}
 
 
 @app.post("/api/admin/dead_letters/action", dependencies=[Depends(verify_admin)])
 def admin_dead_letter_action(req: DeadLetterActionRequest, request: Request,
                              db: Session = Depends(get_db)):
-    """M-4 死信重放/终释放（批H3）：replay 按账本幂等键补扣（已入账跳过），
-    abandon 终释放标记放弃；两者均写 sidecar 状态+审计，同事务提交账本与审计。"""
+    """M-4 死信重放/终释放（批H3，毒丸热修）：遍历先过滤已处置，replay
+    再跳过畸形记录凑满 limit（先过滤后截取）；abandon 含畸形记录
+    （合成状态键终释放）；单条隔离——一条校验/落账失败只计 skipped
+    并回滚该条，不影响其余记录。replay 逐条提交账本，审计与
+    sidecar 状态在整批后落盘（账本幂等键防重复补扣）。"""
     path = cfg.DEDUCT_DEAD_LETTER_PATH
     state = load_dead_letter_state(path)
-    pending = pending_dead_letters(path)[: req.limit]
-    replayed = abandoned = skipped = 0
+    pending = pending_dead_letters(path)
+    replayed = abandoned = skipped = malformed_skipped = 0
+    processed = 0
     for rec in pending:
+        if processed >= req.limit:
+            break
+        state_key = dead_letter_state_key(rec)
+        if state_key in state:
+            continue  # 本批内重复 request_id / 已处置：不占 limit
+        if req.action == "abandon":
+            state[state_key] = {
+                "status": "abandoned", "reason": (req.reason or "")[:200],
+                "malformed": is_malformed_dead_letter(rec),
+                "at": datetime.now(timezone.utc).isoformat()}
+            abandoned += 1
+            processed += 1
+            continue
+        if is_malformed_dead_letter(rec):
+            malformed_skipped += 1
+            skipped += 1
+            continue  # 毒丸跳过不占 limit，继续凑满后续正常记录
         key = dead_letter_key(rec)
+        user_id = dead_letter_user_id(rec)
         payload = rec.get("payload") or {}
-        user_id = str(payload.get("user_id") or rec.get("user_id") or "")
-        if not key or not user_id:
+        try:
+            total = dead_letter_token_value(payload, "total_tokens")
+            prompt = dead_letter_token_value(payload, "prompt_tokens")
+            completion = dead_letter_token_value(payload,
+                                                 "completion_tokens")
+            model = str(payload.get("model") or "unknown")
+            weighted, feat, fmult, min_hit = calc_charge(
+                model, total, payload.get("feature"))
+            existing = (db.query(TokenLedger)
+                        .filter(TokenLedger.user_id == user_id,
+                                TokenLedger.request_id == key).first())
+            if not existing:
+                get_or_create_user(db, user_id)
+                db.execute(
+                    update(UserQuota).where(UserQuota.user_id == user_id)
+                    .values(token_balance=case(
+                        (UserQuota.token_balance >= weighted,
+                         UserQuota.token_balance - weighted), else_=0),
+                        total_used_tokens=UserQuota.total_used_tokens + weighted)
+                    .execution_options(synchronize_session=False))
+                pricing = ensure_pricing_version(db)
+                db.add(TokenLedger(
+                    user_id=user_id, model=model,
+                    prompt_tokens=prompt, completion_tokens=completion,
+                    total_tokens=total, weighted_tokens=weighted,
+                    request_id=key, pricing_version=pricing.version,
+                    multiplier=cfg.MODEL_MULTIPLIERS.get(model),
+                    feature=feat, feature_multiplier=fmult,
+                    min_charge_applied=min_hit, entry_type="usage"))
+            db.commit()  # 单条隔离：逐条提交，失败只回滚本条
+        except Exception:
+            db.rollback()
             skipped += 1
             continue
-        if req.action == "abandon":
-            state[key] = {"status": "abandoned", "reason": (req.reason or "")[:200],
-                          "at": datetime.now(timezone.utc).isoformat()}
-            abandoned += 1
-            continue
-        existing = (db.query(TokenLedger)
-                    .filter(TokenLedger.user_id == user_id,
-                            TokenLedger.request_id == key).first())
-        if not existing:
-            total = int(payload.get("total_tokens") or 0)
-            model = str(payload.get("model") or "unknown")
-            try:
-                weighted, feat, fmult, min_hit = calc_charge(
-                    model, total, payload.get("feature"))
-            except ValueError:
-                skipped += 1
-                continue
-            get_or_create_user(db, user_id)
-            db.execute(
-                update(UserQuota).where(UserQuota.user_id == user_id)
-                .values(token_balance=case(
-                    (UserQuota.token_balance >= weighted,
-                     UserQuota.token_balance - weighted), else_=0),
-                    total_used_tokens=UserQuota.total_used_tokens + weighted)
-                .execution_options(synchronize_session=False))
-            pricing = ensure_pricing_version(db)
-            db.add(TokenLedger(
-                user_id=user_id, model=model,
-                prompt_tokens=int(payload.get("prompt_tokens") or 0),
-                completion_tokens=int(payload.get("completion_tokens") or 0),
-                total_tokens=total, weighted_tokens=weighted, request_id=key,
-                pricing_version=pricing.version,
-                multiplier=cfg.MODEL_MULTIPLIERS.get(model),
-                feature=feat, feature_multiplier=fmult,
-                min_charge_applied=min_hit, entry_type="usage"))
-            db.flush()
-        state[key] = {"status": "replayed",
-                      "at": datetime.now(timezone.utc).isoformat(),
-                      "already_ledgered": bool(existing)}
+        state[state_key] = {"status": "replayed",
+                            "at": datetime.now(timezone.utc).isoformat(),
+                            "already_ledgered": bool(existing)}
         replayed += 1
+        processed += 1
     record_audit(db, request, actor="admin", action=f"admin.dead_letter_{req.action}",
                  target="dead_letters",
-                 detail=f"replayed={replayed} abandoned={abandoned} skipped={skipped} reason={(req.reason or '')[:120]}")
+                 detail=f"replayed={replayed} abandoned={abandoned} skipped={skipped} malformed_skipped={malformed_skipped} reason={(req.reason or '')[:120]}")
     db.commit()
     save_dead_letter_state(path, state)
     inc_metric(f"dead_letter_{req.action}_total", replayed + abandoned)
     return {"ok": True, "action": req.action, "replayed": replayed,
             "abandoned": abandoned, "skipped": skipped,
+            "malformed_skipped": malformed_skipped,
             "pending_remaining": len(pending_dead_letters(path))}
 
 
