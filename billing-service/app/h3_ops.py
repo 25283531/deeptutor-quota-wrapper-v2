@@ -7,6 +7,7 @@
 账本幂等键 (user_id, request_id) 唯一索引，重复重放不双扣。
 """
 
+import hashlib
 import json
 import logging
 import os
@@ -74,38 +75,134 @@ def save_dead_letter_state(dead_letter_path: str, state: dict) -> None:
 
 
 def read_dead_letters(dead_letter_path: str) -> list:
+    """读 JSONL 死信。畸形行（坏 JSON / 非 dict）不丢弃、不抛错，标记
+    ``_malformed`` 并带物理行号 ``_line_no``，供毒丸隔离与 abandon 定位；
+    正常 dict 记录同样标注行号（文件只追加，行号稳定）。"""
     records = []
     try:
         with open(dead_letter_path, encoding="utf-8") as fh:
-            for line in fh:
+            for line_no, line in enumerate(fh, start=1):
                 line = line.strip()
                 if not line:
                     continue
                 try:
                     rec = json.loads(line)
                 except ValueError:
-                    records.append({"_malformed": line[:200]})
+                    records.append({"_malformed": line[:200],
+                                    "_line_no": line_no})
                     continue
                 if isinstance(rec, dict):
+                    rec = dict(rec)
+                    rec["_line_no"] = line_no
                     records.append(rec)
+                else:
+                    records.append({"_malformed": line[:200],
+                                    "_line_no": line_no})
     except OSError:
         return []
     return records
 
 
-def dead_letter_key(record: dict) -> str:
-    payload = record.get("payload") or {}
-    return str(payload.get("request_id") or record.get("request_id") or "")
+def _scalar_str(value) -> str:
+    if value is None or isinstance(value, (dict, list)):
+        return ""
+    return str(value).strip()
 
 
-def pending_dead_letters(dead_letter_path: str) -> list:
+def dead_letter_key(record) -> str:
+    """真实 request_id（账本幂等键）。payload 畸形（非 dict）不抛错，返回空。"""
+    if not isinstance(record, dict):
+        return ""
+    payload = record.get("payload")
+    if isinstance(payload, dict):
+        key = _scalar_str(payload.get("request_id"))
+        if key:
+            return key
+    return _scalar_str(record.get("request_id"))
+
+
+def dead_letter_user_id(record) -> str:
+    if not isinstance(record, dict):
+        return ""
+    payload = record.get("payload")
+    if isinstance(payload, dict):
+        user_id = _scalar_str(payload.get("user_id"))
+        if user_id:
+            return user_id
+    return _scalar_str(record.get("user_id"))
+
+
+def dead_letter_state_key(record) -> str:
+    """sidecar 状态键：有 request_id 用之（兼容既有状态文件）；畸形/缺 id
+    记录用 ``malformed:<行号>:<内容哈希>`` 合成键，使毒丸也可 abandon
+    终释放，且内容相同的重复畸形行靠行号逐条处置、互不连带。"""
+    key = dead_letter_key(record)
+    if key:
+        return key
+    content = {k: v for k, v in record.items() if k != "_line_no"} \
+        if isinstance(record, dict) else {"_malformed": str(record)}
+    digest = hashlib.sha256(
+        json.dumps(content, ensure_ascii=False, sort_keys=True,
+                   default=str).encode("utf-8")).hexdigest()[:16]
+    line_no = record.get("_line_no") if isinstance(record, dict) else None
+    return f"malformed:{line_no}:{digest}" if line_no else f"malformed:{digest}"
+
+
+def dead_letter_token_value(payload: dict, field: str) -> int:
+    """token 字段严格解析：缺省 0；bool/非整数/负数/天文数字抛 ValueError，
+    由调用方按畸形单条隔离，不中断整批。"""
+    value = payload.get(field)
+    if value is None:
+        return 0
+    if isinstance(value, bool):
+        raise ValueError(field)
+    if isinstance(value, float):
+        if not value.is_integer():
+            raise ValueError(field)
+        value = int(value)
+    elif isinstance(value, str):
+        value = int(value.strip(), 10)
+    elif not isinstance(value, int):
+        raise ValueError(field)
+    if value < 0 or value > 10 ** 12:
+        raise ValueError(field)
+    return value
+
+
+def is_malformed_dead_letter(record) -> bool:
+    """不可重放的畸形记录（毒丸）：坏 JSON/非 dict、payload 非 dict、
+    缺 request_id/user_id、token 字段不可解析。畸形只跳过重放，
+    仍可 abandon 终释放。"""
+    if not isinstance(record, dict) or "_malformed" in record:
+        return True
+    payload = record.get("payload")
+    if not isinstance(payload, dict):
+        return True
+    if not dead_letter_key(record) or not dead_letter_user_id(record):
+        return True
+    try:
+        for field in ("prompt_tokens", "completion_tokens", "total_tokens"):
+            dead_letter_token_value(payload, field)
+    except (ValueError, TypeError):
+        return True
+    return False
+
+
+def pending_dead_letters(dead_letter_path: str, limit: int = None,
+                         include_malformed: bool = True) -> list:
+    """待处理死信：先过滤已处置（replayed/abandoned，含畸形合成键）与
+    （可选）畸形记录，再按 limit 截取——毒丸在队首不占用 limit 名额，
+    后续正常记录能凑满 limit。"""
     state = load_dead_letter_state(dead_letter_path)
     pending = []
     for rec in read_dead_letters(dead_letter_path):
-        key = dead_letter_key(rec)
-        if key and key in state:
+        if dead_letter_state_key(rec) in state:
+            continue
+        if not include_malformed and is_malformed_dead_letter(rec):
             continue
         pending.append(rec)
+        if limit is not None and len(pending) >= limit:
+            break
     return pending
 
 
