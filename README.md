@@ -1,5 +1,7 @@
 # DeepTutor 零侵入多用户会员、悬浮球与支付回调方案 (v2 - 原生账号版)
 
+
+> 部署/切流量/开真实支付前逐项执行 [docs/PREDEPLOY.md](docs/PREDEPLOY.md) 部署前清单。
 本版本在 v1 基础上新增了对 **DeepTutor 原生账号** 的全自动识别，补齐了 **右下角额度悬浮球** 与 **支付下单/幂等回调模块（支持 Mock 联调、易支付 Epay、虎皮椒 XunhuPay）**，全程不修改 DeepTutor 任何一行前后端源码。
 
 ## v2 新增核心能力
