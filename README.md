@@ -160,7 +160,7 @@
   - [x] 默认配置无法对外收 mock：`.env.example` 默认 `ALLOW_MOCK_PAYMENTS=false` + `SITE_ADDRESS=localhost`，公网可达+mock 启动拒绝
   - [x] mock 回调一次性 HMAC token（绑定订单+金额，无签名/重放拒绝）
   - [x] 支付接口 ASGI 层测试骨架先行（H-6，H2 扩全量）
-- 审计其余分诊备案（只登记，随对应批次关闭）：H-5 归批H2（管理口不对外暴露）；H-6 全量归批H2（本热修仅 ASGI 骨架）；M-4 死信挂卷先做、重放留批H3；其余 H1/H2/H3 并入项见 ROADMAP 定版顺序。
+- 审计其余分诊备案（只登记，随对应批次关闭）：H-5 归批H2（管理口不对外暴露）；H-6 全量归批H2（本热修仅 ASGI 骨架）；M-4 死信挂卷未做，登记随批H1/H3 关闭（挂卷先于重放）；其余 H1/H2/H3 并入项见 ROADMAP 定版顺序。
 - 密钥轮换：更新 `.env` 中对应密钥后重建 `billing-service` / `deeptutor` / `litellm`；`DEEPTUTOR_JWT_SECRET` 必须始终与 DeepTutor 原生签发密钥一致。
 
 ## 自动化测试与 CI
