@@ -245,12 +245,11 @@ def test_compose_secrets_required_and_anonymous_default_false():
         "LITELLM_MASTER_KEY",
         "UPSTREAM_OPENAI_API_KEY",
         "PAYMENT_PROVIDER",
-        "EPAY_API_URL",
-        "EPAY_KEY",
-        "XUNHU_APPID",
-        "XUNHU_APPSECRET",
     ]:
         assert f"${{{var}:?" in raw, f"compose missing required check for {var}"
+    # 渠道参数 compose 可选（disabled 不放假密钥），非 disabled 由启动守卫全查
+    for var in ["EPAY_API_URL", "EPAY_KEY", "XUNHU_APPID", "XUNHU_APPSECRET"]:
+        assert f"${{{var}:-}}" in raw, f"compose channel var {var} should be optional"
     assert "QUOTA_ALLOW_ANONYMOUS:-false" in raw
     assert "ALLOW_MOCK_PAYMENTS:-false" in raw
 

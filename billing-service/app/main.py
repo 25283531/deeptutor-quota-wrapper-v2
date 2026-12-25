@@ -106,9 +106,31 @@ from .quota_engine import quota_engine
 from .usage_stats import usage_stats
 from .rate_limit import client_ip_from_headers, rate_limiter
 
+def _assert_disabled_never_enabled(db: Session) -> None:
+    """disabled 写死仅限从未启用真实支付的部署（第一层）：库中已有
+    epay/xunhu 真实渠道订单即证明真实支付开启过，此时禁止切
+    disabled 关停（会跳过双渠道密钥全查、回调只入队不履约），
+    启动拒绝；关停只能走方案 A（PAYMENTS_ENABLED kill switch，
+    须开启真实支付前实现）或方案 B（Caddy 封下单保留回调），
+    provider 保持 epay/xunhu 不变。"""
+    if cfg.PAYMENT_PROVIDER != "disabled":
+        return
+    exists = (db.query(PaymentOrder.order_no)
+              .filter(PaymentOrder.provider.in_(("epay", "xunhu")))
+              .first())
+    if exists is not None:
+        raise RuntimeError(
+            "PAYMENT_PROVIDER=disabled 仅限从未启用真实支付的部署："
+            "库中已有 epay/xunhu 真实渠道订单，禁止切 disabled 关停；"
+            "请恢复 PAYMENT_PROVIDER=epay/xunhu，关停走方案 A "
+            "PAYMENTS_ENABLED kill switch 或方案 B Caddy 封下单保留回调")
+
+
 def on_startup():
     validate_runtime_config()
     init_db()
+    with SessionLocal() as db:
+        _assert_disabled_never_enabled(db)
 
 
 @asynccontextmanager
@@ -206,6 +228,44 @@ def record_audit(
             ip=(resolved_ip or "")[:64] or None,
         )
     )
+
+
+# notify 未验签拒绝审计采样：notify 公网可达且隧道后源 IP 恒定，
+# 伪造回调可刷爆 audit_logs。每 (provider, reason) 每 60 秒最多落
+# 10 条，超出只计数不落库，下一条落库时 detail 带 suppressed=N
+# 汇总被抑制条数（不静默丢弃证据）。已验签路径审计不采样。
+_CALLBACK_REJECT_AUDIT_LIMIT = 10
+_CALLBACK_REJECT_AUDIT_WINDOW = 60.0
+_callback_reject_audit_state: dict = {}
+_callback_reject_audit_lock = threading.Lock()
+
+
+def _record_callback_rejected_audit(db: Session, request: Optional[Request],
+                                    provider: str, target: str,
+                                    reason: str, extra: str = "") -> bool:
+    """采样落库 notify 拒绝审计；返回是否落库。调用方负责 commit。"""
+    key = (provider, reason)
+    now = time.monotonic()
+    suppressed = 0
+    with _callback_reject_audit_lock:
+        window_start, count, pending_suppressed = \
+            _callback_reject_audit_state.get(key, (now, 0, 0))
+        if now - window_start >= _CALLBACK_REJECT_AUDIT_WINDOW:
+            window_start, count = now, 0
+            suppressed, pending_suppressed = pending_suppressed, 0
+        if count >= _CALLBACK_REJECT_AUDIT_LIMIT:
+            _callback_reject_audit_state[key] = (
+                window_start, count, pending_suppressed + 1)
+            return False
+        _callback_reject_audit_state[key] = (window_start, count + 1, 0)
+    detail = f"reason={reason} provider={provider}"
+    if extra:
+        detail += f" {extra}"
+    if suppressed:
+        detail += f" suppressed={suppressed}"
+    record_audit(db, request, actor=f"gateway:{provider}",
+                 action="pay.callback_rejected", target=target, detail=detail)
+    return True
 
 
 def apply_security_headers(response: Response, path: str, scheme: str = "http") -> Response:
@@ -574,11 +634,12 @@ def _lock_user_row(db: Session, user_id: str):
 def get_or_create_user(db: Session, user_id: str) -> UserQuota:
     user = _lock_user_row(db, user_id)
     if not user:
-        free_policy = get_tier_policy("free")
         user = UserQuota(
             user_id=user_id,
             tier="free",
-            token_balance=free_policy.signup_bonus_tokens,
+            # 注册赠送 env 可关（SIGNUP_BONUS_TOKENS=0，读 cfg 现值）；
+            # TierPolicy.signup_bonus_tokens 仅为目录口径默认值说明
+            token_balance=cfg.SIGNUP_BONUS_TOKENS,
             total_used_tokens=0,
         )
         db.add(user)
@@ -877,6 +938,7 @@ def handle_payment_callback(
     merchant_id=None,
     expected_merchant_id=None,
     ip: str = "",
+    queue_only: bool = False,
 ) -> tuple:
     """H1 支付成功回调统一处理（签名/成功状态已在通道入口校验）。
 
@@ -887,6 +949,9 @@ def handle_payment_callback(
     （paid 幂等 / pending 未过期履约 / 过期·closed·failed 入迟到队列 /
     refunded 回 success 止重试，审计 L-3）。每次到达的成功回调都递增 callback_count 并记
     last_callback_at；拒绝与入队均审计。
+    queue_only=True（PAYMENT_PROVIDER=disabled 关停期）：已验签回调
+    不得一刀切拒绝——pending 未过期也不自动履约，关闭订单后入迟到
+    队列人工处置并回 success 止重试，保留已支付事实待对账。
     """
     now = datetime.now(timezone.utc)
     order_no = (order_no or "").strip()
@@ -977,16 +1042,17 @@ def handle_payment_callback(
         return True, "already_refunded"
 
     expired = _order_is_expired(order, now)
-    if order.status == "pending" and not expired:
+    if order.status == "pending" and not expired and not queue_only:
         ok = fulfill_order_idempotent(
             db, order_no, trade_no=trade_no, actor=actor, ip=ip,
             paid_amount_fen=paid_fen,
         )
         return (True, "fulfilled") if ok else reject("fulfill_failed")
 
-    # 迟到付款：pending 已过期 / closed / failed 收到成功回调。
-    # 不自动履约、不自动退款，进异常队列人工处置（目标 24 小时内）。
-    if order.status == "pending":  # 已过期，先关闭
+    # 迟到/关停期付款：pending 已过期 / closed / failed，或 disabled
+    # queue_only 下 pending 未过期收到已验签成功回调。不自动履约、
+    # 不自动退款，进异常队列人工处置（目标 24 小时内）。
+    if order.status == "pending":  # 已过期或关停期，先关闭防续付双付
         db.execute(
             update(PaymentOrder)
             .where(PaymentOrder.order_no == order_no, PaymentOrder.status == "pending")
@@ -1027,7 +1093,7 @@ def handle_payment_callback(
             trade_no=trade_no or None, paid_amount_fen=paid_fen,
             status="queued", callback_count=1, created_at=now, updated_at=now,
         ))
-        outcome = "late_queued"
+        outcome = "disabled_queued" if queue_only else "late_queued"
     db.execute(
         update(PaymentOrder)
         .where(PaymentOrder.order_no == order_no)
@@ -1042,7 +1108,8 @@ def handle_payment_callback(
                  target=order_no,
                  detail=(f"user={order.user_id} provider={provider} "
                          f"paid_amount_fen={paid_fen} trade_no={trade_no[:80]} "
-                         f"sla_hours={LATE_PAYMENT_SLA_HOURS}"),
+                         f"sla_hours={LATE_PAYMENT_SLA_HOURS}"
+                         + (" reason=payments_disabled" if queue_only else "")),
                  ip=ip)
     try:
         db.commit()
@@ -1469,9 +1536,8 @@ async def _read_callback_params(request: Request, db: Session, provider: str) ->
     limit = max(1024, int(cfg.PAYMENT_CALLBACK_MAX_BODY_BYTES))
     params = {k: str(v) for k, v in request.query_params.items()}
     if len(request.url.query.encode("utf-8")) > limit:
-        record_audit(db, request, actor=f"gateway:{provider}",
-                     action="pay.callback_rejected", target="",
-                     detail=f"reason=body_too_large provider={provider} via=query")
+        _record_callback_rejected_audit(db, request, provider, "",
+                                        "body_too_large", "via=query")
         db.commit()
         raise HTTPException(status_code=413, detail="Callback body too large")
     if request.method == "POST":
@@ -1480,9 +1546,9 @@ async def _read_callback_params(request: Request, db: Session, provider: str) ->
         async for chunk in request.stream():
             total += len(chunk)
             if total > limit:
-                record_audit(db, request, actor=f"gateway:{provider}",
-                             action="pay.callback_rejected", target="",
-                             detail=f"reason=body_too_large provider={provider} bytes>{limit}")
+                _record_callback_rejected_audit(
+                    db, request, provider, "", "body_too_large",
+                    f"bytes>{limit}")
                 db.commit()
                 raise HTTPException(status_code=413, detail="Callback body too large")
             chunks.append(chunk)
@@ -1494,12 +1560,41 @@ async def _read_callback_params(request: Request, db: Session, provider: str) ->
     return params
 
 
+def _reject_if_payments_disabled(db: Session, request: Request, actor: str,
+                                 target: str, via: str) -> None:
+    """支付关闭模式（PAYMENT_PROVIDER=disabled）：建单/续付 503+审计，
+    不建单不生成支付链接。读 cfg 现值（与守卫同源）。"""
+    if cfg.PAYMENT_PROVIDER != "disabled":
+        return
+    record_audit(db, request, actor=actor, action="pay.disabled_rejected",
+                 target=target, detail=f"via={via} provider=disabled")
+    db.commit()
+    raise HTTPException(status_code=503, detail="充值暂未开放")
+
+
+def _payments_queue_only() -> bool:
+    """disabled 关停期真实渠道回调 queue_only：验签照常，已验签成功
+    回调入迟到队列不自动履约（见 handle_payment_callback）。"""
+    return cfg.PAYMENT_PROVIDER == "disabled"
+
+
+def _reject_bad_signature(db: Session, request: Request, provider: str,
+                          order_no: str):
+    """回调验签失败拒绝+审计（伪造/无商户密钥时无法验签均走此路；
+    与 disabled 无关，已验签回调不得在此拒绝）。"""
+    _record_callback_rejected_audit(db, request, provider,
+                                    str(order_no or "")[:128],
+                                    "bad_signature")
+    db.commit()
+    return PlainTextResponse("fail", status_code=400)
+
 @app.post("/api/pay/create")
 async def create_order(req: CreateOrderRequest, request: Request, db: Session = Depends(get_db)):
     resolved_uid = resolve_authenticated_user(request)
     if not resolved_uid:
         raise HTTPException(status_code=401, detail="请先登录 DeepTutor 账号")
     _require_csrf(request)
+    _reject_if_payments_disabled(db, request, resolved_uid, req.sku_id, "create")
 
     sku = PRODUCT_SKUS.get(req.sku_id)
     if not sku:
@@ -1626,6 +1721,7 @@ async def resume_order(req: ResumeOrderRequest, request: Request, db: Session = 
     if not resolved_uid:
         raise HTTPException(status_code=401, detail="请先登录 DeepTutor 账号")
     _require_csrf(request)
+    _reject_if_payments_disabled(db, request, resolved_uid, req.order_no, "resume")
 
     order = db.query(PaymentOrder).filter(PaymentOrder.order_no == req.order_no).first()
     if not order or order.user_id != resolved_uid:
@@ -1728,6 +1824,7 @@ def mock_checkout_page(order_no: str, token: str = "", db: Session = Depends(get
 
 @app.post("/api/pay/notify/mock")
 async def mock_notify(request: Request, db: Session = Depends(get_db)):
+    # mock 非真实渠道：disabled 期 mock 四重门不成立，404（同收银台）
     _ensure_mock_allowed()
     form = await _read_callback_params(request, db, "mock")
     order_no = str(form.get("order_no", ""))
@@ -1756,12 +1853,12 @@ async def epay_notify(request: Request, db: Session = Depends(get_db)):
     params = await _read_callback_params(request, db, "epay")
 
     if not verify_epay_callback(params):
-        return PlainTextResponse("fail", status_code=400)
+        return _reject_bad_signature(db, request, "epay",
+                                     params.get("out_trade_no", ""))
     if not callback_timestamp_within_window(params):
-        record_audit(db, request, actor="gateway:epay",
-                     action="pay.callback_rejected",
-                     target=str(params.get("out_trade_no", ""))[:128],
-                     detail="reason=callback_timestamp_out_of_window provider=epay")
+        _record_callback_rejected_audit(
+            db, request, "epay", str(params.get("out_trade_no", ""))[:128],
+            "callback_timestamp_out_of_window")
         db.commit()
         return PlainTextResponse("fail", status_code=400)
     if params.get("trade_status") != "TRADE_SUCCESS":
@@ -1778,6 +1875,7 @@ async def epay_notify(request: Request, db: Session = Depends(get_db)):
         merchant_id=params.get("pid"),
         expected_merchant_id=EPAY_PID,
         ip=_client_ip(request),
+        queue_only=_payments_queue_only(),
     )
     return PlainTextResponse("success") if ok else PlainTextResponse("fail", status_code=400)
 
@@ -1787,12 +1885,12 @@ async def xunhu_notify(request: Request, db: Session = Depends(get_db)):
     params = await _read_callback_params(request, db, "xunhu")
 
     if not verify_xunhu_callback(params):
-        return PlainTextResponse("fail", status_code=400)
+        return _reject_bad_signature(db, request, "xunhu",
+                                     params.get("trade_order_id", ""))
     if not callback_timestamp_within_window(params):
-        record_audit(db, request, actor="gateway:xunhu",
-                     action="pay.callback_rejected",
-                     target=str(params.get("trade_order_id", ""))[:128],
-                     detail="reason=callback_timestamp_out_of_window provider=xunhu")
+        _record_callback_rejected_audit(
+            db, request, "xunhu", str(params.get("trade_order_id", ""))[:128],
+            "callback_timestamp_out_of_window")
         db.commit()
         return PlainTextResponse("fail", status_code=400)
     if params.get("status") != "OD":
@@ -1807,6 +1905,7 @@ async def xunhu_notify(request: Request, db: Session = Depends(get_db)):
         merchant_id=params.get("appid"),
         expected_merchant_id=XUNHU_APPID,
         ip=_client_ip(request),
+        queue_only=_payments_queue_only(),
     )
     return PlainTextResponse("success") if ok else PlainTextResponse("fail", status_code=400)
 

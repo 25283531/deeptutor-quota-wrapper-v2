@@ -201,6 +201,10 @@ def _env_int(name: str, default: int) -> int:
         )
 
 
+# 新用户首次建档一次性赠送（free 档）：env 可关（=0），部署第一层
+# 白名单内测建议设 0，防任何能访问入口者注册即刷额度；改值只影响
+# 之后新建档用户，不追溯已建档余额。负数/过大由启动守卫拒绝。
+SIGNUP_BONUS_TOKENS = _env_int("SIGNUP_BONUS_TOKENS", 50_000)
 # 待支付订单有效期（分钟，审计 TTL 放宽：默认 30→120），超时自动关闭，
 # 关闭后不可续付；关闭后到达的成功回调进迟到付款异常队列人工处置
 ORDER_TTL_MINUTES = _env_int("ORDER_TTL_MINUTES", 120)
@@ -329,6 +333,19 @@ def public_exposure_reasons() -> List[str]:
     return reasons
 
 
+def payments_disabled() -> bool:
+    """支付关闭模式（部署第一层）：PAYMENT_PROVIDER=disabled 时不建单、
+    不续付；真实渠道回调仍验签，已验签成功回调不自动履约、入迟到
+    队列人工处置（不得一刀切拒绝丢弃已支付事实）；双渠道商户参数
+    可留空（服务器不放未启用渠道的假密钥），但留有占位/弱值时启动
+    拒绝、验签恒 False（公开占位密钥可被伪造回调）；通用密钥与公网
+    PUBLIC_BASE_URL 仍强制。写死仅限从未启用真实支付的部署：
+    库中已有 epay/xunhu 订单时启动拒绝（main._assert_disabled_
+    never_enabled）；真实支付开启后禁止切 disabled 关停，只能走
+    方案 A PAYMENTS_ENABLED kill switch 或方案 B Caddy 封下单。"""
+    return PAYMENT_PROVIDER == "disabled"
+
+
 def mock_payments_allowed() -> bool:
     """mock 支付四重门：provider=mock + 显式开关 + PUBLIC_BASE_URL 本机
     + 无公网暴露面（SITE_ADDRESS/端口映射，审计 H-3）。"""
@@ -388,10 +405,33 @@ def validate_runtime_config() -> None:
         "DEEPTUTOR_JWT_SECRET": DEEPTUTOR_JWT_SECRET,
         "LITELLM_MASTER_KEY": LITELLM_MASTER_KEY,
         "UPSTREAM_OPENAI_API_KEY": UPSTREAM_OPENAI_API_KEY,
+    }
+    channel_secrets = {
         "EPAY_KEY": EPAY_KEY,
         "XUNHU_APPID": XUNHU_APPID,
         "XUNHU_APPSECRET": XUNHU_APPSECRET,
     }
+    if not payments_disabled():
+        # 双渠道密钥全查（与所选渠道无关）；启用真实支付改回
+        # epay/xunhu 后自动恢复全查。
+        secrets_to_check.update(channel_secrets)
+    else:
+        # disabled 关闭期双渠道仍查：可留空，但不得留占位/弱值。
+        # .env.example 的 your-* 是公开值，留存即可被任何人用占位
+        # 密钥伪造已验签回调入迟到队列，故启动拒绝（验签亦恒 False）。
+        for name, value in channel_secrets.items():
+            val = (value or "").strip()
+            if val and (is_placeholder_value(val) or len(val) < MIN_SECRET_LENGTH):
+                errors.append(
+                    f"{name} 在 disabled 关闭期仍为占位/弱值：渠道参数可留空，"
+                    "但不得保留公开占位密钥（可被伪造回调验签）；"
+                    "请清空该项或替换为真实强随机值后重启")
+        for name, value in (("EPAY_PID", EPAY_PID),
+                            ("XUNHU_API_URL", XUNHU_API_URL)):
+            if is_placeholder_value(value or ""):
+                errors.append(
+                    f"{name} 在 disabled 关闭期仍为占位/示例值："
+                    "请清空该项或替换为真实值后重启")
     for name, value in secrets_to_check.items():
         val = (value or "").strip()
         if not val:
@@ -402,15 +442,23 @@ def validate_runtime_config() -> None:
             errors.append(f"{name} 长度不足 {MIN_SECRET_LENGTH} 个字符（当前 {len(val)}）：请换更长的强随机值后重启")
 
     epay_url = (EPAY_API_URL or "").strip()
-    if not epay_url:
+    if payments_disabled():
+        # 关闭期 EPAY_API_URL 可留空，但占位/弱值同样启动拒绝
+        if epay_url and (is_placeholder_value(epay_url)
+                         or not epay_url.startswith(("http://", "https://"))
+                         or len(epay_url) < MIN_SECRET_LENGTH):
+            errors.append(
+                "EPAY_API_URL 在 disabled 关闭期仍为占位/示例值："
+                "请清空该项或替换为真实 http(s) URL 后重启")
+    elif not epay_url:
         errors.append("EPAY_API_URL 未配置")
     elif is_placeholder_value(epay_url):
         errors.append("EPAY_API_URL 仍为占位/示例值")
     elif not epay_url.startswith(("http://", "https://")) or len(epay_url) < MIN_SECRET_LENGTH:
         errors.append(f"EPAY_API_URL 必须为 http(s) URL 且长度不少于 {MIN_SECRET_LENGTH} 个字符")
 
-    if PAYMENT_PROVIDER not in ("mock", "epay", "xunhu"):
-        errors.append("PAYMENT_PROVIDER 必须显式设为 mock / epay / xunhu 之一")
+    if PAYMENT_PROVIDER not in ("mock", "epay", "xunhu", "disabled"):
+        errors.append("PAYMENT_PROVIDER 必须显式设为 mock / epay / xunhu / disabled 之一")
     elif PAYMENT_PROVIDER == "mock":
         if not ALLOW_MOCK_PAYMENTS:
             errors.append("mock 支付需要显式设置 ALLOW_MOCK_PAYMENTS=true")
@@ -421,6 +469,11 @@ def validate_runtime_config() -> None:
                 f"mock 支付拒绝公网可达组合：{reason}；本地联调请设 SITE_ADDRESS=localhost，"
                 "正式收款请改 PAYMENT_PROVIDER=epay/xunhu 并关闭 ALLOW_MOCK_PAYMENTS"
             )
+    elif PAYMENT_PROVIDER == "disabled":
+        if ALLOW_MOCK_PAYMENTS:
+            errors.append("disabled 支付关闭模式必须设置 ALLOW_MOCK_PAYMENTS=false")
+        if not PUBLIC_BASE_URL.startswith(("http://", "https://")) or is_localhost_url(PUBLIC_BASE_URL):
+            errors.append("disabled 支付关闭模式要求 PUBLIC_BASE_URL 为可公网访问的 http(s) 地址")
     else:
         if not PUBLIC_BASE_URL.startswith(("http://", "https://")) or is_localhost_url(PUBLIC_BASE_URL):
             errors.append("非 mock 支付要求 PUBLIC_BASE_URL 为可公网访问的 http(s) 地址")
@@ -446,6 +499,11 @@ def validate_runtime_config() -> None:
         )
     if LEASE_MAX_REFRESH_COUNT < 1:
         errors.append("LEASE_MAX_REFRESH_COUNT 必须不少于 1：请在 .env 中修正（如 60）后重启")
+    if not (0 <= SIGNUP_BONUS_TOKENS <= 10_000_000):
+        errors.append(
+            f"SIGNUP_BONUS_TOKENS={SIGNUP_BONUS_TOKENS} 必须在 0~10000000 之间"
+            "（0=关闭注册赠送）：请在 .env 中修正后重启"
+        )
     if not (1 <= ORDER_TTL_MINUTES <= 1440):
         errors.append(f"ORDER_TTL_MINUTES={ORDER_TTL_MINUTES} 必须在 1~1440 分钟之间：请在 .env 中修正（如 120）后重启")
 
