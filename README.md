@@ -310,6 +310,47 @@
   某功能 weighted 占比与调用占比显著背离再小步调倍率（单次 ±0.25 内），
   调整走 env+新 pricing_version，调整前后各留一周数据对照，不回改历史。
 
+### 用量统计（批3，P0-3）
+
+- 接口 `GET /api/admin/usage_stats`（管理员鉴权 `X-Admin-Key` + 真实 IP
+  白名单）：按**模型/功能/用户/时间**聚合账本 `entry_type='usage'` 行，
+  返回 `totals`（调用量、total/weighted、prompt/completion、最低消费
+  命中、distinct 用户）与 `by_model`/`by_feature`/`by_user`（Top N）/
+  `by_time`，每桶含调用量、weighted 消耗、weighted/calls 占比、单次
+  均值、最低消费命中率；各维度 weighted 合计与 totals 对账一致
+  （by_user 受 Top N 截断时除外）。
+- 参数：`days` 1–90（默认 7）、`granularity=day|week`（UTC 日桶 / ISO
+  周桶，周一为桶首）、`top_users` 1–100（默认 20），可按 `user_id`/
+  `model`/`feature` 筛选；越界由 Query 校验拒绝（422）。
+- 功能维度用批2 `feature` 快照列，历史 NULL/空归 `legacy` 桶
+  （`feature=legacy` 可单独筛），不伪造；退款冲销/debt 等非 usage 行
+  不计入调用量。聚合走 SQL GROUP BY，复用
+  `ix_token_ledger_entry_created`/`ix_token_ledger_user_created` 并新增
+  复合索引 `ix_token_ledger_entry_model_created`/
+  `ix_token_ledger_entry_feature_created`（迁移幂等纯增量，回滚=回退
+  代码，索引保留无害；无新表无回填）。
+- 管理员页面 `GET /admin/usage`（静态壳无数据）：页面内填 Admin Key
+  后请求上述接口渲染四维表，密钥只存页面内存不落 storage。批2
+  `feature_usage` 观察接口保留不变。
+
+  | 编号 | 项 | 实现 | 状态 |
+  |------|----|------|------|
+  | P0-3 | 用量统计看板 | usage_stats 聚合 API + /admin/usage 页 | 真关闭（待审核合并） |
+  | 批3-模型 | 按模型聚合 | by_model + 复合索引 | 真关闭 |
+  | 批3-功能 | TokenLedger 功能维度 | by_feature，NULL→legacy | 真关闭 |
+  | 批3-用户 | 按用户聚合 | by_user Top N + distinct_users | 真关闭 |
+  | 批3-时间 | 时间桶日/周 | by_time UTC 日/ISO 周 | 真关闭 |
+
+- **批3 exit criteria**：
+  - [x] 管理员可按模型/功能/用户/时间筛选查看，统计数与账本对得上
+  - [x] 调用量/weighted/占比/时间桶（日/周）齐备，legacy 不伪造
+  - [x] 参数校验（days/粒度/Top N 上限）+ 管理员鉴权
+  - [x] 索引复用+复合索引迁移幂等，无新表无回填
+  - [x] 管理员页面挂载（静态壳+鉴权接口，密钥不落 storage）
+  - [x] 全量测试通过
+  - [ ] CI 以最新 head 绿
+  - [ ] 小江审核通过后由小光验收合并
+
 ## 镜像锁定、健康检查与运维
 
 ### 镜像 digest 锁定

@@ -1,0 +1,51 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>用量统计（批3）</title>
+<style>
+body{font-family:system-ui,sans-serif;margin:2rem;color:#1a1a1a}
+table{border-collapse:collapse;margin:.5rem 0 1.5rem}
+th,td{border:1px solid #ccc;padding:.3rem .6rem;text-align:right}
+th:first-child,td:first-child{text-align:left}
+label{margin-right:1rem} #err{color:#b00020}
+</style>
+</head>
+<body>
+<h1>用量统计</h1>
+<p>数据来自账本 usage 行（<code>GET /api/admin/usage_stats</code>，管理员鉴权）。
+密钥只存页面内存，不落 storage。</p>
+<label>Admin Key <input id="key" type="password" autocomplete="off"></label>
+<label>天数 <input id="days" type="number" min="1" max="90" value="7"></label>
+<label>粒度 <select id="gran"><option value="day">日</option><option value="week">周</option></select></label>
+<button id="load">查询</button>
+<p id="err"></p>
+<div id="out"></div>
+<script>
+const esc = s => String(s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+function table(title, key, rows) {
+  if (!rows.length) return `<h2>${title}</h2><p>无数据</p>`;
+  const body = rows.map(r => `<tr><td>${esc(r[key])}</td><td>${r.calls}</td>` +
+    `<td>${r.weighted_tokens}</td><td>${(r.weighted_share*100).toFixed(1)}%</td>` +
+    `<td>${r.avg_weighted_per_call}</td><td>${(r.min_charge_hit_rate*100).toFixed(1)}%</td></tr>`).join("");
+  return `<h2>${title}</h2><table><tr><th>${key}</th><th>调用量</th><th>weighted</th>` +
+    `<th>weighted占比</th><th>单次均值</th><th>最低消费命中率</th></tr>${body}</table>`;
+}
+document.getElementById("load").onclick = async () => {
+  const err = document.getElementById("err"), out = document.getElementById("out");
+  err.textContent = ""; out.innerHTML = "";
+  const days = Math.min(90, Math.max(1, parseInt(document.getElementById("days").value) || 7));
+  const gran = document.getElementById("gran").value;
+  const resp = await fetch(`/api/admin/usage_stats?days=${days}&granularity=${gran}`,
+    {headers: {"X-Admin-Key": document.getElementById("key").value}});
+  if (!resp.ok) { err.textContent = `请求失败：HTTP ${resp.status}`; return; }
+  const d = await resp.json();
+  out.innerHTML = `<p>近 ${d.days} 天（UTC）：调用 ${d.totals.calls}，weighted ` +
+    `${d.totals.weighted_tokens}，用户 ${d.totals.distinct_users}</p>` +
+    table("按模型", "model", d.by_model) + table("按功能", "feature", d.by_feature) +
+    table("按用户（Top）", "user_id", d.by_user) + table("按时间", "bucket", d.by_time);
+};
+</script>
+</body>
+</html>
