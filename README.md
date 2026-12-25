@@ -124,16 +124,16 @@
 - **迟到付款异常队列**：过期/`closed`/`failed` 订单收到成功回调不自动履约、不自动退款，写 `late_payment_cases` 队列并置 `late_payment_status=queued`、`paid_amount_fen`，回网关 success 停止重试；重复迟到回调幂等（队列唯一、计数递增）。管理员 `GET /api/admin/late_payments` 看队列（含 `age_seconds/overdue`，24 小时处置目标；无外部告警通道，靠巡检 `overdue` 字段与审计），`POST /api/admin/late_payments/{order_no}/resolve` 二选一：`fulfill` 按订单快照人工履约，或 `refund_mark` 登记渠道已退款（`refund_amount_fen/refund_trade_no`）；同动作重复处置幂等、改处置方式 409。
 - **trade_no 唯一**：`payment_orders.trade_no` partial unique index（空值不冲突，SQLite/PostgreSQL 通用）；迁移时历史重复流水号保留最早一单原值、其余追加 `#dup-<order_no>` 后缀不丢数据，空字符串归一为 NULL。
 - **建单幂等键**：`POST /api/pay/create` 支持 `Idempotency-Key` 头（`vip.js` 同 SKU 重试复用同一 key）；同用户同 key 同 SKU 返回原订单（pending 重新给支付链接、paid 返回回跳），同 key 不同 SKU 409 冲突并审计。key 保留至订单 paid/refunded，订单 closed/failed 时释放可复用。
-- **退款欠账 debt_tokens（审计 H-2）**：仅全额退款；应回收量超出余额的已消耗差额记入用户 `debt_tokens`（账本 `debt_accrual`、退款响应 `debt_tokens_increment/debt_tokens`、审计含 `debt_increment`）。后续一切发放（订单履约含迟到人工履约、管理员 `topup`/`set_tier` 的 `grant_tokens`）先抵扣 debt 再入余额，抵扣写账本 `debt_offset` 行（`grant = offset + net` 对账），响应/审计含 `debt_offset/net_grant`。管理员 `POST /api/admin/users/{user_id}/debt/waive` 可部分/全部豁免（账本 `debt_waive` + 审计）。`/api/vip/me|summary` 返回 `debt_tokens`，前端有欠账时展示。迁移幂等为 `user_quotas` 补 `debt_tokens` 列（server_default 0，历史用户 0）。
+- **退款欠账 debt_tokens（审计 H-2）**：仅全额退款；应回收量超出余额的已消耗差额记入用户 `debt_tokens`（账本 `debt_accrual`、退款响应 `debt_tokens_increment/debt_tokens`、审计含 `debt_increment`）。后续经已列路径的发放（订单履约含迟到人工履约、管理员 `topup`/`set_tier` 的 `grant_tokens`）先抵扣 debt 再入余额，抵扣写账本 `debt_offset` 行（`grant = offset + net` 对账），响应/审计含 `debt_offset/net_grant`。管理员 `POST /api/admin/users/{user_id}/debt/waive` 可部分/全部豁免（账本 `debt_waive` + 审计）。`/api/vip/me|summary` 返回 `debt_tokens`，前端有欠账时展示。迁移幂等为 `user_quotas` 补 `debt_tokens` 列（server_default 0，历史用户 0）。
 - **审计并入项（H1，编号明细以本段定义为准）**：
   - TTL 放宽 + L-17：`ORDER_TTL_MINUTES` 默认 30→120（可配置，`.env.example`/compose 同步）；前端待支付倒计时以服务端 `expire_at` 为准显示剩余时长，过期订单 resume/收银台明确提示「请重新下单」；迟到付款窗口口径不变（过期后成功回调入异常队列）。
-  - M-6 回调时间窗：`PAYMENT_CALLBACK_WINDOW_SECONDS`（默认 900）校验回调 `timestamp/notify_time/pay_time/time/ts` 字段偏差，超窗拒绝并审计 `pay.callback_rejected`（reason=callback_timestamp_out_of_window）；渠道未带时间字段时靠签名 + `trade_no` 唯一 + 已 paid 幂等防重放。
+  - M-6 回调时间窗：`PAYMENT_CALLBACK_WINDOW_SECONDS`（默认 900）校验回调 `timestamp/notify_time/pay_time/time/ts` 字段偏差，超窗拒绝并审计 `pay.callback_rejected`（reason=callback_timestamp_out_of_window）；渠道未带时间字段时本项不拦截（无时间可校验），仅靠签名 + `trade_no` 唯一 + 已 paid 幂等防重放，不宣称时间窗全覆盖。
   - M-7 订单号熵：`DT` + 14 位时间 + 16 位十六进制随机（64bit，`secrets`），不可预测/枚举。
-  - M-11 管理员审计全覆盖：`set_tier/topup/refund_order/late_payment_resolve/debt_waive` 写操作均审计（含 debt 抵扣/豁免量），与业务同事务提交。
-  - L-3 金额展示：分→元统一 `fen_to_yuan`（Decimal 两位小数），SKU/订单/对账/mock 收银台共用。
+  - M-11 管理员写审计（限下列已列操作）：`set_tier/topup/refund_order/late_payment_resolve/debt_waive` 写操作均审计（含 debt 抵扣/豁免量），与业务同事务提交。
+  - L-3 已退款订单回调：`refunded` 订单收到成功回调回 success 止网关重试（不重复发放），审计 `pay.callback_after_refund`。金额展示分→元统一 `fen_to_yuan` 为顺带一致性改进，不对应审计编号。
   - L-7 日志脱敏：审计 detail 落库前脱敏，`sign/hash/token/secret/key/password` 值全打码，`trade_no/refund_trade_no` 只留首尾。
   - L-12 配置报错可操作：启动守卫报错含变量名、当前值（非密钥）与修正方法；整数环境变量非法值给出 `.env` 修正指引而非裸 ValueError。
-  - M-4 死信挂卷：`DEDUCT_DEAD_LETTER_PATH` 默认 `/data/litellm/dt_deduct_dead_letter.jsonl`，compose 挂载 `${DATA_ROOT}/litellm:/data/litellm` 持久卷（备份随 DATA_ROOT 覆盖）；回调插件启动校验目录可写，不可写明确 error 告警（不静默丢）；死信重放工具留批H3。
+  - M-4 死信挂卷：`DEDUCT_DEAD_LETTER_PATH` 默认 `/data/litellm/dt_deduct_dead_letter.jsonl`，compose 挂载 `${DATA_ROOT}/litellm:/data/litellm` 持久卷（备份随 DATA_ROOT 覆盖）；回调插件启动校验目录可写，不可写仅 error 告警、不阻断网关启动（告警未处置时死信仍可能丢失，须巡检日志）；死信重放工具留批H3。
 - **批H1 exit criteria**：
   - [x] resume 绑定 provider、迟到队列、trade_no 唯一、建单幂等键、legacy 正式处置
   - [x] TTL 默认 120 分钟 + 前端倒计时/过期提示一致（L-17）
@@ -224,6 +224,6 @@ pytest -q
 - `test_deploy_assets.py`：overlay `.pth`、`DATA_ROOT` 绑定、可配置端口、镜像 digest 锁定、healthcheck 与 `service_healthy` 依赖、依赖锁文件与备份脚本
 - `test_backup_hotfix.py`：backup.sh 真跑断言（归档含 billing.db、权限 600/700、WAL/SHM 不入档）、恢复演练（解归档 + integrity_check + 行数据）、billing 目录无 db 安全侧失败（C-1/L-14）
 - `test_asgi_payment.py`：支付接口经 ASGI 层（H-6 骨架 + H1 核心路径：建单幂等、mock 回调、迟到入队、resume 通道拒绝）、mock 一次性 HMAC token（无签名/过期/重放/订单金额不匹配拒绝）、公网可达+mock 启动守卫与 `.env.example` 默认安全侧（H-3）
-- `test_h1_audit_items.py`：TTL 120/L-17、H-2 debt 记账抵扣豁免与迁移、M-6 回调时间窗、M-7 订单号熵、L-3 金额格式、L-7 审计脱敏、L-12 配置报错、M-4 死信挂卷与可写校验
+- `test_h1_audit_items.py`：TTL 120/L-17、H-2 debt 记账抵扣豁免与迁移、M-6 回调时间窗、M-7 订单号熵、L-3 已退款回调止重试/缺金额流水号拒绝、金额格式、L-7 审计脱敏、L-12 配置报错、M-4 死信挂卷与可写校验
 
 CI：`.github/workflows/ci.yml` 在 push / PR 到 `main` 时使用 Python 3.12 安装依赖、执行编译检查、`pytest -q`，并真跑 `scripts/backup.sh` 断言归档含 `billing.db`、权限 600 与恢复完整性（L-14）。

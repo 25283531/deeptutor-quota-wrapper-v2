@@ -11,6 +11,7 @@ import time
 import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 from decimal import Decimal, InvalidOperation
 from html import escape as html_escape
 from pathlib import Path
@@ -650,7 +651,9 @@ def callback_timestamp_within_window(params: dict, now_ts: Optional[float] = Non
     """回调签名时间窗（审计 M-6）：参数带 timestamp 类字段时校验偏差
     不超过 PAYMENT_CALLBACK_WINDOW_SECONDS，超窗视为旧签名重放拒绝；
     渠道未携带时间字段时放行（签名+trade_no 唯一+paid 幂等防重放）。
-    时间字段支持 epoch 秒/毫秒与常见日期时间字符串（按 UTC 解析）。"""
+    时间字段支持 epoch 秒/毫秒与常见日期时间字符串；无时区字符串按
+    Asia/Shanghai 解析（国内渠道回调时间多为北京时间，按 UTC 解析会偏
+    8 小时导致超窗全量拒绝），带时区按其时区解析。"""
     raw = None
     for field in _CALLBACK_TS_FIELDS:
         if params.get(field) not in (None, ""):
@@ -663,13 +666,22 @@ def callback_timestamp_within_window(params: dict, now_ts: Optional[float] = Non
         value = float(raw)
         ts = value / 1000.0 if value > 1e11 else value
     except ValueError:
-        for fmt in ("%Y-%m-%d %H:%M:%S", "%Y/%m/%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S"):
-            try:
-                ts = datetime.strptime(raw[:19], fmt).replace(
-                    tzinfo=timezone.utc).timestamp()
-                break
-            except ValueError:
-                continue
+        # 带时区 ISO 字符串（如 2026-12-25T12:00:00+08:00）按其时区解析
+        try:
+            parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+            if parsed.tzinfo is not None:
+                ts = parsed.timestamp()
+        except ValueError:
+            ts = None
+        if ts is None:
+            for fmt in ("%Y-%m-%d %H:%M:%S", "%Y/%m/%d %H:%M:%S",
+                        "%Y-%m-%dT%H:%M:%S"):
+                try:
+                    ts = datetime.strptime(raw[:19], fmt).replace(
+                        tzinfo=ZoneInfo("Asia/Shanghai")).timestamp()
+                    break
+                except ValueError:
+                    continue
     if ts is None:
         return False
     current = time.time() if now_ts is None else now_ts
@@ -693,7 +705,7 @@ def handle_payment_callback(
     校验顺序：订单存在 → 通道与建单 provider 一致 → 商户号 → 金额与
     建单快照 amount_fen 一致 → trade_no 未绑定其他订单 → 状态分流
     （paid 幂等 / pending 未过期履约 / 过期·closed·failed 入迟到队列 /
-    refunded 拒绝）。每次到达的成功回调都递增 callback_count 并记
+    refunded 回 success 止重试，审计 L-3）。每次到达的成功回调都递增 callback_count 并记
     last_callback_at；拒绝与入队均审计。
     """
     now = datetime.now(timezone.utc)
@@ -741,6 +753,12 @@ def handle_payment_callback(
         if not str(expected_merchant_id).strip() or \
                 str(merchant_id or "").strip() != str(expected_merchant_id).strip():
             return reject("merchant_mismatch")
+    # 真实渠道回调必须带金额与流水号，缺失拒绝+审计（mock 本地通道
+    # 无金额字段，金额以订单快照为准，流水号由入口合成）
+    if provider != "mock" and (amount_value is None or str(amount_value).strip() == ""):
+        return reject("missing_amount")
+    if not trade_no:
+        return reject("missing_trade_no")
     paid_fen = None
     if amount_value is not None:
         paid_fen = _parse_amount_fen(amount_value)
@@ -768,7 +786,15 @@ def handle_payment_callback(
     if order.status == "paid":
         return True, "already_paid"
     if order.status == "refunded":
-        return reject("already_refunded")
+        # 审计 L-3：已退款订单收到成功回调回 success 止网关重试
+        # （回 fail 会无限重试），不重复发放，审计留痕
+        record_audit(db, None, actor=actor,
+                     action="pay.callback_after_refund",
+                     target=order_no,
+                     detail=f"provider={provider} trade_no={trade_no[:80]}",
+                     ip=ip)
+        db.commit()
+        return True, "already_refunded"
 
     expired = _order_is_expired(order, now)
     if order.status == "pending" and not expired:

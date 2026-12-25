@@ -183,7 +183,7 @@ DeepTutor 二次开发有两条路线：
    仍属 H3。热修合并后 H1 已 rebase/merge 到新 main 并并入审计项：
    TTL 放宽（默认 120 分钟）+ L-17 前端倒计时/过期提示、H-2 debt_tokens
    （记账/后续发放抵扣/管理员豁免审计）、M-6 回调时间窗、M-7 订单号
-   64bit 随机后缀、M-11 管理员写审计全覆盖、L-3 金额展示统一、
+   64bit 随机后缀、M-11 管理员写审计（已列操作）、L-3 已退款回调回 success 止重试、
    L-7 审计脱敏、L-12 配置报错可操作、M-4 死信落持久卷（重放留 H3）；
    支付核心路径经 ASGI 层测试；exit criteria 见 README。
 4. **批H2 身份/租约硬化**：canonical uid、exp 必填、callback 以签名头为准、

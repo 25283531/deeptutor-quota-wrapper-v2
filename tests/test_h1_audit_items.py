@@ -1,5 +1,5 @@
 """H1 并入审计项：TTL 放宽/L-17、H-2 debt_tokens、M-6 回调时间窗、
-M-7 订单号熵、M-11 管理员审计、L-3 金额展示、L-7 日志脱敏、
+M-7 订单号熵、M-11 管理员审计、L-3 已退款回调止重试、L-7 日志脱敏、
 L-12 配置报错可操作、M-4 死信挂卷。全部 mock/沙箱，无真实支付。"""
 
 import asyncio
@@ -179,6 +179,19 @@ def test_callback_timestamp_window(db_env):
         {"timestamp": str(now - cfg.PAYMENT_CALLBACK_WINDOW_SECONDS - 60)}) is False
     assert main.callback_timestamp_within_window({"timestamp": "garbage"}) is False
 
+    # 无时区字符串按 Asia/Shanghai 解析：当前北京时间在窗内，
+    # 8 小时前北京时间超窗拒绝（旧按 UTC 解析会把当前北京时间误拒）
+    from datetime import datetime, timedelta
+    from zoneinfo import ZoneInfo
+    bj = datetime.now(ZoneInfo("Asia/Shanghai"))
+    assert main.callback_timestamp_within_window(
+        {"timestamp": bj.strftime("%Y-%m-%d %H:%M:%S")}) is True
+    assert main.callback_timestamp_within_window(
+        {"timestamp": (bj - timedelta(hours=8)).strftime("%Y-%m-%d %H:%M:%S")}) is False
+    # 带 +08:00 时区按其时区解析
+    assert main.callback_timestamp_within_window(
+        {"timestamp": bj.strftime("%Y-%m-%dT%H:%M:%S+08:00")}) is True
+
     # 虎皮椒回调带旧 time（签名有效）→ 时间窗拒绝 + 审计
     session.add(PaymentOrder(
         order_no="M6-1", user_id="u-m6", sku_id="max_monthly", title="t",
@@ -261,3 +274,43 @@ def test_dead_letter_on_persistent_volume(monkeypatch, tmp_path):
     blocker = tmp_path / "blocker"
     blocker.write_text("x")
     assert module.ensure_dead_letter_writable(str(blocker / "dead.jsonl")) is False
+
+
+# ---------- L-3 已退款回调止重试 / 缺金额·流水号拒绝 ----------
+
+def _order(session, no, status="pending", provider="epay"):
+    session.add(PaymentOrder(
+        order_no=no, user_id="u-l3", sku_id="pro_monthly", title="t",
+        amount_fen=1990, provider=provider, status=status,
+        pricing_version="v1", grant_tokens=1_200_000,
+        snapshot_tier="pro", snapshot_tier_days=30,
+        late_payment_status="none", callback_count=0))
+    session.commit()
+
+
+def test_refunded_callback_acknowledges(db_env):
+    session = db_env.session
+    _order(session, "L3-1", status="refunded")
+    ok, outcome = main.handle_payment_callback(
+        session, "epay", "L3-1", trade_no="T-L3", amount_value="19.90")
+    assert ok is True and outcome == "already_refunded"  # success 止重试
+    log = session.query(AuditLog).filter_by(
+        action="pay.callback_after_refund", target="L3-1").first()
+    assert log is not None
+
+
+def test_callback_missing_amount_or_trade_no_rejected(db_env):
+    session = db_env.session
+    _order(session, "L3-2")
+    for kwargs, reason in [
+        ({"trade_no": "T1", "amount_value": None}, "missing_amount"),
+        ({"trade_no": "T1", "amount_value": ""}, "missing_amount"),
+        ({"trade_no": "", "amount_value": "19.90"}, "missing_trade_no"),
+    ]:
+        ok, outcome = main.handle_payment_callback(session, "epay", "L3-2", **kwargs)
+        assert ok is False and outcome == reason
+    logs = session.query(AuditLog).filter_by(
+        action="pay.callback_rejected", target="L3-2").all()
+    assert len(logs) == 3
+    order = session.query(PaymentOrder).filter_by(order_no="L3-2").first()
+    assert order.status == "pending"  # 未履约
