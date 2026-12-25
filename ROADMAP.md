@@ -185,8 +185,13 @@ DeepTutor 二次开发有两条路线：
    （记账/后续发放抵扣/管理员豁免审计）、M-6 回调时间窗、M-7 订单号
    64bit 随机后缀、M-11 管理员写审计（已列操作）、L-3 已退款回调回 success 止重试、
    L-7 审计脱敏、L-12 配置报错可操作、M-4 死信落持久卷（重放留 H3）；
-   支付核心路径经 ASGI 层测试；exit criteria 见 README。
+   支付核心路径经 ASGI 层测试；exit criteria 见 README。编号以审计分诊表
+   为准，README 为 PR 映射。仍 open、未关闭（不得记为已关闭）：`create_order`
+   异常透出、回调 body 大小上限、CSRF 防护，登记批H2 关闭、H3 复核；
+   M-4 仅挂卷真关闭、重放仍 open。
 4. **批H2 身份/租约硬化**：canonical uid、exp 必填、callback 以签名头为准、
+   H-5 管理口 IP 限制、H-6 ASGI 全量，以及 H1 仍 open 三项——`create_order`
+   异常透出改通用文案、回调 body 大小上限、CSRF 防护（token/Origin 校验），
    fail 策略全 fail-closed（billing 不可达拒绝新的额度消耗型模型调用，已开始流式
    可结束，非模型页面不受影响）、流式租约续期、服务端 lease_id、限速只信受信
    代理链。额度真预留延后期间以最低余额门槛+单请求最大输出+并发上限计算最坏

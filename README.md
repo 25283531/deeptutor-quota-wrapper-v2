@@ -12,7 +12,7 @@
    - 实时显示当前会员等级与剩余 Token，低余额红点提醒，点击一键跳转 `/vip` 充值页。
 3. **可插拔支付回调与幂等发卡 (`payment.py` + `PaymentOrder`)**：
    - 内置 `mock`（本地一键模拟支付）、`epay`（彩虹易支付）、`xunhu`（虎皮椒）三种模式。
-   - 订单履约采用幂等校验，同一订单多次回调绝不重复加额度；会员状态机按等级比较处理续费/升级/低等级购买（详见下方"商业模型与会员状态机"）。
+   - 订单履约采用幂等校验，已列回调路径（已 paid 重放、迟到队列唯一约束）下同一订单多次回调不重复加额度；并发履约的行锁/CAS 属批H3，未在此宣称；会员状态机按等级比较处理续费/升级/低等级购买（详见下方"商业模型与会员状态机"）。
 
 ## 快速联调与验证
 
@@ -20,7 +20,7 @@
 2. 启动服务：`docker compose up -d --build`
 3. 打开 DeepTutor 首页并登录原生账号，确认右下角出现黑色圆角悬浮球并显示当前等级与余额。
 4. 点击悬浮球进入 `/vip`，选择任意套餐点击“立即购买” → 在模拟收银台点击“模拟支付成功”，返回 `/vip` 即可看到余额与会员等级实时到账。
-5. 正式上线收款时，在 `.env` 将 `PAYMENT_PROVIDER` 改为 `epay` 或 `xunhu`（并关闭 `ALLOW_MOCK_PAYMENTS=false`），填入真实商户参数、公网 `PUBLIC_BASE_URL` 与域名 `SITE_ADDRESS`；此时 mock 收银台/回调接口一律返回 404，`/api/admin/*` 仅允许内网来源访问。
+5. 正式上线收款时，在 `.env` 将 `PAYMENT_PROVIDER` 改为 `epay` 或 `xunhu`（并关闭 `ALLOW_MOCK_PAYMENTS=false`），填入真实商户参数、公网 `PUBLIC_BASE_URL` 与域名 `SITE_ADDRESS`；此时 mock 收银台/回调接口按配置返回 404（以 `ALLOW_MOCK_PAYMENTS=false` 且 provider 非 mock 为前提）；`/api/admin/*` 的内网来源限制依赖 Caddy 部署配置与 `ADMIN_ALLOWED_CIDRS`，管理口 IP 限制的完整硬化（审计 H-5）归批H2，未在此宣称已全覆盖。
 
 ## 部署与数据目录说明
 
@@ -84,7 +84,7 @@
   - `/api/pay/create`、`/api/pay/resume`、`/api/pay/mock_checkout`：30 次/分钟/IP
   - `/api/admin/*`：60 次/分钟/IP；`/api/vip/*`：120 次/分钟/IP；`/vip` 与静态资源：180 次/分钟/IP
   - 超限响应带 `Retry-After`。
-- **审计日志**（`audit_logs` 表）：管理员 `set_tier` / `topup` / `refund_order` 与订单履约 `order.paid` 均记录操作者、动作、目标、摘要（不含密钥/Token 值）与来源 IP（优先 `X-Forwarded-For` 首地址）。
+- **审计日志**（`audit_logs` 表）：已列动作（管理员 `set_tier` / `topup` / `refund_order` / `late_payment_resolve` / `debt_waive` 与订单履约 `order.paid` 等，见批H1 M-11 清单）记录操作者、动作、目标、摘要（脱敏后落库，见 L-7）与来源 IP；来源 IP 取 `X-Forwarded-For` 首地址、尚未校验受信代理链（归批H2），不可单独作为身份依据；未列动作不宣称已审计。
 
 ### 订单闭环（超时 / 退款 / 对账）管理接口
 
@@ -125,7 +125,7 @@
 - **trade_no 唯一**：`payment_orders.trade_no` partial unique index（空值不冲突，SQLite/PostgreSQL 通用）；迁移时历史重复流水号保留最早一单原值、其余追加 `#dup-<order_no>` 后缀不丢数据，空字符串归一为 NULL。
 - **建单幂等键**：`POST /api/pay/create` 支持 `Idempotency-Key` 头（`vip.js` 同 SKU 重试复用同一 key）；同用户同 key 同 SKU 返回原订单（pending 重新给支付链接、paid 返回回跳），同 key 不同 SKU 409 冲突并审计。key 保留至订单 paid/refunded，订单 closed/failed 时释放可复用。
 - **退款欠账 debt_tokens（审计 H-2）**：仅全额退款；应回收量超出余额的已消耗差额记入用户 `debt_tokens`（账本 `debt_accrual`、退款响应 `debt_tokens_increment/debt_tokens`、审计含 `debt_increment`）。后续经已列路径的发放（订单履约含迟到人工履约、管理员 `topup`/`set_tier` 的 `grant_tokens`）先抵扣 debt 再入余额，抵扣写账本 `debt_offset` 行（`grant = offset + net` 对账），响应/审计含 `debt_offset/net_grant`。管理员 `POST /api/admin/users/{user_id}/debt/waive` 可部分/全部豁免（账本 `debt_waive` + 审计）。`/api/vip/me|summary` 返回 `debt_tokens`，前端有欠账时展示。迁移幂等为 `user_quotas` 补 `debt_tokens` 列（server_default 0，历史用户 0）。
-- **审计并入项（H1，编号明细以本段定义为准）**：
+- **审计并入项（H1，编号与定义以审计分诊表为准，本段仅为 PR 映射；如有冲突以分诊表为准）**：真关闭（本 PR 实现+测试）：TTL 放宽+L-17、H-2、M-4（挂卷部分，重放仍 open 留 H3）、M-6（带时间字段时）、M-7、M-11（已列操作）、L-3（refunded 回调 ack）、L-7（审计 detail 脱敏）、L-12。仍 open（未关闭、不得记为已关闭，见下「仍 open 登记」）：`create_order` 异常透出、回调 body 大小上限、CSRF 防护；另 H-5/H-6 全量归 H2、M-4 重放归 H3。
   - TTL 放宽 + L-17：`ORDER_TTL_MINUTES` 默认 30→120（可配置，`.env.example`/compose 同步）；前端待支付倒计时以服务端 `expire_at` 为准显示剩余时长，过期订单 resume/收银台明确提示「请重新下单」；迟到付款窗口口径不变（过期后成功回调入异常队列）。
   - M-6 回调时间窗：`PAYMENT_CALLBACK_WINDOW_SECONDS`（默认 900）校验回调 `timestamp/notify_time/pay_time/time/ts` 字段偏差，超窗拒绝并审计 `pay.callback_rejected`（reason=callback_timestamp_out_of_window）；渠道未带时间字段时本项不拦截（无时间可校验），仅靠签名 + `trade_no` 唯一 + 已 paid 幂等防重放，不宣称时间窗全覆盖。
   - M-7 订单号熵：`DT` + 14 位时间 + 16 位十六进制随机（64bit，`secrets`），不可预测/枚举。
@@ -134,7 +134,8 @@
   - L-7 日志脱敏：审计 detail 落库前脱敏，`sign/hash/token/secret/key/password` 值全打码，`trade_no/refund_trade_no` 只留首尾。
   - L-12 配置报错可操作：启动守卫报错含变量名、当前值（非密钥）与修正方法；整数环境变量非法值给出 `.env` 修正指引而非裸 ValueError。
   - M-4 死信挂卷：`DEDUCT_DEAD_LETTER_PATH` 默认 `/data/litellm/dt_deduct_dead_letter.jsonl`，compose 挂载 `${DATA_ROOT}/litellm:/data/litellm` 持久卷（备份随 DATA_ROOT 覆盖）；回调插件启动校验目录可写，不可写仅 error 告警、不阻断网关启动（告警未处置时死信仍可能丢失，须巡检日志）；死信重放工具留批H3。
-- **批H1 exit criteria**：
+- **仍 open 登记（审计分诊，未关闭）**：以下三项本 PR 未实现、不宣称关闭，登记批H2 关闭（H3 复核）：① `create_order` 异常透出——建单调网关失败时仍将异常原文放入 500 detail 返回前端（`billing-service/app/main.py` create_order），待改通用错误文案+服务端日志留痕；② 回调 body 大小上限——epay/xunhu/mock 回调入口直接解析 form，未设 body 字节上限，待加限流/413 拒绝与审计；③ CSRF 防护——cookie 鉴权的写接口（建单/resume 等）未加 CSRF token/Origin 校验，待随 H2 身份硬化一并落地。三项关闭前仅内部/沙箱验证、不扩大真实支付（与 H-5/H-6 全量同口径）。
+- **批H1 exit criteria**（下列打勾仅覆盖已列真关闭项；上列三项 open 不属 H1 关闭范围）：
   - [x] resume 绑定 provider、迟到队列、trade_no 唯一、建单幂等键、legacy 正式处置
   - [x] TTL 默认 120 分钟 + 前端倒计时/过期提示一致（L-17）
   - [x] debt_tokens 记账/抵扣/豁免 + 账本审计（H-2）
@@ -192,7 +193,7 @@
   - [x] 默认配置无法对外收 mock：`.env.example` 默认 `ALLOW_MOCK_PAYMENTS=false` + `SITE_ADDRESS=localhost`，公网可达+mock 启动拒绝
   - [x] mock 回调一次性 HMAC token（绑定订单+金额，无签名/重放拒绝）
   - [x] 支付接口 ASGI 层测试骨架先行（H-6，H2 扩全量）
-- 审计其余分诊备案（只登记，随对应批次关闭）：H-5 归批H2（管理口不对外暴露）；H-6 全量归批H2（本热修仅 ASGI 骨架）；M-4 死信挂卷已随批H1 落地（持久卷+启动可写校验），重放留批H3；其余 H1/H2/H3 并入项见 ROADMAP 定版顺序。
+- 审计其余分诊备案（只登记，随对应批次关闭）：H-5 归批H2（管理口不对外暴露）；H-6 全量归批H2（本热修仅 ASGI 骨架）；M-4 死信挂卷已随批H1 落地（持久卷+启动可写校验），重放留批H3；`create_order` 异常透出、回调 body 大小上限、CSRF 防护三项仍 open，登记批H2（见「支付硬化（批H1）」仍 open 登记）；其余 H1/H2/H3 并入项见 ROADMAP 定版顺序。
 - 密钥轮换：更新 `.env` 中对应密钥后重建 `billing-service` / `deeptutor` / `litellm`；`DEEPTUTOR_JWT_SECRET` 必须始终与 DeepTutor 原生签发密钥一致。
 
 ## 自动化测试与 CI
