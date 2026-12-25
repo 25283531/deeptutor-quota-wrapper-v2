@@ -123,8 +123,27 @@ DEEPTUTOR_JWT_ALG = os.getenv("DEEPTUTOR_JWT_ALG", "HS256").strip().upper()
 IDENTITY_TOKEN_TTL_SECONDS = int(os.getenv("IDENTITY_TOKEN_TTL", "60") or "60")
 # 并发槽位租约有效期（秒），超长流式请求可在到期前调用 /internal/refresh_slot 续期
 LEASE_TTL_SECONDS = int(os.getenv("LEASE_TTL_SECONDS", "300") or "300")
-# 待支付订单有效期（分钟），超时自动关闭，关闭后不可再支付/回调失败
-ORDER_TTL_MINUTES = int(os.getenv("ORDER_TTL_MINUTES", "30") or "30")
+def _env_int(name: str, default: int) -> int:
+    """整数环境变量解析（审计 L-12）：非法值给出可操作报错，不抛裸 ValueError。"""
+    raw = (os.getenv(name, "") or "").strip()
+    if not raw:
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        raise RuntimeError(
+            f"启动配置校验失败:\n - {name}={raw!r} 不是整数，请在 .env 中改为整数"
+            f"（如 {name}={default}）后重启"
+        )
+
+
+# 待支付订单有效期（分钟，审计 TTL 放宽：默认 30→120），超时自动关闭，
+# 关闭后不可续付；关闭后到达的成功回调进迟到付款异常队列人工处置
+ORDER_TTL_MINUTES = _env_int("ORDER_TTL_MINUTES", 120)
+# 支付回调签名时间窗（审计 M-6，秒）：回调携带 timestamp 类字段时校验其
+# 与服务端时间偏差，超窗拒绝防旧签名重放；渠道未携带时间字段时不拦截
+# （靠签名+trade_no 唯一+已 paid 幂等防重放）
+PAYMENT_CALLBACK_WINDOW_SECONDS = _env_int("PAYMENT_CALLBACK_WINDOW_SECONDS", 900)
 # 应用层速率限制开关（默认开启；单进程内存限速，多副本部署请改用网关/WAF 限速）
 RATE_LIMIT_ENABLED = os.getenv("RATE_LIMIT_ENABLED", "true").strip().lower() == "true"
 
@@ -264,11 +283,11 @@ def validate_runtime_config() -> None:
     for name, value in secrets_to_check.items():
         val = (value or "").strip()
         if not val:
-            errors.append(f"{name} 未配置")
+            errors.append(f"{name} 未配置：请在 .env 中设置（可用 openssl rand -hex 32 生成）后重启")
         elif is_placeholder_value(val):
-            errors.append(f"{name} 仍为占位/示例值")
+            errors.append(f"{name} 仍为占位/示例值：请替换为真实强随机值（openssl rand -hex 32）后重启")
         elif len(val) < MIN_SECRET_LENGTH:
-            errors.append(f"{name} 长度不足 {MIN_SECRET_LENGTH} 个字符")
+            errors.append(f"{name} 长度不足 {MIN_SECRET_LENGTH} 个字符（当前 {len(val)}）：请换更长的强随机值后重启")
 
     epay_url = (EPAY_API_URL or "").strip()
     if not epay_url:
@@ -296,10 +315,15 @@ def validate_runtime_config() -> None:
         if PAYMENT_PROVIDER == "epay" and not EPAY_PID:
             errors.append("epay 支付需要配置 EPAY_PID")
 
+    if not (60 <= PAYMENT_CALLBACK_WINDOW_SECONDS <= 86400):
+        errors.append(
+            f"PAYMENT_CALLBACK_WINDOW_SECONDS={PAYMENT_CALLBACK_WINDOW_SECONDS} "
+            "必须在 60~86400 秒之间：请在 .env 中修正（如 900）后重启"
+        )
     if LEASE_TTL_SECONDS < 30:
         errors.append("LEASE_TTL_SECONDS 必须不少于 30 秒")
     if not (1 <= ORDER_TTL_MINUTES <= 1440):
-        errors.append("ORDER_TTL_MINUTES 必须在 1~1440 分钟之间")
+        errors.append(f"ORDER_TTL_MINUTES={ORDER_TTL_MINUTES} 必须在 1~1440 分钟之间：请在 .env 中修正（如 120）后重启")
 
     errors.extend(validate_catalog())
 

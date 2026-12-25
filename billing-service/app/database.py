@@ -52,6 +52,9 @@ class UserQuota(Base):
     user_id = Column(String(128), primary_key=True, index=True)
     tier = Column(String(32), default="free", nullable=False)
     token_balance = Column(Integer, default=50_000, nullable=False)
+    # H-2 退款欠账：全额退款时已消耗、无法从余额回收的部分记 debt_tokens，
+    # 后续发放（履约/管理员发放）先抵扣 debt 再入余额；管理员可豁免（审计）
+    debt_tokens = Column(Integer, default=0, server_default="0", nullable=False)
     total_used_tokens = Column(Integer, default=0, nullable=False)
     tier_expires_at = Column(DateTime(timezone=True), nullable=True)
     created_at = Column(DateTime(timezone=True), default=utcnow, nullable=False)
@@ -76,7 +79,7 @@ class TokenLedger(Base):
     # 批1 快照：扣费时价格版本与模型倍率；历史行迁移后 pricing_version='legacy'、倍率 NULL（不伪造）
     pricing_version = Column(String(32), nullable=True, index=True)
     multiplier = Column(Float, nullable=True)
-    # usage | refund_reversal
+    # usage | refund_reversal | debt_accrual | debt_offset | debt_waive
     entry_type = Column(String(32), default="usage", nullable=True)
     order_no = Column(String(64), nullable=True, index=True)
     created_at = Column(DateTime(timezone=True), default=utcnow, nullable=False)
@@ -218,8 +221,13 @@ _MIGRATION_COLUMNS = {
         "idempotency_key",
     ),
     "token_ledgers": ("pricing_version", "multiplier", "entry_type", "order_no"),
+    "user_quotas": ("debt_tokens",),
 }
-_MODELS_BY_TABLE = {"payment_orders": PaymentOrder, "token_ledgers": TokenLedger}
+_MODELS_BY_TABLE = {
+    "payment_orders": PaymentOrder,
+    "token_ledgers": TokenLedger,
+    "user_quotas": UserQuota,
+}
 
 
 def migrate_db(bind_engine=None):
@@ -257,6 +265,10 @@ def migrate_db(bind_engine=None):
             ))
             conn.execute(text(
                 "UPDATE payment_orders SET callback_count=0 WHERE callback_count IS NULL"
+            ))
+        if "user_quotas" in tables:
+            conn.execute(text(
+                "UPDATE user_quotas SET debt_tokens=0 WHERE debt_tokens IS NULL"
             ))
         if "token_ledgers" in tables:
             conn.execute(text(

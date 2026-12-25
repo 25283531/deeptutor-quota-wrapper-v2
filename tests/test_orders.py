@@ -68,7 +68,7 @@ def test_create_order_sets_expire_at_and_returns_it(db_env):
     order = session.query(PaymentOrder).filter_by(order_no=out["order_no"]).first()
     assert order.status == "pending" and order.expire_at is not None
     delta = order.expire_at - datetime.now(timezone.utc).replace(tzinfo=None)
-    assert timedelta(minutes=25) < delta < timedelta(minutes=35)
+    assert timedelta(minutes=115) < delta < timedelta(minutes=125)  # TTL 默认 120 分钟
 
 
 def test_expired_order_is_closed_and_cannot_be_paid(db_env, monkeypatch):
@@ -98,9 +98,14 @@ def test_expired_order_is_closed_and_cannot_be_paid(db_env, monkeypatch):
     assert exc.value.status_code == 400
 
     # H1：过期订单收到成功回调不自动履约，进迟到付款异常队列人工处置
+    # （mock 回调须带一次性 HMAC token，审计 H-3）
+    from app import payment as _payment
+
     resp = asyncio.run(
         main.mock_notify(
-            make_request(path="/api/pay/notify/mock", method="POST", form={"order_no": "O-EXP"}),
+            make_request(path="/api/pay/notify/mock", method="POST",
+                         form={"order_no": "O-EXP",
+                               "token": _payment.make_mock_token("O-EXP", 1990)}),
             db=session,
         )
     )
@@ -311,7 +316,7 @@ def test_admin_topup_and_set_tier_write_audit_with_ip(db_env):
     logs = main.admin_audit(db=session)["logs"]
     assert any(l["action"] == "admin.topup" and l["target"] == "u-audit" and l["ip"] == "203.0.113.20" for l in logs)
     filtered = main.admin_audit(action="admin.topup", limit=1, db=session)["logs"]
-    assert len(filtered) == 1 and filtered[0]["detail"] == "tokens=1234"
+    assert len(filtered) == 1 and filtered[0]["detail"].startswith("tokens=1234")
     # 审计详情不得包含密钥
     assert "SECRET" not in str(logs) and "ADMIN_API_KEY" not in str(logs)
 

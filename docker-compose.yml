@@ -89,7 +89,8 @@ services:
       - DEEPTUTOR_JWT_ALG=${DEEPTUTOR_JWT_ALG:-HS256}
       - IDENTITY_TOKEN_TTL=${IDENTITY_TOKEN_TTL:-60}
       - LEASE_TTL_SECONDS=${LEASE_TTL_SECONDS:-300}
-      - ORDER_TTL_MINUTES=${ORDER_TTL_MINUTES:-30}
+      - ORDER_TTL_MINUTES=${ORDER_TTL_MINUTES:-120}
+      - PAYMENT_CALLBACK_WINDOW_SECONDS=${PAYMENT_CALLBACK_WINDOW_SECONDS:-900}
       - RATE_LIMIT_ENABLED=${RATE_LIMIT_ENABLED:-true}
       - ADMIN_API_KEY=${ADMIN_API_KEY:?ADMIN_API_KEY required}
       - ADMIN_ALLOWED_CIDRS=${ADMIN_ALLOWED_CIDRS:-}
@@ -134,10 +135,12 @@ services:
       - UPSTREAM_OPENAI_API_KEY=${UPSTREAM_OPENAI_API_KEY:?UPSTREAM_OPENAI_API_KEY required}
       - DEDUCT_MAX_RETRIES=${DEDUCT_MAX_RETRIES:-5}
       - DEDUCT_RETRY_BASE_SECONDS=${DEDUCT_RETRY_BASE_SECONDS:-1.0}
-      - DEDUCT_DEAD_LETTER_PATH=${DEDUCT_DEAD_LETTER_PATH:-/tmp/dt_deduct_dead_letter.jsonl}
+      - DEDUCT_DEAD_LETTER_PATH=${DEDUCT_DEAD_LETTER_PATH:-/data/litellm/dt_deduct_dead_letter.jsonl}
     volumes:
       - ./litellm/config.yaml:/app/config.yaml:ro
       - ./litellm/quota_callback.py:/app/quota_callback.py:ro
+      # 审计 M-4：扣费死信持久卷（重放留批H3），备份随 DATA_ROOT 一并覆盖
+      - ${DATA_ROOT:-./data}/litellm:/data/litellm
     healthcheck:
       test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:4000/health/liveliness', timeout=3)"]
       interval: 15s

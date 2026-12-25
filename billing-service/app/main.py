@@ -5,6 +5,9 @@
 import csv
 import hmac
 import io
+import re
+import secrets
+import time
 import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
@@ -39,6 +42,7 @@ from .config import (
     EPAY_PID,
     INTERNAL_API_SECRET,
     ORDER_TTL_MINUTES,
+    PAYMENT_CALLBACK_WINDOW_SECONDS,
     PAYMENT_PROVIDER,
     PRODUCT_SKUS,
     RATE_LIMIT_ENABLED,
@@ -130,6 +134,33 @@ def _iso_utc(value: Optional[datetime]) -> Optional[str]:
     return utc_value.isoformat() if utc_value else None
 
 
+def fen_to_yuan(amount_fen) -> str:
+    """分→元展示统一口径（审计 L-3）：Decimal 精确两位小数，全站共用。"""
+    return f"{(Decimal(int(amount_fen or 0)) / Decimal(100)):.2f}"
+
+
+def _mask_value(value) -> str:
+    """日志/审计脱敏（审计 L-7）：trade_no 等标识只保留首尾，中间打码。"""
+    text = str(value or "")
+    if len(text) <= 6:
+        return "***" if text else ""
+    return f"{text[:3]}***{text[-3:]}"
+
+
+_SENSITIVE_DETAIL_RE = re.compile(
+    r"\b(sign|hash|token|secret|key|password)=([^\s&]+)", re.IGNORECASE
+)
+_TRADE_NO_DETAIL_RE = re.compile(r"\b(trade_no|refund_trade_no|bound|observed)=([^\s&]+)")
+
+
+def _redact_detail(detail: str) -> str:
+    """审计 detail 落库前脱敏（L-7）：签名/密钥类值全打码，流水号只留首尾。"""
+    text = _SENSITIVE_DETAIL_RE.sub(lambda m: f"{m.group(1)}=***", detail or "")
+    return _TRADE_NO_DETAIL_RE.sub(
+        lambda m: f"{m.group(1)}={_mask_value(m.group(2))}", text
+    )
+
+
 def _client_ip(request: Request) -> str:
     return client_ip_from_headers(
         {k.lower(): v for k, v in request.headers.items()},
@@ -153,7 +184,7 @@ def record_audit(
             actor=(actor or "unknown")[:64],
             action=(action or "unknown")[:64],
             target=(target or "")[:128] or None,
-            detail=(detail or "")[:1000] or None,
+            detail=_redact_detail(detail or "")[:1000] or None,
             ip=(resolved_ip or "")[:64] or None,
         )
     )
@@ -239,7 +270,7 @@ def serialize_order(order: PaymentOrder) -> dict:
         "sku_id": order.sku_id,
         "title": order.title,
         "amount_fen": order.amount_fen,
-        "amount_yuan": f"{order.amount_fen / 100:.2f}",
+        "amount_yuan": fen_to_yuan(order.amount_fen),
         "provider": order.provider,
         "status": order.status,
         "status_label": ORDER_STATUS_LABELS.get(order.status, order.status),
@@ -418,6 +449,48 @@ def get_or_create_user(db: Session, user_id: str) -> UserQuota:
     return user
 
 
+def apply_grant_with_debt_offset(
+    db: Session, user: UserQuota, grant_tokens: int,
+    order_no: Optional[str] = None, source: str = "grant",
+) -> tuple:
+    """发放额度先抵扣 debt_tokens 再入余额（审计 H-2）。
+
+    返回 (debt_offset, net_grant)。抵扣写账本 debt_offset 行
+    （weighted_tokens 为负的抵扣量，与余额实际入账 net 对账：
+    grant = offset + net）；不提交事务，由调用方统一 commit。
+    """
+    grant = max(0, int(grant_tokens or 0))
+    db.refresh(user)
+    debt_before = max(0, int(user.debt_tokens or 0))
+    offset = min(debt_before, grant)
+    net = grant - offset
+    db.execute(
+        update(UserQuota)
+        .where(UserQuota.user_id == user.user_id)
+        .values(
+            token_balance=case(
+                (UserQuota.token_balance >= 0, UserQuota.token_balance + net),
+                else_=net,
+            ),
+            debt_tokens=case(
+                (UserQuota.debt_tokens >= offset, UserQuota.debt_tokens - offset),
+                else_=0,
+            ),
+        )
+        .execution_options(synchronize_session=False)
+    )
+    if offset > 0:
+        db.add(TokenLedger(
+            user_id=user.user_id, model="debt_offset",
+            prompt_tokens=0, completion_tokens=0,
+            total_tokens=-offset, weighted_tokens=-offset,
+            request_id=f"debt-offset:{source}:{order_no or uuid.uuid4().hex[:12]}",
+            pricing_version=None, multiplier=None,
+            entry_type="debt_offset", order_no=order_no,
+        ))
+    return offset, net
+
+
 def fulfill_order_idempotent(
     db: Session,
     order_no: str,
@@ -499,17 +572,9 @@ def fulfill_order_idempotent(
         return bool(current and current.status == "paid")
 
     try:
-        # 1. 原子叠加 Token 额度（不依赖进程内读改写）
-        db.execute(
-            update(UserQuota)
-            .where(UserQuota.user_id == user.user_id)
-            .values(
-                token_balance=case(
-                    (UserQuota.token_balance >= 0, UserQuota.token_balance + grant_tokens),
-                    else_=grant_tokens,
-                )
-            )
-            .execution_options(synchronize_session=False)
+        # 1. 发放先抵扣退款欠账 debt_tokens，剩余入余额（H-2）
+        debt_offset, net_grant = apply_grant_with_debt_offset(
+            db, user, grant_tokens, order_no=order_no, source="fulfill"
         )
 
         # 2. 权益账本：写发放事件后按事件重放重算等级
@@ -544,7 +609,9 @@ def fulfill_order_idempotent(
             target=order_no,
             detail=(
                 f"user={order.user_id} sku={order.sku_id} "
-                f"amount_fen={order.amount_fen} trade_no={(trade_no or '')[:80]}"
+                f"amount_fen={order.amount_fen} grant_tokens={grant_tokens} "
+                f"debt_offset={debt_offset} net_grant={net_grant} "
+                f"trade_no={trade_no or ''}"
             ),
             ip=ip,
         )
@@ -574,6 +641,39 @@ def _parse_amount_fen(amount_value) -> Optional[int]:
     if fen != fen.to_integral_value():
         return None
     return int(fen)
+
+
+_CALLBACK_TS_FIELDS = ("timestamp", "notify_time", "pay_time", "time", "ts")
+
+
+def callback_timestamp_within_window(params: dict, now_ts: Optional[float] = None) -> bool:
+    """回调签名时间窗（审计 M-6）：参数带 timestamp 类字段时校验偏差
+    不超过 PAYMENT_CALLBACK_WINDOW_SECONDS，超窗视为旧签名重放拒绝；
+    渠道未携带时间字段时放行（签名+trade_no 唯一+paid 幂等防重放）。
+    时间字段支持 epoch 秒/毫秒与常见日期时间字符串（按 UTC 解析）。"""
+    raw = None
+    for field in _CALLBACK_TS_FIELDS:
+        if params.get(field) not in (None, ""):
+            raw = str(params[field]).strip()
+            break
+    if raw is None:
+        return True
+    ts = None
+    try:
+        value = float(raw)
+        ts = value / 1000.0 if value > 1e11 else value
+    except ValueError:
+        for fmt in ("%Y-%m-%d %H:%M:%S", "%Y/%m/%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S"):
+            try:
+                ts = datetime.strptime(raw[:19], fmt).replace(
+                    tzinfo=timezone.utc).timestamp()
+                break
+            except ValueError:
+                continue
+    if ts is None:
+        return False
+    current = time.time() if now_ts is None else now_ts
+    return abs(current - ts) <= PAYMENT_CALLBACK_WINDOW_SECONDS
 
 
 def handle_payment_callback(
@@ -810,6 +910,14 @@ class TopupRequest(BaseModel):
     tokens: int = Field(gt=0)
 
 
+class DebtWaiveRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    # amount_tokens 缺省/None = 豁免全部 debt；传值不得超过当前 debt
+    amount_tokens: Optional[int] = Field(default=None, gt=0)
+    reason: str = Field(default="", max_length=200)
+
+
 # -------------------- 内部接口 --------------------
 
 @app.post("/internal/check", dependencies=[Depends(verify_internal)])
@@ -987,12 +1095,13 @@ def vip_widget_js():
 def list_skus():
     return {
         "payment_provider": PAYMENT_PROVIDER,
+        "order_ttl_minutes": ORDER_TTL_MINUTES,
         "skus": [
             {
                 "sku_id": s.sku_id,
                 "title": s.title,
                 "description": s.description,
-                "price_yuan": f"{s.price_fen / 100:.2f}",
+                "price_yuan": fen_to_yuan(s.price_fen),
                 "grant_tokens": s.grant_tokens,
                 "unit_price_per_million_yuan": f"{price_per_million_yuan(s):.2f}",
                 "upgrade_tier": s.upgrade_tier,
@@ -1033,6 +1142,7 @@ def get_my_quota(request: Request, db: Session = Depends(get_db)):
         "tier_display": policy.display_name,
         "tier_status": describe_tier_status(user.tier, user.tier_expires_at),
         "token_balance": user.token_balance,
+        "debt_tokens": int(user.debt_tokens or 0),
         "total_used_tokens": user.total_used_tokens,
         "max_concurrency": policy.max_concurrency,
         "allowed_models": policy.allowed_models,
@@ -1053,7 +1163,7 @@ def get_my_quota(request: Request, db: Session = Depends(get_db)):
             {
                 "order_no": o.order_no,
                 "title": o.title,
-                "amount_yuan": f"{o.amount_fen / 100:.2f}",
+                "amount_yuan": fen_to_yuan(o.amount_fen),
                 "status": o.status,
                 "status_label": ORDER_STATUS_LABELS.get(o.status, o.status),
                 "created_at": _iso_utc(o.created_at),
@@ -1078,6 +1188,7 @@ def get_my_summary(request: Request, db: Session = Depends(get_db)):
         "tier_display": policy.display_name,
         "tier_status": describe_tier_status(user.tier, user.tier_expires_at),
         "token_balance": user.token_balance,
+        "debt_tokens": int(user.debt_tokens or 0),
         "total_used_tokens": user.total_used_tokens,
         "tier_expires_at": _iso_utc(user.tier_expires_at),
         "low_balance_threshold": LOW_BALANCE_THRESHOLD,
@@ -1151,7 +1262,8 @@ async def create_order(req: CreateOrderRequest, request: Request, db: Session = 
 
     now = datetime.now(timezone.utc)
     pricing = ensure_pricing_version(db, now)
-    order_no = f"DT{now.strftime('%Y%m%d%H%M%S')}{uuid.uuid4().hex[:8].upper()}"
+    # 订单号不可预测（审计 M-7）：时间前缀 + 64bit 随机后缀（secrets）
+    order_no = f"DT{now.strftime('%Y%m%d%H%M%S')}{secrets.token_hex(8).upper()}"
     order = PaymentOrder(
         order_no=order_no,
         user_id=resolved_uid,
@@ -1218,7 +1330,9 @@ async def resume_order(req: ResumeOrderRequest, request: Request, db: Session = 
         raise HTTPException(status_code=400, detail="订单已过期并关闭，请重新下单")
     if order.status != "pending":
         label = ORDER_STATUS_LABELS.get(order.status, order.status)
-        raise HTTPException(status_code=400, detail=f"订单状态为「{label}」，无法继续支付")
+        hint = "，请重新下单" if order.status in ("closed", "failed") else ""
+        raise HTTPException(
+            status_code=400, detail=f"订单状态为「{label}」，无法继续支付{hint}")
     # H1：resume 通道必须与建单 provider 一致；配置已切换通道则拒绝并审计，
     # 不得用新通道生成链接（回调会因 provider 不一致被拒，钱货两空风险）
     if order.provider != PAYMENT_PROVIDER:
@@ -1292,7 +1406,7 @@ def mock_checkout_page(order_no: str, token: str = "", db: Session = Depends(get
   <dt>商品</dt><dd>{safe_title}</dd>
   <dt>有效期至</dt><dd>{html_escape(expire_text)}</dd>
 </dl>
-<div class="price">¥{order.amount_fen/100:.2f}</div>
+<div class="price">¥{fen_to_yuan(order.amount_fen)}</div>
 <form method="post" action="/api/pay/notify/mock">
   <input type="hidden" name="order_no" value="{safe_order_no}" />
   <input type="hidden" name="token" value="{safe_token}" />
@@ -1339,6 +1453,13 @@ async def epay_notify(request: Request, db: Session = Depends(get_db)):
 
     if not verify_epay_callback(params):
         return PlainTextResponse("fail", status_code=400)
+    if not callback_timestamp_within_window(params):
+        record_audit(db, request, actor="gateway:epay",
+                     action="pay.callback_rejected",
+                     target=str(params.get("out_trade_no", ""))[:128],
+                     detail="reason=callback_timestamp_out_of_window provider=epay")
+        db.commit()
+        return PlainTextResponse("fail", status_code=400)
     if params.get("trade_status") != "TRADE_SUCCESS":
         return PlainTextResponse("fail", status_code=400)
 
@@ -1362,6 +1483,13 @@ async def xunhu_notify(request: Request, db: Session = Depends(get_db)):
     params = {k: str(v) for k, v in form.items()}
 
     if not verify_xunhu_callback(params):
+        return PlainTextResponse("fail", status_code=400)
+    if not callback_timestamp_within_window(params):
+        record_audit(db, request, actor="gateway:xunhu",
+                     action="pay.callback_rejected",
+                     target=str(params.get("trade_order_id", ""))[:128],
+                     detail="reason=callback_timestamp_out_of_window provider=xunhu")
+        db.commit()
         return PlainTextResponse("fail", status_code=400)
     if params.get("status") != "OD":
         return PlainTextResponse("fail", status_code=400)
@@ -1415,21 +1543,20 @@ def admin_set_tier(req: SetTierRequest, request: Request, db: Session = Depends(
         now + timedelta(days=req.days) if req.tier != "free" else None
     )
     db.commit()
+    debt_offset = net_grant = 0
     if req.grant_tokens > 0:
-        db.execute(
-            update(UserQuota)
-            .where(UserQuota.user_id == user.user_id)
-            .values(token_balance=UserQuota.token_balance + req.grant_tokens)
-            .execution_options(synchronize_session=False)
+        # 管理员发放同样先抵扣 debt（H-2）
+        debt_offset, net_grant = apply_grant_with_debt_offset(
+            db, user, req.grant_tokens, source="admin_set_tier"
         )
-        db.commit()
     record_audit(
         db,
         request,
         actor="admin",
         action="admin.set_tier",
         target=req.user_id,
-        detail=f"tier={req.tier} days={req.days} grant_tokens={req.grant_tokens}",
+        detail=(f"tier={req.tier} days={req.days} grant_tokens={req.grant_tokens} "
+                f"debt_offset={debt_offset} net_grant={net_grant}"),
     )
     db.commit()
     db.refresh(user)
@@ -1439,6 +1566,9 @@ def admin_set_tier(req: SetTierRequest, request: Request, db: Session = Depends(
         "tier": user.tier,
         "tier_expires_at": ensure_utc(user.tier_expires_at).isoformat() if user.tier_expires_at else None,
         "granted_tokens": req.grant_tokens,
+        "debt_offset_tokens": debt_offset,
+        "net_granted_tokens": net_grant,
+        "debt_tokens": int(user.debt_tokens or 0),
         "token_balance": user.token_balance,
     }
 
@@ -1446,11 +1576,9 @@ def admin_set_tier(req: SetTierRequest, request: Request, db: Session = Depends(
 @app.post("/api/admin/topup", dependencies=[Depends(verify_admin)])
 def admin_topup(req: TopupRequest, request: Request, db: Session = Depends(get_db)):
     user = get_or_create_user(db, req.user_id)
-    db.execute(
-        update(UserQuota)
-        .where(UserQuota.user_id == user.user_id)
-        .values(token_balance=UserQuota.token_balance + req.tokens)
-        .execution_options(synchronize_session=False)
+    # 管理员发放先抵扣 debt（H-2）
+    debt_offset, net_grant = apply_grant_with_debt_offset(
+        db, user, req.tokens, source="admin_topup"
     )
     record_audit(
         db,
@@ -1458,11 +1586,60 @@ def admin_topup(req: TopupRequest, request: Request, db: Session = Depends(get_d
         actor="admin",
         action="admin.topup",
         target=req.user_id,
-        detail=f"tokens={req.tokens}",
+        detail=f"tokens={req.tokens} debt_offset={debt_offset} net_grant={net_grant}",
     )
     db.commit()
     db.refresh(user)
-    return {"ok": True, "user_id": user.user_id, "token_balance": user.token_balance}
+    return {"ok": True, "user_id": user.user_id, "token_balance": user.token_balance,
+            "debt_offset_tokens": debt_offset, "net_granted_tokens": net_grant,
+            "debt_tokens": int(user.debt_tokens or 0)}
+
+
+@app.post("/api/admin/users/{user_id}/debt/waive", dependencies=[Depends(verify_admin)])
+def admin_waive_debt(
+    user_id: str,
+    req: DebtWaiveRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    """管理员豁免退款欠账 debt_tokens（审计 H-2）：缺省豁免全部，
+    传 amount_tokens 部分豁免（不得超过当前 debt）；账本+审计留痕。"""
+    user = db.query(UserQuota).filter(UserQuota.user_id == user_id).first()
+    if not user:
+        raise HTTPException(status_code=404, detail="用户不存在")
+    debt_before = max(0, int(user.debt_tokens or 0))
+    waive = debt_before if req.amount_tokens is None else int(req.amount_tokens)
+    if waive > debt_before:
+        raise HTTPException(
+            status_code=400,
+            detail=f"豁免量 {waive} 超过当前 debt_tokens {debt_before}")
+    if waive > 0:
+        db.execute(
+            update(UserQuota)
+            .where(UserQuota.user_id == user_id)
+            .values(debt_tokens=case(
+                (UserQuota.debt_tokens >= waive, UserQuota.debt_tokens - waive),
+                else_=0,
+            ))
+            .execution_options(synchronize_session=False)
+        )
+        db.add(TokenLedger(
+            user_id=user_id, model="debt_waive",
+            prompt_tokens=0, completion_tokens=0,
+            total_tokens=-waive, weighted_tokens=-waive,
+            request_id=f"debt-waive:{user_id}:{uuid.uuid4().hex[:12]}",
+            pricing_version=None, multiplier=None, entry_type="debt_waive",
+        ))
+    record_audit(
+        db, request, actor="admin", action="admin.debt_waive", target=user_id,
+        detail=(f"waived_tokens={waive} debt_before={debt_before} "
+                f"reason={(req.reason or '')[:120]}"),
+    )
+    db.commit()
+    db.refresh(user)
+    return {"ok": True, "user_id": user_id, "waived_tokens": waive,
+            "debt_tokens": int(user.debt_tokens or 0),
+            "token_balance": int(user.token_balance or 0)}
 
 
 @app.get("/api/admin/orders", dependencies=[Depends(verify_admin)])
@@ -1505,7 +1682,7 @@ def admin_refund_order(
 ):
     """人工退款登记（仅全额退款，不支持部分退款）：仅已支付订单可退款；
     按订单快照回收 Token（下限 0），账本 reversal 行记实际回收量
-    min(回收前余额, 应回收量)，保证账本与余额变动对账一致；
+    min(回收前余额, 应回收量)，已消耗差额记 debt_tokens（H-2）；
     冲销该单 entitlement 事件并重算等级。"""
     order = db.query(PaymentOrder).filter(PaymentOrder.order_no == order_no).first()
     if not order:
@@ -1554,11 +1731,32 @@ def admin_refund_order(
     else:
         sku = PRODUCT_SKUS.get(order.sku_id)
         clawback = sku.grant_tokens if sku else 0
-    # 实际回收量：已消耗部分无法回收，账本只记实际从余额扣走的量，
-    # 否则 reversal 全额与余额实际变动对不上（差额不形成欠账）
+    # 实际回收量：已消耗部分无法从余额回收，账本 reversal 只记实际回收量；
+    # 差额记 debt_tokens 欠账（审计 H-2），后续发放先抵扣，管理员可豁免
     user = db.query(UserQuota).filter(UserQuota.user_id == order.user_id).first()
-    balance_before = int(user.token_balance) if user else 0
+    if user is None:
+        user = get_or_create_user(db, order.user_id)
+    balance_before = int(user.token_balance or 0)
     actual_clawback = min(balance_before, clawback) if clawback > 0 else 0
+    debt_increment = max(0, clawback - actual_clawback)
+    if debt_increment > 0:
+        db.execute(
+            update(UserQuota)
+            .where(UserQuota.user_id == order.user_id)
+            .values(debt_tokens=case(
+                (UserQuota.debt_tokens >= 0, UserQuota.debt_tokens + debt_increment),
+                else_=debt_increment,
+            ))
+            .execution_options(synchronize_session=False)
+        )
+        db.add(TokenLedger(
+            user_id=order.user_id, model="debt_accrual",
+            prompt_tokens=0, completion_tokens=0,
+            total_tokens=debt_increment, weighted_tokens=0,
+            request_id=f"debt-accrual:{order_no}",
+            pricing_version=order.pricing_version or LEGACY_VERSION,
+            multiplier=None, entry_type="debt_accrual", order_no=order_no,
+        ))
     if actual_clawback > 0:
         db.execute(
             update(UserQuota)
@@ -1649,6 +1847,7 @@ def admin_refund_order(
         detail=(
             f"user={order.user_id} sku={order.sku_id} amount_fen={order.amount_fen} "
             f"clawback_tokens={clawback} actual_clawback_tokens={actual_clawback} "
+            f"debt_increment={debt_increment} "
             f"legacy={int(legacy_refund)} "
             f"confirm_legacy={int(bool(req.confirm_legacy))} "
             f"manual_clawback={req.manual_clawback_tokens} "
@@ -1666,6 +1865,8 @@ def admin_refund_order(
         "refunded_at": _iso_utc(now),
         "clawback_tokens": clawback,
         "actual_clawback_tokens": actual_clawback,
+        "debt_tokens_increment": debt_increment,
+        "debt_tokens": int(fresh.debt_tokens or 0) if fresh else debt_increment,
         "legacy": legacy_refund,
         "legacy_warning": (
             "legacy 订单已按人工确认处置：回收量以 manual_clawback_tokens 为准"
@@ -1840,11 +2041,11 @@ def _reconcile_summary(db: Session, start: datetime, end: datetime) -> dict:
         "by_status": by_status,
         "by_provider": by_provider,
         "paid_amount_fen": paid_total,
-        "paid_amount_yuan": f"{paid_total / 100:.2f}",
+        "paid_amount_yuan": fen_to_yuan(paid_total),
         "refunded_amount_fen": refund_total,
-        "refunded_amount_yuan": f"{refund_total / 100:.2f}",
+        "refunded_amount_yuan": fen_to_yuan(refund_total),
         "net_amount_fen": paid_total - refund_total,
-        "net_amount_yuan": f"{(paid_total - refund_total) / 100:.2f}",
+        "net_amount_yuan": fen_to_yuan(paid_total - refund_total),
     }
 
 
