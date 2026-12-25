@@ -206,10 +206,18 @@ DeepTutor 二次开发有两条路线：
    显式填 Caddy 网段）、租约续期最大时长/次数封顶+间隔<TTL 启动校验、
    nonce 过期覆盖未来时间戳。仍 open：M-4 死信重放（H3）、nonce 多副本共享
    存储（H3）、iss/aud 实际值待原生签发确认后配置。
-5. **批H3 并发与审计事务**：履约行锁/CAS、管理员写单事务审计同事务、密钥按
-   provider 最小注入。main.py 渐进拆分：新逻辑不堆进 main.py，纯搬移与行为
-   变更分开提交。次要待办（批1 登记）：读路径 recompute 并发写竞争、queued
-   事件直接 expired 的状态/留痕口径、退首单到期提前的用户文案；legacy 退款已由 H1 正式处置关闭自动放行风险；Postgres 生产并发语义 H3 前补齐。
+5. **批H3 并发与审计事务（已实施，待审核合并）**：履约行锁/CAS、管理员写
+   单事务审计同事务；新逻辑独立模块 `app/h3_ops.py`（main.py 渐进拆分口径）。
+   落地：读路径 recompute 并发、queued 直接 expired 留痕、退首单到期提前
+   用户可见文案、debt 并发 CAS、迟到二次 trade_no 拒绝审计、M-3 同步阻塞
+   移出事件循环、M-4 死信重放/终释放、M-5 Caddy 安全头/HTTPS 部署核对
+   （未部署）、M-8 PG 索引+embedded PG 并发、M-9 过期可见、M-10 结构化
+   日志/metrics、L-6/9/10/13/14余/15/16 关闭（L-11 登记 open）、nonce DB
+   共享存储、iss/aud 占位核对步骤（实际值待原生确认）、canonical 存量
+   核对工具、同 lease_id 重复 acquire 幂等不重置 meta。映射表与 exit
+   criteria 见 README「并发与审计事务（批H3）」。密钥按 provider 最小注入
+   登记：compose 各服务仅注入所需密钥（billing 持支付密钥、litellm 持
+   upstream/master、deeptutor 持 JWT/LLM），H3 复核无新增跨服务密钥扩散。
 6. **批2 功能倍率**（P0-2）：先全 1.0，最低消费仅 research/question 小额，
    观察一周再调。**批3 统计**（P0-3）。批4 模型分配、额度真预留、main 全面
    拆分、P1 机构功能延后；P1 只读验证尖峰可并行不阻塞主线。

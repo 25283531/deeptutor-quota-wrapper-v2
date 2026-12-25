@@ -2,6 +2,7 @@
 独立会员分级、悬浮球接口与支付回调服务 (Billing Service v2)
 """
 
+import asyncio
 import csv
 import hashlib
 import hmac
@@ -63,6 +64,7 @@ from .config import (
 from .database import (
     AuditLog,
     EntitlementEvent,
+    InternalNonce,
     LatePaymentCase,
     PaymentOrder,
     SessionLocal,
@@ -92,6 +94,9 @@ from .payment import (
     verify_xunhu_callback,
 )
 from .pricing import LEGACY_VERSION, ensure_pricing_version
+from .h3_ops import (audit_stored_uids, dead_letter_key, inc_metric,
+                     load_dead_letter_state, pending_dead_letters,
+                     render_metrics, save_dead_letter_state, structured_log)
 from .quota_engine import quota_engine
 from .rate_limit import client_ip_from_headers, rate_limiter
 
@@ -233,6 +238,11 @@ async def http_guard(request: Request, call_next):
                 )
             return apply_security_headers(response, path, request.url.scheme)
     response = await call_next(request)
+    inc_metric("http_requests_total")
+    if response.status_code >= 500:
+        inc_metric("http_5xx_total")
+    structured_log("http", method=request.method, path=path,
+                   status=response.status_code)
     return apply_security_headers(
         response,
         path,
@@ -372,6 +382,20 @@ def verify_admin(request: Request, x_admin_key: Optional[str] = Header(default=N
         raise HTTPException(status_code=403, detail="Admin source not allowed")
 
 
+@app.get("/metrics", dependencies=[Depends(verify_admin)])
+def metrics_endpoint(db: Session = Depends(get_db)):
+    """M-10 metrics（管理员鉴权）：进程计数 + 现查 gauge。"""
+    gauges = {
+        "late_payments_queued": db.query(LatePaymentCase)
+        .filter(LatePaymentCase.status == "queued").count(),
+        "orders_pending": db.query(PaymentOrder)
+        .filter(PaymentOrder.status == "pending").count(),
+    }
+    return PlainTextResponse(render_metrics(gauges),
+                             media_type="text/plain; version=0.0.4")
+
+
+
 # ---- 内部接口防重放（批H2）：时间戳+nonce+HMAC 签名（绑定方法/路径/body）----
 _internal_nonces: dict = {}
 _internal_nonces_lock = threading.Lock()
@@ -381,6 +405,33 @@ def internal_request_signature(secret: str, method: str, path: str,
                                body: bytes, ts: str, nonce: str) -> str:
     msg = f"{ts}.{nonce}.{method.upper()}.{path}.".encode("ascii") + hashlib.sha256(body or b"").hexdigest().encode("ascii")
     return hmac.new(secret.encode("utf-8"), msg, hashlib.sha256).hexdigest()
+
+
+def _nonce_seen_db(nonce: str, now: float, ts: float = None) -> bool:
+    """批H3 nonce 多副本共享存储：DB 唯一约束为权威（多 worker/副本共用），
+    内存缓存仅同进程快速拒绝；DB 不可用时降级内存并登记（单进程口径）。"""
+    if _nonce_seen(nonce, now, ts=ts):
+        return True
+    window = max(30, int(cfg.INTERNAL_REPLAY_WINDOW_SECONDS))
+    base = max(now, float(ts)) if ts is not None else now
+    expires = datetime.fromtimestamp(base + window + 1, tz=timezone.utc)
+    try:
+        db = SessionLocal()
+        try:
+            db.execute(text("DELETE FROM internal_nonces WHERE expires_at <= :now"),
+                       {"now": datetime.fromtimestamp(now, tz=timezone.utc)})
+            db.add(InternalNonce(nonce=nonce, expires_at=expires))
+            db.commit()
+            return False
+        except IntegrityError:
+            db.rollback()
+            return True
+        finally:
+            db.close()
+    except Exception:
+        logger.warning("nonce shared store unavailable, degraded to in-process cache")
+        inc_metric("nonce_store_degraded_total")
+        return False
 
 
 def _nonce_seen(nonce: str, now: float, ts: float = None) -> bool:
@@ -402,8 +453,8 @@ def _nonce_seen(nonce: str, now: float, ts: float = None) -> bool:
 
 async def verify_internal_request(request: Request):
     """内部接口依赖：密钥 + 防重放签名。旧的仅密钥调用一律拒绝
-    （fail-closed）；nonce 单进程缓存（单 worker 部署口径，多副本
-    需共享存储，登记 H3）。"""
+    （fail-closed）；nonce DB 共享存储（批H3，多副本共用唯一约束；
+    DB 不可用降级单进程内存并告警登记）。"""
     verify_internal(request.headers.get("x-internal-secret"))
     ts = (request.headers.get("x-dt-timestamp") or "").strip()
     nonce = (request.headers.get("x-dt-nonce") or "").strip()
@@ -420,7 +471,7 @@ async def verify_internal_request(request: Request):
         INTERNAL_API_SECRET, request.method, request.url.path, body, ts, nonce)
     if not hmac.compare_digest(expected, sig):
         raise HTTPException(status_code=403, detail="Invalid internal replay signature")
-    if _nonce_seen(nonce, now, ts=int(ts)):
+    if await asyncio.to_thread(_nonce_seen_db, nonce, now, int(ts)):
         raise HTTPException(status_code=403, detail="Internal request replay detected")
 
 
@@ -486,8 +537,17 @@ def require_signed_identity(request: Request, user_id: str) -> str:
     return identity_uid
 
 
+def _lock_user_row(db: Session, user_id: str):
+    """批H3 行锁：PG SELECT ... FOR UPDATE 串行化同用户写路径；
+    SQLite 无行锁，靠 WAL+busy_timeout 写锁与 CAS 条件更新兜底。"""
+    q = db.query(UserQuota).filter(UserQuota.user_id == user_id)
+    if db.bind is not None and db.bind.dialect.name == "postgresql":
+        q = q.with_for_update()
+    return q.first()
+
+
 def get_or_create_user(db: Session, user_id: str) -> UserQuota:
-    user = db.query(UserQuota).filter(UserQuota.user_id == user_id).first()
+    user = _lock_user_row(db, user_id)
     if not user:
         free_policy = get_tier_policy("free")
         user = UserQuota(
@@ -508,10 +568,18 @@ def get_or_create_user(db: Session, user_id: str) -> UserQuota:
                 raise
     else:
         if has_entitlement_events(db, user.user_id):
-            # 有权益账本：按事件重放投影当前等级（含排队权益到期接续）
-            recompute_entitlements(db, user)
-            if db.dirty or db.new:
-                db.commit()
+            # 有权益账本：按事件重放投影当前等级（含排队权益到期接续）。
+            # 批H3 读路径并发：转移事件 source_key 唯一，并发重算撞约束时
+            # 回滚重读（另一请求已落转移），不向读路径抛错。
+            for _attempt in range(3):
+                try:
+                    recompute_entitlements(db, user)
+                    if db.dirty or db.new:
+                        db.commit()
+                    break
+                except IntegrityError:
+                    db.rollback()
+                    user = _lock_user_row(db, user_id) or user
         else:
             # 到期/缺到期时间的付费等级统一归一为 free（查询/读写路径一致投影）
             normalized_tier, normalized_exp = normalize_tier(user.tier, user.tier_expires_at)
@@ -533,25 +601,31 @@ def apply_grant_with_debt_offset(
     grant = offset + net）；不提交事务，由调用方统一 commit。
     """
     grant = max(0, int(grant_tokens or 0))
-    db.refresh(user)
-    debt_before = max(0, int(user.debt_tokens or 0))
-    offset = min(debt_before, grant)
-    net = grant - offset
-    db.execute(
-        update(UserQuota)
-        .where(UserQuota.user_id == user.user_id)
-        .values(
-            token_balance=case(
-                (UserQuota.token_balance >= 0, UserQuota.token_balance + net),
-                else_=net,
-            ),
-            debt_tokens=case(
-                (UserQuota.debt_tokens >= offset, UserQuota.debt_tokens - offset),
-                else_=0,
-            ),
+    # 批H3 欠账并发 CAS：以读到的 debt_tokens 为期望值条件更新，
+    # 并发抵扣/记账改动 debt 时 rowcount=0 重读重试，防双抵扣/丢记账
+    offset = net = 0
+    for _attempt in range(5):
+        db.refresh(user)
+        debt_before = max(0, int(user.debt_tokens or 0))
+        offset = min(debt_before, grant)
+        net = grant - offset
+        result = db.execute(
+            update(UserQuota)
+            .where(UserQuota.user_id == user.user_id,
+                   UserQuota.debt_tokens == debt_before)
+            .values(
+                token_balance=case(
+                    (UserQuota.token_balance >= 0, UserQuota.token_balance + net),
+                    else_=net,
+                ),
+                debt_tokens=debt_before - offset,
+            )
+            .execution_options(synchronize_session=False)
         )
-        .execution_options(synchronize_session=False)
-    )
+        if result.rowcount == 1:
+            break
+    else:
+        raise RuntimeError("debt offset CAS contention, retry later")
     if offset > 0:
         db.add(TokenLedger(
             user_id=user.user_id, model="debt_offset",
@@ -906,6 +980,18 @@ def handle_payment_callback(
                      detail=f"case_status={case_row.status} trade_no={trade_no[:80]}", ip=ip)
         db.commit()
         return True, "late_already_resolved"
+    if case_row and case_row.trade_no and trade_no and case_row.trade_no != trade_no:
+        # 批H3：迟到队列二次回调不同 trade_no——疑似第二笔付款，
+        # 不覆盖首笔流水、不自动处置，拒绝并审计待人工核对（登记口径）
+        record_audit(db, None, actor=actor,
+                     action="pay.late_second_trade_no_rejected",
+                     target=order_no,
+                     detail=(f"queued_trade_no={case_row.trade_no[:80]} "
+                             f"observed_trade_no={trade_no[:80]} provider={provider}"),
+                     ip=ip)
+        db.commit()
+        inc_metric("late_second_trade_no_rejected_total")
+        return False, "late_second_trade_no"
     if case_row:
         case_row.callback_count = int(case_row.callback_count or 0) + 1
         case_row.updated_at = now
@@ -1272,6 +1358,15 @@ def get_my_quota(request: Request, db: Session = Depends(get_db)):
             }
             for row in ledgers
         ],
+        "entitlements": [
+            {"tier": e.tier, "status": e.status,
+             "starts_at": _iso_utc(e.starts_at), "expires_at": _iso_utc(e.expires_at),
+             "expired": e.status == "expired"}
+            for e in db.query(EntitlementEvent)
+            .filter(EntitlementEvent.user_id == resolved_uid,
+                    EntitlementEvent.event_type.in_(("grant", "deferred", "baseline", "manual")))
+            .order_by(EntitlementEvent.id.desc()).limit(10).all()
+        ],
         "recent_orders": [
             {
                 "order_no": o.order_no,
@@ -1281,6 +1376,9 @@ def get_my_quota(request: Request, db: Session = Depends(get_db)):
                 "status_label": ORDER_STATUS_LABELS.get(o.status, o.status),
                 "created_at": _iso_utc(o.created_at),
                 "expire_at": _iso_utc(o.expire_at),
+                "expired": o.status == "closed" and o.expire_at is not None,
+                "status_note": ("订单已过期关闭，如已付款请联系客服核对迟到付款"
+                                if o.status == "closed" else None),
             }
             for o in orders
         ],
@@ -1607,7 +1705,8 @@ async def mock_notify(request: Request, db: Session = Depends(get_db)):
         return PlainTextResponse("fail", status_code=400)
     # mock 流水号按订单确定性生成，重放回调幂等且不撞 trade_no 唯一约束；
     # 通道/金额/状态分流（迟到入队等）统一走 handle_payment_callback（H1）
-    ok, _outcome = handle_payment_callback(
+    ok, _outcome = await asyncio.to_thread(
+        handle_payment_callback,
         db, "mock", order_no,
         trade_no=f"MOCK-{order_no}"[:128],
         ip=_client_ip(request),
@@ -1636,7 +1735,8 @@ async def epay_notify(request: Request, db: Session = Depends(get_db)):
     out_trade_no = str(params.get("out_trade_no", ""))
     # 通道/商户号/金额(快照)/trade_no 校验与状态分流统一处理；
     # 迟到付款入异常队列后回 success 停止网关重试，人工处置
-    ok, _outcome = handle_payment_callback(
+    ok, _outcome = await asyncio.to_thread(
+        handle_payment_callback,
         db, "epay", out_trade_no,
         trade_no=str(params.get("trade_no", "")),
         amount_value=params.get("money"),
@@ -1664,7 +1764,8 @@ async def xunhu_notify(request: Request, db: Session = Depends(get_db)):
         return PlainTextResponse("fail", status_code=400)
 
     order_no = str(params.get("trade_order_id", ""))
-    ok, _outcome = handle_payment_callback(
+    ok, _outcome = await asyncio.to_thread(
+        handle_payment_callback,
         db, "xunhu", order_no,
         trade_no=str(params.get("transaction_id", "")),
         amount_value=params.get("total_fee"),
@@ -1711,7 +1812,8 @@ def admin_set_tier(req: SetTierRequest, request: Request, db: Session = Depends(
     user.tier_expires_at = (
         now + timedelta(days=req.days) if req.tier != "free" else None
     )
-    db.commit()
+    # 批H3：管理员写+审计同事务（原两次 commit 合并，失败整体回滚）
+    db.flush()
     debt_offset = net_grant = 0
     if req.grant_tokens > 0:
         # 管理员发放同样先抵扣 debt（H-2）
@@ -1783,15 +1885,16 @@ def admin_waive_debt(
             status_code=400,
             detail=f"豁免量 {waive} 超过当前 debt_tokens {debt_before}")
     if waive > 0:
-        db.execute(
+        result = db.execute(
             update(UserQuota)
-            .where(UserQuota.user_id == user_id)
-            .values(debt_tokens=case(
-                (UserQuota.debt_tokens >= waive, UserQuota.debt_tokens - waive),
-                else_=0,
-            ))
+            .where(UserQuota.user_id == user_id,
+                   UserQuota.debt_tokens >= waive)
+            .values(debt_tokens=UserQuota.debt_tokens - waive)
             .execution_options(synchronize_session=False)
         )
+        if result.rowcount != 1:
+            db.rollback()
+            raise HTTPException(status_code=409, detail="debt 已变更，请刷新后重试")
         db.add(TokenLedger(
             user_id=user_id, model="debt_waive",
             prompt_tokens=0, completion_tokens=0,
@@ -2247,6 +2350,7 @@ def admin_reconcile_export(
         db.query(PaymentOrder)
         .filter(PaymentOrder.created_at >= start, PaymentOrder.created_at < end)
         .order_by(PaymentOrder.created_at.asc(), PaymentOrder.order_no.asc())
+        .limit(10000)  # L-10：导出行数上限，防大范围导出拖垮服务
         .all()
     )
     buffer = io.StringIO()
@@ -2290,12 +2394,13 @@ def admin_reconcile_export(
 def admin_audit(
     action: Annotated[Optional[str], Query()] = None,
     limit: Annotated[int, Query(ge=1, le=200)] = 50,
+    offset: Annotated[int, Query(ge=0)] = 0,
     db: Session = Depends(get_db),
 ):
     query = db.query(AuditLog)
     if action:
         query = query.filter(AuditLog.action == action)
-    rows = query.order_by(AuditLog.id.desc()).limit(limit).all()
+    rows = query.order_by(AuditLog.id.desc()).offset(offset).limit(limit).all()  # L-9 分页
     return {
         "logs": [
             {
@@ -2310,3 +2415,91 @@ def admin_audit(
             for row in rows
         ]
     }
+
+
+class DeadLetterActionRequest(BaseModel):
+    action: str = Field(pattern="^(replay|abandon)$")
+    limit: int = Field(default=100, ge=1, le=1000)
+    reason: Optional[str] = None
+
+
+@app.get("/api/admin/dead_letters", dependencies=[Depends(verify_admin)])
+def admin_list_dead_letters():
+    """M-4 死信列表：待处理记录（已重放/终释放的不再列）。"""
+    pending = pending_dead_letters(cfg.DEDUCT_DEAD_LETTER_PATH)
+    return {"pending": len(pending), "records": pending[:100]}
+
+
+@app.post("/api/admin/dead_letters/action", dependencies=[Depends(verify_admin)])
+def admin_dead_letter_action(req: DeadLetterActionRequest, request: Request,
+                             db: Session = Depends(get_db)):
+    """M-4 死信重放/终释放（批H3）：replay 按账本幂等键补扣（已入账跳过），
+    abandon 终释放标记放弃；两者均写 sidecar 状态+审计，同事务提交账本与审计。"""
+    path = cfg.DEDUCT_DEAD_LETTER_PATH
+    state = load_dead_letter_state(path)
+    pending = pending_dead_letters(path)[: req.limit]
+    replayed = abandoned = skipped = 0
+    for rec in pending:
+        key = dead_letter_key(rec)
+        payload = rec.get("payload") or {}
+        user_id = str(payload.get("user_id") or rec.get("user_id") or "")
+        if not key or not user_id:
+            skipped += 1
+            continue
+        if req.action == "abandon":
+            state[key] = {"status": "abandoned", "reason": (req.reason or "")[:200],
+                          "at": datetime.now(timezone.utc).isoformat()}
+            abandoned += 1
+            continue
+        existing = (db.query(TokenLedger)
+                    .filter(TokenLedger.user_id == user_id,
+                            TokenLedger.request_id == key).first())
+        if not existing:
+            total = int(payload.get("total_tokens") or 0)
+            model = str(payload.get("model") or "unknown")
+            try:
+                weighted = calc_weighted_tokens(model, total)
+            except ValueError:
+                skipped += 1
+                continue
+            get_or_create_user(db, user_id)
+            db.execute(
+                update(UserQuota).where(UserQuota.user_id == user_id)
+                .values(token_balance=case(
+                    (UserQuota.token_balance >= weighted,
+                     UserQuota.token_balance - weighted), else_=0),
+                    total_used_tokens=UserQuota.total_used_tokens + weighted)
+                .execution_options(synchronize_session=False))
+            pricing = ensure_pricing_version(db)
+            db.add(TokenLedger(
+                user_id=user_id, model=model,
+                prompt_tokens=int(payload.get("prompt_tokens") or 0),
+                completion_tokens=int(payload.get("completion_tokens") or 0),
+                total_tokens=total, weighted_tokens=weighted, request_id=key,
+                pricing_version=pricing.version,
+                multiplier=cfg.MODEL_MULTIPLIERS.get(model), entry_type="usage"))
+            db.flush()
+        state[key] = {"status": "replayed",
+                      "at": datetime.now(timezone.utc).isoformat(),
+                      "already_ledgered": bool(existing)}
+        replayed += 1
+    record_audit(db, request, actor="admin", action=f"admin.dead_letter_{req.action}",
+                 target="dead_letters",
+                 detail=f"replayed={replayed} abandoned={abandoned} skipped={skipped} reason={(req.reason or '')[:120]}")
+    db.commit()
+    save_dead_letter_state(path, state)
+    inc_metric(f"dead_letter_{req.action}_total", replayed + abandoned)
+    return {"ok": True, "action": req.action, "replayed": replayed,
+            "abandoned": abandoned, "skipped": skipped,
+            "pending_remaining": len(pending_dead_letters(path))}
+
+
+@app.get("/api/admin/uid_audit", dependencies=[Depends(verify_admin)])
+def admin_uid_audit(db: Session = Depends(get_db)):
+    """canonical claim 存量核对（批H3）：只读统计存量 uid 形态与样本，
+    切换 DEEPTUTOR_JWT_UID_CLAIM 前与原生签发对照（见 README 迁移提醒）。"""
+    report = audit_stored_uids(db)
+    report["configured_uid_claim"] = cfg.DEEPTUTOR_JWT_UID_CLAIM
+    report["issuer_configured"] = bool(cfg.DEEPTUTOR_JWT_ISSUER)
+    report["audience_configured"] = bool(cfg.DEEPTUTOR_JWT_AUDIENCE)
+    return report

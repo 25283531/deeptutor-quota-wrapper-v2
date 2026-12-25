@@ -107,6 +107,7 @@ services:
       - DEEPTUTOR_JWT_AUDIENCE=${DEEPTUTOR_JWT_AUDIENCE:-}
       - INTERNAL_REPLAY_WINDOW_SECONDS=${INTERNAL_REPLAY_WINDOW_SECONDS:-300}
       - PAYMENT_CALLBACK_MAX_BODY_BYTES=${PAYMENT_CALLBACK_MAX_BODY_BYTES:-16384}
+      - DEDUCT_DEAD_LETTER_PATH=${DEDUCT_DEAD_LETTER_PATH:-/data/litellm/dt_deduct_dead_letter.jsonl}
       - MIN_BALANCE_THRESHOLD_TOKENS=${MIN_BALANCE_THRESHOLD_TOKENS:-5000}
       - MAX_SINGLE_REQUEST_OUTPUT_TOKENS=${MAX_SINGLE_REQUEST_OUTPUT_TOKENS:-32000}
       - MAX_EXPOSURE_TOKENS_PER_USER=${MAX_EXPOSURE_TOKENS_PER_USER:-1000000}
@@ -128,6 +129,8 @@ services:
       - XUNHU_APPSECRET=${XUNHU_APPSECRET:?XUNHU_APPSECRET required}
     volumes:
       - ${DATA_ROOT:-./data}/billing:/data
+      # M-4：与 litellm 共用死信卷，billing 侧重放/终释放接口读写
+      - ${DATA_ROOT:-./data}/litellm:/data/litellm
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8090/health', timeout=3)"]
       interval: 15s

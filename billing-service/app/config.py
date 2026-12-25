@@ -168,6 +168,10 @@ LEASE_MAX_LIFETIME_SECONDS = _env_int("LEASE_MAX_LIFETIME_SECONDS", 3600)
 LEASE_MAX_REFRESH_COUNT = _env_int("LEASE_MAX_REFRESH_COUNT", 60)
 # 支付回调 body 字节上限（批H2）：超限 413 拒绝+审计
 PAYMENT_CALLBACK_MAX_BODY_BYTES = _env_int("PAYMENT_CALLBACK_MAX_BODY_BYTES", 16384)
+# 扣费死信文件（批H3 M-4 重放）：与 litellm 插件同路径同卷；
+# billing 侧重放/终释放接口读取此文件，compose 须把同一卷挂到两服务
+DEDUCT_DEAD_LETTER_PATH = os.getenv(
+    "DEDUCT_DEAD_LETTER_PATH", "/data/litellm/dt_deduct_dead_letter.jsonl").strip()
 # 敞口公式数值（批H2，额度真预留延后期间）：
 #   单用户最坏敞口 = max_concurrency(最高档) × MAX_SINGLE_REQUEST_OUTPUT_TOKENS
 #                    × max(模型倍率)

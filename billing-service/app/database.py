@@ -66,6 +66,9 @@ class TokenLedger(Base):
     __table_args__ = (
         # 同一用户的同一 request_id 仅允许入账一次（NULL 不受限）
         Index("uq_token_ledger_user_request", "user_id", "request_id", unique=True),
+        # M-8：用户流水/对账查询索引（PG/SQLite 通用）
+        Index("ix_token_ledger_user_created", "user_id", "created_at"),
+        Index("ix_token_ledger_entry_created", "entry_type", "created_at"),
     )
 
     id = Column(Integer, primary_key=True, autoincrement=True)
@@ -103,6 +106,7 @@ class EntitlementEvent(Base):
     __table_args__ = (
         Index("uq_entitlement_source_key", "source_key", unique=True),
         Index("ix_entitlement_user_created", "user_id", "created_at"),
+        Index("ix_entitlement_user_status", "user_id", "status"),
     )
 
     id = Column(Integer, primary_key=True, autoincrement=True)
@@ -137,6 +141,10 @@ class PaymentOrder(Base):
         ),
         # H1：建单幂等键同用户唯一（NULL 不冲突）
         Index("uq_payment_orders_user_idem", "user_id", "idempotency_key", unique=True),
+        # M-8：用户订单列表/过期扫描/对账索引
+        Index("ix_payment_orders_user_created", "user_id", "created_at"),
+        Index("ix_payment_orders_status_expire", "status", "expire_at"),
+        Index("ix_payment_orders_created_status", "created_at", "status"),
     )
 
     order_no = Column(String(64), primary_key=True, index=True)
@@ -197,10 +205,23 @@ class LatePaymentCase(Base):
     resolution_note = Column(String(500), nullable=True)
 
 
+class InternalNonce(Base):
+    """内部接口防重放 nonce 共享存储（批H3）：多副本共用 DB 唯一约束，
+    单进程内存缓存仅作同进程快速拒绝。expires_at 到期后可清理。"""
+
+    __tablename__ = "internal_nonces"
+    __table_args__ = (Index("ix_internal_nonce_expires", "expires_at"),)
+
+    nonce = Column(String(128), primary_key=True)
+    expires_at = Column(DateTime(timezone=True), nullable=False)
+    created_at = Column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+
 class AuditLog(Base):
     """关键操作审计日志（管理员操作、订单履约/退款等），不记录任何密钥。"""
 
     __tablename__ = "audit_logs"
+    __table_args__ = (Index("ix_audit_actor_created", "actor", "created_at"),)
 
     id = Column(Integer, primary_key=True, autoincrement=True)
     actor = Column(String(64), nullable=False)
@@ -307,6 +328,20 @@ def migrate_db(bind_engine=None):
                 "CREATE UNIQUE INDEX IF NOT EXISTS uq_payment_orders_user_idem "
                 "ON payment_orders (user_id, idempotency_key)"
             ))
+        # M-8：既有库补齐查询索引（幂等，PG/SQLite 通用语法）
+        for stmt in (
+            "CREATE INDEX IF NOT EXISTS ix_token_ledger_user_created ON token_ledgers (user_id, created_at)",
+            "CREATE INDEX IF NOT EXISTS ix_token_ledger_entry_created ON token_ledgers (entry_type, created_at)",
+            "CREATE INDEX IF NOT EXISTS ix_entitlement_user_status ON entitlement_events (user_id, status)",
+            "CREATE INDEX IF NOT EXISTS ix_payment_orders_user_created ON payment_orders (user_id, created_at)",
+            "CREATE INDEX IF NOT EXISTS ix_payment_orders_status_expire ON payment_orders (status, expire_at)",
+            "CREATE INDEX IF NOT EXISTS ix_payment_orders_created_status ON payment_orders (created_at, status)",
+            "CREATE INDEX IF NOT EXISTS ix_audit_actor_created ON audit_logs (actor, created_at)",
+            "CREATE INDEX IF NOT EXISTS ix_internal_nonce_expires ON internal_nonces (expires_at)",
+        ):
+            table = stmt.split(" ON ")[1].split(" ")[0]
+            if table in tables or table == "internal_nonces":
+                conn.execute(text(stmt))
         if eng.dialect.name == "sqlite" and "token_ledgers" in tables:
             conn.execute(text(
                 "CREATE UNIQUE INDEX IF NOT EXISTS uq_token_ledger_user_request "

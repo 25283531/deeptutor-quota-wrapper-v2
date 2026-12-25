@@ -24,6 +24,10 @@ class FakeScript:
             lease_id = args[3]
             for member in [m for m, score in zset.items() if score <= now_ms]:
                 del zset[member]
+                meta.pop(member, None)
+            if lease_id in zset:
+                # 批H3：同 lease_id 重复 acquire 幂等，不重置 meta
+                return [1, len(zset), "OK_IDEMPOTENT"]
             if len(zset) >= max_conc:
                 return [0, len(zset), "CONCURRENCY_LIMIT"]
             zset[lease_id] = now_ms + ttl_ms
