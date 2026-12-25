@@ -31,6 +31,9 @@ def current_snapshot() -> dict:
             for sku_id, sku in sorted(cfg.PRODUCT_SKUS.items())
         },
         "model_multipliers": dict(sorted(cfg.MODEL_MULTIPLIERS.items())),
+        # 批2：功能倍率/最低消费入快照，调倍率生成新版本，历史不改
+        "feature_multipliers": dict(sorted(cfg.FEATURE_MULTIPLIERS.items())),
+        "feature_min_tokens": dict(sorted(cfg.FEATURE_MIN_TOKENS.items())),
     }
 
 

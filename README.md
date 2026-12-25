@@ -229,7 +229,7 @@
 - **欠账并发**：debt 抵扣 CAS（期望 debt 值条件更新、冲突重读重试），豁免条件更新防超豁免；并发发放总抵扣不超 debt。
 - **第二次迟到 trade_no**：迟到队列已有首笔流水时，二次回调不同 trade_no 疑似第二笔付款，拒绝+审计 `pay.late_second_trade_no_rejected`，不覆盖首笔、不自动处置，人工核对。
 - **M-3 同步阻塞**：支付回调同步 DB 处理与 litellm 死信文件写经 `asyncio.to_thread` 移出事件循环；nonce DB 校验同样 to_thread。同步端点（def）由框架线程池执行。
-- **M-4 死信重放/终释放**：`GET /api/admin/dead_letters` 列待处理；`POST /api/admin/dead_letters/action`（`action=replay|abandon`）重放按账本幂等键补扣（已入账跳过、不双扣）、终释放标记放弃；sidecar 状态文件记录已处理 request_id。毒丸隔离：遍历先过滤已处置、replay 跳过畸形记录（坏 JSON/payload 非 dict/缺 id/token 不可解析）再凑满 limit，畸形记录单列 `malformed_records` 且可 abandon 终释放（合成状态键），单条落账失败只回滚本条不阻塞其余。compose billing 与 litellm 共用死信卷。
+- **M-4 死信重放/终释放**：`GET /api/admin/dead_letters` 列待处理；`POST /api/admin/dead_letters/action`（`action=replay|abandon`）重放按账本幂等键补扣（已入账跳过、不双扣）、终释放标记放弃；sidecar 状态文件记录已处理 request_id。毒丸隔离：遍历先过滤已处置、replay 跳过畸形记录（坏 JSON/payload 非 dict/缺 id/token 不可解析）再凑满 limit，畸形记录单列 `malformed_records` 且可 abandon 终释放（合成状态键），单条落账失败只回滚本条不阻塞其余。compose billing 与 litellm 共用死信卷。非阻塞残余登记：abandon 无选择器（按 limit 顺序处置，不能指定单条/筛选，后续加选择器）；死信文件含非法 UTF-8 时列表接口可能 500，后续读取改 `errors="replace"` 容错。
 - **M-5 Caddy/HTTPS**：安全头补齐（X-Frame-Options/Permissions-Policy/HSTS）、请求体上限 10MB、管理口仅内网来源。HTTPS 启用口径（不部署）：`SITE_ADDRESS` 填真实域名时 Caddy 自动签发证书；`:80`/localhost 下 HSTS 被浏览器忽略，不宣称已启用 HTTPS。部署核对：域名解析→SITE_ADDRESS=域名→证书签发日志→`curl -I https://域名` 核对 HSTS/安全头→mock 守卫确认公网组合拒绝。
 - **M-8 PG 索引**：订单（用户/创建时间、状态/过期、对账）、账本（用户/创建时间、类型/创建时间）、权益（用户/状态）、审计（actor/创建时间）、nonce（过期）索引补齐，迁移 `CREATE INDEX IF NOT EXISTS` 幂等，embedded PG 实跑。
 - **M-9 过期可见**：`/api/vip/me` 返回权益段列表（tier/status/起止/expired）与订单 expired 标记+迟到付款联系客服文案。
@@ -286,6 +286,29 @@
   - [ ] 小江审核通过后由小光验收合并
 - **迁移/回滚/备份（H3 增量）**：新增 `internal_nonces` 表与查询索引，迁移幂等纯增量；回滚恢复备份或切回上一版（旧代码忽略新表/索引，nonce 回单进程口径）。死信 sidecar 状态文件随死信卷备份。
 
+
+### 功能倍率（批2）
+
+- 守卫路径→功能映射（sitecustomize `FEATURE_PATH_MAP`，回归测试锁定）：
+  `/api/chat`、`/api/v1/chat`、`/ws`、`/api/ws`→`chat`（WS 通用通道登记
+  chat）；`/api/solve`→`solve`；`/api/research`→`research`；
+  `/api/question`→`question`。功能标签经签名身份头 v2 传递（进 HMAC
+  防伪），LiteLLM 签名 metadata 透传到扣费；body 标签与签名不一致拒绝。
+- 计费 = 模型倍率 × 功能倍率，起始全 **1.0**；最低消费（weighted
+  tokens）仅 `research=100`、`question=50` 小额，其余 0。均可调：
+  `FEATURE_MULTIPLIERS_JSON` / `FEATURE_MIN_TOKENS_JSON`（JSON 覆盖已登记
+  功能，见 `.env.example`），改后重启生效并生成新 `pricing_version`
+  （快照含功能倍率/最低消费，历史账本不改）。
+- 未登记功能 **fail-closed**（check/deduct 400，不按 1.0 静默通过）；
+  标签缺失（旧调用方/存量死信）按 `chat` 登记口径。账本记录
+  `feature`/`feature_multiplier`/`min_charge_applied` 快照，历史行 NULL
+  不伪造；迁移幂等补列，回滚=回退代码（新列保留无害）。
+- **观察一周**（不部署口径下先行文档化，部署后执行）：每日查
+  `GET /api/admin/feature_usage?days=7`，看按功能调用量、weighted
+  占比、最低消费命中率、单次均值；一周后评估：research/question
+  命中率过高（>30%）说明最低消费偏高或短调用多，先降最低消费再谈倍率；
+  某功能 weighted 占比与调用占比显著背离再小步调倍率（单次 ±0.25 内），
+  调整走 env+新 pricing_version，调整前后各留一周数据对照，不回改历史。
 
 ## 镜像锁定、健康检查与运维
 

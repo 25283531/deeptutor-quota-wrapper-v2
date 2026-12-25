@@ -218,8 +218,10 @@ DeepTutor 二次开发有两条路线：
    criteria 见 README「并发与审计事务（批H3）」。密钥按 provider 最小注入
    登记：compose 各服务仅注入所需密钥（billing 持支付密钥、litellm 持
    upstream/master、deeptutor 持 JWT/LLM），H3 复核无新增跨服务密钥扩散。
-6. **批2 功能倍率**（P0-2）：先全 1.0，最低消费仅 research/question 小额，
-   观察一周再调。**批3 统计**（P0-3）。批4 模型分配、额度真预留、main 全面
+6. **批2 功能倍率**（P0-2，已实施待审核）：先全 1.0，最低消费仅
+   research=100/question=50 weighted tokens（配置化），守卫路径映射+
+   签名功能标签，未登记 fail-closed，账本/价格快照含功能倍率；
+   观察一周指标与评估步骤见 README「功能倍率（批2）」，观察后再调。**批3 统计**（P0-3）。批4 模型分配、额度真预留、main 全面
    拆分、P1 机构功能延后；P1 只读验证尖峰可并行不阻塞主线。
 
 每批一 PR：写明非目标，新增风险用例且全量测试通过，涉及 Redis/Postgres/

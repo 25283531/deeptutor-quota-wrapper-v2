@@ -1,5 +1,6 @@
 """会员等级策略、商品 SKU 目录、模型权限与支付配置。"""
 
+import math
 import os
 from dataclasses import dataclass
 from decimal import Decimal
@@ -97,6 +98,56 @@ PRODUCT_SKUS: Dict[str, ProductSKU] = {
 
 MODEL_MULTIPLIERS: Dict[str, float] = dict(DELIVERABLE_MODELS)
 
+# 功能倍率（批2 P0-2）：守卫路径映射功能标签，计费=模型倍率×功能倍率。
+# 起始全 1.0 观察一周再调；env JSON 覆盖（如 FEATURE_MULTIPLIERS_JSON=
+# '{"research":1.5}'），未登记功能 fail-closed，缺失标签按 chat 登记口径。
+FEATURES = ("chat", "solve", "research", "question")
+_DEFAULT_FEATURE_MULTIPLIERS: Dict[str, float] = {f: 1.0 for f in FEATURES}
+# 最低消费（weighted tokens）：仅 research/question 小额，配置化可调
+_DEFAULT_FEATURE_MIN_TOKENS: Dict[str, int] = {
+    "chat": 0, "solve": 0, "research": 100, "question": 50,
+}
+
+
+def _feature_overrides(name, defaults, cast, minimum):
+    import json as _json
+    raw = (os.getenv(name, "") or "").strip()
+    out = dict(defaults)
+    if not raw:
+        return out
+    try:
+        data = _json.loads(raw)
+    except ValueError:
+        raise RuntimeError(f"启动配置校验失败:\n - {name} 不是合法 JSON，请在 .env 中修正后重启")
+    if not isinstance(data, dict):
+        raise RuntimeError(f"启动配置校验失败:\n - {name} 须为 JSON 对象，请在 .env 中修正后重启")
+    for key, val in data.items():
+        if key not in defaults:
+            raise RuntimeError(f"启动配置校验失败:\n - {name} 含未登记功能 {key!r}（仅 {sorted(defaults)}）")
+        # bool 是 int 子类，须先拒；min_tokens 只接受 JSON 整数（拒 float，
+        # 含 100.0）；倍率拒 NaN/±Inf（Python json 默认会解析这些字面量，
+        # 且 NaN 与 minimum 比较恒 False 会绕过下限校验）。
+        if isinstance(val, bool):
+            raise RuntimeError(f"启动配置校验失败:\n - {name}.{key}={val!r} 不是数值")
+        if cast is int and not isinstance(val, int):
+            raise RuntimeError(f"启动配置校验失败:\n - {name}.{key}={val!r} 须为整数")
+        try:
+            num = cast(val)
+        except (TypeError, ValueError, OverflowError):
+            raise RuntimeError(f"启动配置校验失败:\n - {name}.{key}={val!r} 不是数值")
+        if cast is float and not math.isfinite(num):
+            raise RuntimeError(f"启动配置校验失败:\n - {name}.{key}={val!r} 不是有限数值")
+        if num < minimum:
+            raise RuntimeError(f"启动配置校验失败:\n - {name}.{key}={num} 不得小于 {minimum}")
+        out[key] = num
+    return out
+
+
+FEATURE_MULTIPLIERS: Dict[str, float] = _feature_overrides(
+    "FEATURE_MULTIPLIERS_JSON", _DEFAULT_FEATURE_MULTIPLIERS, float, 0.0001)
+FEATURE_MIN_TOKENS: Dict[str, int] = _feature_overrides(
+    "FEATURE_MIN_TOKENS_JSON", _DEFAULT_FEATURE_MIN_TOKENS, int, 0)
+
 
 def price_per_million_yuan(sku: ProductSKU) -> Decimal:
     """单位价格：元 / 百万 Token。"""
@@ -187,7 +238,8 @@ def exposure_tokens_per_user() -> int:
     """单用户最坏敞口（加权 Token）：最高并发 × 单请求最大输出 × 最高倍率。"""
     max_conc = max(p.max_concurrency for p in TIER_POLICIES.values())
     max_mult = max(MODEL_MULTIPLIERS.values()) if MODEL_MULTIPLIERS else 1.0
-    return int(max_conc * MAX_SINGLE_REQUEST_OUTPUT_TOKENS * max_mult)
+    max_feat = max(FEATURE_MULTIPLIERS.values()) if FEATURE_MULTIPLIERS else 1.0
+    return int(max_conc * MAX_SINGLE_REQUEST_OUTPUT_TOKENS * max_mult * max_feat)
 
 
 def worst_overdraft_tokens() -> int:
@@ -476,9 +528,24 @@ def is_model_allowed(tier: str, model: Optional[str]) -> bool:
     return model in policy.allowed_models
 
 
-def calc_weighted_tokens(model: str, total_tokens: int) -> int:
-    """未登记计费倍率的模型一律拒绝，避免新模型按 1.0 倍率静默亏损。"""
+def calc_charge(model: str, total_tokens: int, feature: Optional[str] = None):
+    """返回 (weighted, feature, feature_multiplier, min_charge_applied)。
+
+    未登记模型/功能一律拒绝（fail-closed）；feature 缺失按 chat 登记口径
+    （旧调用方/存量死信无标签，倍率 1.0、无最低消费）。最低消费按
+    weighted tokens 兜底：max(模型×功能加权, 功能最低消费, 1)。"""
     if model not in MODEL_MULTIPLIERS:
         raise ValueError(f"未登记计费倍率的模型: {model}")
-    multiplier = MODEL_MULTIPLIERS[model]
-    return max(1, int(round(total_tokens * multiplier)))
+    feat = (feature or "chat").strip().lower() or "chat"
+    if feat not in FEATURE_MULTIPLIERS:
+        raise ValueError(f"未登记功能标签: {feature}")
+    fmult = FEATURE_MULTIPLIERS[feat]
+    raw = int(round(total_tokens * MODEL_MULTIPLIERS[model] * fmult))
+    minimum = FEATURE_MIN_TOKENS.get(feat, 0)
+    weighted = max(1, raw, minimum)
+    return weighted, feat, fmult, bool(minimum and raw < minimum)
+
+
+def calc_weighted_tokens(model: str, total_tokens: int,
+                         feature: Optional[str] = None) -> int:
+    return calc_charge(model, total_tokens, feature)[0]

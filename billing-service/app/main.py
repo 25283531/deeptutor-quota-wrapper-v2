@@ -40,6 +40,7 @@ from .auth_utils import (
     IDENTITY_HEADER,
     resolve_authenticated_user,
     verify_internal_identity,
+    verify_internal_identity_claims,
 )
 from . import config as cfg
 from .config import (
@@ -53,6 +54,7 @@ from .config import (
     RATE_LIMIT_ENABLED,
     TIER_POLICIES,
     XUNHU_APPID,
+    calc_charge,
     calc_weighted_tokens,
     get_tier_policy,
     is_admin_ip_allowed,
@@ -531,13 +533,31 @@ def validate_callback_order(
 
 def require_signed_identity(request: Request, user_id: str) -> str:
     """内部接口必须携带与 user_id 一致的服务间签名身份令牌。"""
+    return require_signed_identity_claims(request, user_id)[0]
+
+
+def require_signed_identity_claims(request: Request, user_id: str):
+    """返回 (uid, signed_feature)：功能标签以签名头为准（批2 防伪），
+    body feature 仅作一致性校验/旧调用方兜底。"""
     signed = request.headers.get(IDENTITY_HEADER)
     if not signed:
         raise HTTPException(status_code=403, detail="Missing internal identity token")
-    identity_uid = verify_internal_identity(signed)
+    identity_uid, feature = verify_internal_identity_claims(signed)
     if not identity_uid or identity_uid != user_id:
         raise HTTPException(status_code=403, detail="Invalid internal identity")
-    return identity_uid
+    return identity_uid, feature
+
+
+def resolve_feature(signed_feature: str, body_feature) -> str:
+    """功能口径（批2）：签名标签优先；body 与签名不一致拒绝（防伪）；
+    两者皆缺按 chat 登记；未登记功能 fail-closed（400）。"""
+    body = (body_feature or "").strip().lower() if isinstance(body_feature, str) else ""
+    if signed_feature and body and signed_feature != body:
+        raise HTTPException(status_code=400, detail="功能标签与签名不一致")
+    feat = signed_feature or body or "chat"
+    if feat not in cfg.FEATURE_MULTIPLIERS:
+        raise HTTPException(status_code=400, detail=f"未登记功能标签: {feat}")
+    return feat
 
 
 def _lock_user_row(db: Session, user_id: str):
@@ -1036,6 +1056,7 @@ def handle_payment_callback(
 class CheckRequest(BaseModel):
     user_id: str
     model: Optional[str] = None
+    feature: Optional[str] = None  # 批2 功能标签（签名头为准）
     acquire_slot: bool = False
     lease_id: Optional[str] = None
     request_id: Optional[str] = None  # 兼容别名，等同于 lease_id
@@ -1049,6 +1070,7 @@ class DeductRequest(BaseModel):
     total_tokens: int = Field(ge=0, default=0)
     request_id: Optional[str] = None
     lease_id: Optional[str] = None
+    feature: Optional[str] = None  # 批2 功能标签（签名头为准）
 
 
 class ReleaseSlotRequest(BaseModel):
@@ -1118,7 +1140,8 @@ class DebtWaiveRequest(BaseModel):
 
 @app.post("/internal/check", dependencies=[Depends(verify_internal_request)])
 def internal_check(req: CheckRequest, request: Request, db: Session = Depends(get_db)):
-    require_signed_identity(request, req.user_id)
+    _uid, signed_feature = require_signed_identity_claims(request, req.user_id)
+    feature = resolve_feature(signed_feature, req.feature)  # 未登记 fail-closed
     user = get_or_create_user(db, req.user_id)
     policy = get_tier_policy(user.tier)
 
@@ -1152,7 +1175,8 @@ def internal_check(req: CheckRequest, request: Request, db: Session = Depends(ge
         )
         return {"allowed": False, "tier": user.tier, "balance": bal, "reason": msg}
 
-    result = {"allowed": True, "tier": user.tier, "balance": bal, "reason": "OK"}
+    result = {"allowed": True, "tier": user.tier, "balance": bal, "reason": "OK",
+              "feature": feature}
     if granted_lease:
         result["lease_id"] = granted_lease
     return result
@@ -1160,11 +1184,12 @@ def internal_check(req: CheckRequest, request: Request, db: Session = Depends(ge
 
 @app.post("/internal/deduct", dependencies=[Depends(verify_internal_request)])
 def internal_deduct(req: DeductRequest, request: Request, db: Session = Depends(get_db)):
-    require_signed_identity(request, req.user_id)
+    _uid, signed_feature = require_signed_identity_claims(request, req.user_id)
+    feature = resolve_feature(signed_feature, req.feature)
     user = get_or_create_user(db, req.user_id)
     total = req.total_tokens or (req.prompt_tokens + req.completion_tokens)
     try:
-        weighted = calc_weighted_tokens(req.model, total)
+        weighted, feature, feature_mult, min_hit = calc_charge(req.model, total, feature)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
@@ -1212,6 +1237,9 @@ def internal_deduct(req: DeductRequest, request: Request, db: Session = Depends(
                 request_id=req.request_id,
                 pricing_version=pricing.version,
                 multiplier=multiplier_snapshot,
+                feature=feature,
+                feature_multiplier=feature_mult,
+                min_charge_applied=min_hit,
                 entry_type="usage",
             )
         )
@@ -1242,7 +1270,9 @@ def internal_deduct(req: DeductRequest, request: Request, db: Session = Depends(
     if req.lease_id:
         quota_engine.release_lease(user.user_id, req.lease_id)
 
-    return {"ok": True, "weighted_deducted": weighted, "remaining_balance": int(user.token_balance)}
+    return {"ok": True, "weighted_deducted": weighted,
+            "remaining_balance": int(user.token_balance), "feature": feature,
+            "feature_multiplier": feature_mult, "min_charge_applied": min_hit}
 
 
 @app.post("/internal/release_slot", dependencies=[Depends(verify_internal_request)])
@@ -2324,6 +2354,37 @@ def _reconcile_summary(db: Session, start: datetime, end: datetime) -> dict:
     }
 
 
+@app.get("/api/admin/feature_usage", dependencies=[Depends(verify_admin)])
+def admin_feature_usage(days: int = 7, db: Session = Depends(get_db)):
+    """批2 观察指标：近 N 天按功能用量/最低消费命中率（账本 usage 行）。
+
+    观察一周口径见 README「功能倍率（批2）」：调用量、weighted 占比、
+    最低消费命中率、单次均值；历史无标签行归 legacy 桶不伪造。"""
+    days = max(1, min(int(days or 7), 90))
+    start = datetime.now(timezone.utc) - timedelta(days=days)
+    rows = (db.query(TokenLedger)
+            .filter(TokenLedger.entry_type == "usage",
+                    TokenLedger.created_at >= start).all())
+    by_feature = {}
+    for row in rows:
+        feat = row.feature or "legacy"
+        b = by_feature.setdefault(feat, {"calls": 0, "total_tokens": 0,
+                                         "weighted_tokens": 0, "min_charge_hits": 0})
+        b["calls"] += 1
+        b["total_tokens"] += int(row.total_tokens or 0)
+        b["weighted_tokens"] += int(row.weighted_tokens or 0)
+        if row.min_charge_applied:
+            b["min_charge_hits"] += 1
+    total_weighted = sum(b["weighted_tokens"] for b in by_feature.values()) or 1
+    for b in by_feature.values():
+        b["min_charge_hit_rate"] = round(b["min_charge_hits"] / b["calls"], 4) if b["calls"] else 0
+        b["weighted_share"] = round(b["weighted_tokens"] / total_weighted, 4)
+        b["avg_weighted_per_call"] = round(b["weighted_tokens"] / b["calls"], 1) if b["calls"] else 0
+    return {"days": days, "start": start.isoformat(), "by_feature": by_feature,
+            "feature_multipliers": dict(cfg.FEATURE_MULTIPLIERS),
+            "feature_min_tokens": dict(cfg.FEATURE_MIN_TOKENS)}
+
+
 @app.get("/api/admin/reconcile", dependencies=[Depends(verify_admin)])
 def admin_reconcile(
     date: Annotated[Optional[str], Query()] = None, db: Session = Depends(get_db)
@@ -2481,7 +2542,8 @@ def admin_dead_letter_action(req: DeadLetterActionRequest, request: Request,
             completion = dead_letter_token_value(payload,
                                                  "completion_tokens")
             model = str(payload.get("model") or "unknown")
-            weighted = calc_weighted_tokens(model, total)
+            weighted, feat, fmult, min_hit = calc_charge(
+                model, total, payload.get("feature"))
             existing = (db.query(TokenLedger)
                         .filter(TokenLedger.user_id == user_id,
                                 TokenLedger.request_id == key).first())
@@ -2501,7 +2563,8 @@ def admin_dead_letter_action(req: DeadLetterActionRequest, request: Request,
                     total_tokens=total, weighted_tokens=weighted,
                     request_id=key, pricing_version=pricing.version,
                     multiplier=cfg.MODEL_MULTIPLIERS.get(model),
-                    entry_type="usage"))
+                    feature=feat, feature_multiplier=fmult,
+                    min_charge_applied=min_hit, entry_type="usage"))
             db.commit()  # 单条隔离：逐条提交，失败只回滚本条
         except Exception:
             db.rollback()

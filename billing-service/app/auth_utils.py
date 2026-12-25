@@ -110,47 +110,64 @@ def verify_jwt(token: str) -> Optional[dict]:
         return None
 
 
-def make_internal_identity(user_id: str) -> str:
-    """签发服务间短时身份令牌：v1.<uid_b64>.<ts>.<nonce>.<hmac_hex>。"""
+def make_internal_identity(user_id: str, feature: str = "") -> str:
+    """签发服务间短时身份令牌。无功能标签 v1.<uid>.<ts>.<nonce>.<sig>；
+    带功能标签（批2）v2.<uid>.<feature>.<ts>.<nonce>.<sig>，功能进签名防伪。"""
     if not INTERNAL_API_SECRET or not user_id:
         return ""
     ts = str(int(time.time()))
     nonce = uuid.uuid4().hex
     uid_b64 = _b64url_encode(user_id.encode("utf-8"))
+    feat = (feature or "").strip().lower()
+    if feat:
+        msg = f"v2.{uid_b64}.{feat}.{ts}.{nonce}".encode("ascii")
+        sig = hmac.new(INTERNAL_API_SECRET.encode("utf-8"), msg, hashlib.sha256).hexdigest()
+        return f"v2.{uid_b64}.{feat}.{ts}.{nonce}.{sig}"
     msg = f"v1.{uid_b64}.{ts}.{nonce}".encode("ascii")
     sig = hmac.new(INTERNAL_API_SECRET.encode("utf-8"), msg, hashlib.sha256).hexdigest()
     return f"v1.{uid_b64}.{ts}.{nonce}.{sig}"
 
 
-def verify_internal_identity(token: Optional[str], ttl: Optional[int] = None) -> Optional[str]:
-    """校验服务间签名身份令牌，返回 user_id；任何校验失败返回 None。"""
+def verify_internal_identity_claims(token, ttl=None):
+    """校验签名身份令牌，返回 (user_id, feature)；失败 (None, "")。
+    v1 无功能标签 feature=""；v2 功能标签经签名校验后才可信。"""
     if not INTERNAL_API_SECRET or not token:
-        return None
-    # 非 ASCII 身份头安全拒绝（批H2）：令牌只含 ASCII，含非 ASCII 直接拒，
-    # 不做 latin-1 猜测解码，避免崩溃或绕过；非 ASCII uid 经 b64url 承载。
+        return None, ""
     if not token.isascii():
-        return None
+        return None, ""
     try:
         parts = token.strip().split(".")
-        if len(parts) != 5 or parts[0] != "v1":
-            return None
-        _, uid_b64, ts_str, nonce, sig = parts
+        if parts[0] == "v1" and len(parts) == 5:
+            _, uid_b64, ts_str, nonce, sig = parts
+            feat = ""
+            msg = f"v1.{uid_b64}.{ts_str}.{nonce}".encode("ascii")
+        elif parts[0] == "v2" and len(parts) == 6:
+            _, uid_b64, feat, ts_str, nonce, sig = parts
+            if not feat or len(feat) > 32 or not feat.replace("_", "").isalnum():
+                return None, ""
+            msg = f"v2.{uid_b64}.{feat}.{ts_str}.{nonce}".encode("ascii")
+        else:
+            return None, ""
         ts = int(ts_str)
         window = IDENTITY_TOKEN_TTL_SECONDS if ttl is None else ttl
         if abs(time.time() - ts) > max(1, window):
-            return None
+            return None, ""
         if not nonce or len(nonce) > 64:
-            return None
-        msg = f"v1.{uid_b64}.{ts_str}.{nonce}".encode("ascii")
+            return None, ""
         expected = hmac.new(INTERNAL_API_SECRET.encode("utf-8"), msg, hashlib.sha256).hexdigest()
         if not hmac.compare_digest(expected, sig):
-            return None
+            return None, ""
         uid = _b64url_decode(uid_b64).decode("utf-8").strip()
         if not uid or len(uid) > 128:
-            return None
-        return uid
+            return None, ""
+        return uid, feat
     except Exception:
-        return None
+        return None, ""
+
+
+def verify_internal_identity(token: Optional[str], ttl: Optional[int] = None) -> Optional[str]:
+    """校验服务间签名身份令牌，返回 user_id；任何校验失败返回 None。"""
+    return verify_internal_identity_claims(token, ttl)[0]
 
 
 def _uid_from_jwt_token(token: str) -> Optional[str]:

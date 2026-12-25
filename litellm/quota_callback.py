@@ -96,53 +96,68 @@ def _b64url_encode(raw: bytes) -> str:
     return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
 
 
-def _make_identity_token(user_id: str) -> str:
+def _make_identity_token(user_id: str, feature: str = "") -> str:
     if not INTERNAL_API_SECRET or not user_id:
         return ""
     ts = str(int(time.time()))
     nonce = uuid.uuid4().hex
     uid_b64 = _b64url_encode(user_id.encode("utf-8"))
+    feat = (feature or "").strip().lower()
+    if feat:
+        msg = f"v2.{uid_b64}.{feat}.{ts}.{nonce}".encode("ascii")
+        sig = hmac.new(INTERNAL_API_SECRET.encode("utf-8"), msg, hashlib.sha256).hexdigest()
+        return f"v2.{uid_b64}.{feat}.{ts}.{nonce}.{sig}"
     msg = f"v1.{uid_b64}.{ts}.{nonce}".encode("ascii")
     sig = hmac.new(INTERNAL_API_SECRET.encode("utf-8"), msg, hashlib.sha256).hexdigest()
     return f"v1.{uid_b64}.{ts}.{nonce}.{sig}"
 
 
-def _verify_identity_token(token: str) -> str:
+def _verify_identity_claims(token: str):
+    """返回 (user_id, feature)；v2 功能标签进签名（批2），v1 feature=""。"""
     if not INTERNAL_API_SECRET or not token:
-        return ""
+        return "", ""
     try:
         parts = token.strip().split(".")
-        if len(parts) != 5 or parts[0] != "v1":
-            return ""
-        _, uid_b64, ts_str, nonce, sig = parts
+        if parts[0] == "v2" and len(parts) == 6:
+            _, uid_b64, feat, ts_str, nonce, sig = parts
+            msg = f"v2.{uid_b64}.{feat}.{ts_str}.{nonce}".encode("ascii")
+        elif parts[0] == "v1" and len(parts) == 5:
+            _, uid_b64, ts_str, nonce, sig = parts
+            feat = ""
+            msg = f"v1.{uid_b64}.{ts_str}.{nonce}".encode("ascii")
+        else:
+            return "", ""
         ts = int(ts_str)
         if abs(time.time() - ts) > max(1, IDENTITY_TTL_SECONDS):
-            return ""
+            return "", ""
         if not nonce or len(nonce) > 64:
-            return ""
-        msg = f"v1.{uid_b64}.{ts_str}.{nonce}".encode("ascii")
+            return "", ""
         expected = hmac.new(INTERNAL_API_SECRET.encode("utf-8"), msg, hashlib.sha256).hexdigest()
         if not hmac.compare_digest(expected, sig):
-            return ""
+            return "", ""
         uid = _b64url_decode(uid_b64).decode("utf-8").strip()
         if not uid or len(uid) > 128:
-            return ""
-        return uid
+            return "", ""
+        return uid, feat
     except Exception:
-        return ""
+        return "", ""
 
 
-def _identity_headers(user_id: str) -> dict:
+def _verify_identity_token(token: str) -> str:
+    return _verify_identity_claims(token)[0]
+
+
+def _identity_headers(user_id: str, feature: str = "") -> dict:
     headers = {"X-Internal-Secret": INTERNAL_API_SECRET}
-    token = _make_identity_token(user_id)
+    token = _make_identity_token(user_id, feature)
     if token:
         headers["X-DT-Internal-Identity"] = token
     return headers
 
 
-def _signed_headers(user_id: str, path: str, body: bytes) -> dict:
+def _signed_headers(user_id: str, path: str, body: bytes, feature: str = "") -> dict:
     """内部请求头：密钥+签名身份+防重放签名（批H2，绑定路径/body）。"""
-    headers = _identity_headers(user_id)
+    headers = _identity_headers(user_id, feature)
     ts = str(int(time.time()))
     nonce = uuid.uuid4().hex
     msg = f"{ts}.{nonce}.POST.{path}.".encode("ascii") + hashlib.sha256(body or b"").hexdigest().encode("ascii")
@@ -162,7 +177,7 @@ def _sign_metadata(meta: dict) -> dict:
     """metadata 计费字段签名（批H2）：dt_* 字段不可信，须 HMAC 签名才作
     计费依据；客户端伪造 metadata 无签名一律忽略。"""
     msg = "|".join(str(meta.get(k, "")) for k in
-                   ("dt_user_id", "dt_lease_id", "dt_deduct_id", "dt_prompt_est"))
+                   ("dt_user_id", "dt_lease_id", "dt_deduct_id", "dt_prompt_est", "dt_feature"))
     meta["dt_meta_sig"] = hmac.new(
         INTERNAL_API_SECRET.encode("utf-8"), msg.encode("utf-8"),
         hashlib.sha256).hexdigest()
@@ -176,7 +191,7 @@ def _metadata_trusted(meta: dict) -> bool:
     if not sig:
         return False
     msg = "|".join(str(meta.get(k, "")) for k in
-                   ("dt_user_id", "dt_lease_id", "dt_deduct_id", "dt_prompt_est"))
+                   ("dt_user_id", "dt_lease_id", "dt_deduct_id", "dt_prompt_est", "dt_feature"))
     expected = hmac.new(INTERNAL_API_SECRET.encode("utf-8"),
                         msg.encode("utf-8"), hashlib.sha256).hexdigest()
     return hmac.compare_digest(expected, sig)
@@ -190,6 +205,18 @@ def _candidate_headers(data: dict) -> dict:
     proxy = data.get("proxy_server_request") or {}
     headers = proxy.get("headers") if isinstance(proxy, dict) else None
     return headers if isinstance(headers, dict) else {}
+
+
+def _extract_identity(data: dict):
+    headers = _candidate_headers(data)
+    token = ""
+    for key, value in headers.items():
+        if str(key).lower() == IDENTITY_HEADER:
+            token = str(value or "")
+            break
+    if not token:
+        return "", ""
+    return _verify_identity_claims(token)
 
 
 def _extract_user_id(data: dict) -> str:
@@ -304,12 +331,13 @@ class DeepTutorQuotaCallback(CustomLogger):
 
     @staticmethod
     def _resolve_event_context(kwargs: dict):
-        """返回 (user_id, lease_id, prompt_est, deduct_id)。"""
+        """返回 (user_id, lease_id, prompt_est, deduct_id, feature)。"""
         params = kwargs.get("litellm_params") or {}
         uid = ""
         lease_id = ""
         deduct_id = ""
         prompt_est = 0
+        feature = ""
         metas = []
         if isinstance(params, dict) and isinstance(params.get("metadata"), dict):
             metas.append(params["metadata"])
@@ -324,24 +352,29 @@ class DeepTutorQuotaCallback(CustomLogger):
                 lease_id = meta.get("dt_lease_id") or ""
             if not deduct_id:
                 deduct_id = meta.get("dt_deduct_id") or ""
+            if not feature:
+                feature = meta.get("dt_feature") or ""
             if not prompt_est:
                 try:
                     prompt_est = int(meta.get("dt_prompt_est") or 0)
                 except (TypeError, ValueError):
                     prompt_est = 0
-        if not uid:
-            uid = _extract_user_id(kwargs)
+        if not uid or not feature:
+            _uid2, _feat2 = _extract_identity(kwargs)
+            uid = uid or _uid2
+            feature = feature or _feat2
         return (
             str(uid).strip() if uid else "",
             str(lease_id).strip() if lease_id else "",
             int(prompt_est or 0),
             str(deduct_id).strip() if deduct_id else "",
+            str(feature).strip().lower() if feature else "",
         )
 
     async def async_pre_call_hook(self, user_api_key_dict, cache, data, call_type):
         if not INTERNAL_API_SECRET:
             raise HTTPException(status_code=503, detail="Internal identity secret is not configured")
-        user_id = _extract_user_id(data)
+        user_id, feature = _extract_identity(data)
         if not user_id:
             raise HTTPException(status_code=401, detail="Missing or invalid internal identity")
         model = data.get("model", "")
@@ -362,14 +395,15 @@ class DeepTutorQuotaCallback(CustomLogger):
         if requested_max <= 0 or requested_max > MAX_SINGLE_REQUEST_OUTPUT_TOKENS:
             data["max_tokens"] = MAX_SINGLE_REQUEST_OUTPUT_TOKENS
         check_payload = {"user_id": user_id, "model": model,
-                         "acquire_slot": True, "lease_id": lease_id}
+                         "acquire_slot": True, "lease_id": lease_id,
+                         "feature": feature or None}
         check_body = _post_body(check_payload)
         try:
             async with httpx.AsyncClient(timeout=5.0) as client:
                 resp = await client.post(
                     f"{BILLING_SERVICE_URL}/internal/check",
                     content=check_body,
-                    headers=_signed_headers(user_id, "/internal/check", check_body),
+                    headers=_signed_headers(user_id, "/internal/check", check_body, feature),
                 )
         except HTTPException:
             raise
@@ -389,6 +423,7 @@ class DeepTutorQuotaCallback(CustomLogger):
         metadata["dt_lease_id"] = granted_lease
         metadata["dt_deduct_id"] = deduct_id
         metadata["dt_prompt_est"] = prompt_est
+        metadata["dt_feature"] = feature
         _sign_metadata(metadata)
         self._start_lease_refresh(user_id, granted_lease)
         return data
@@ -399,7 +434,7 @@ class DeepTutorQuotaCallback(CustomLogger):
             return await client.post(
                 f"{BILLING_SERVICE_URL}/internal/deduct",
                 content=body,
-                headers=_signed_headers(user_id, "/internal/deduct", body),
+                headers=_signed_headers(user_id, "/internal/deduct", body, str(payload.get("feature") or "")),
             )
 
     def _start_lease_refresh(self, user_id: str, lease_id: str) -> None:
@@ -521,7 +556,7 @@ class DeepTutorQuotaCallback(CustomLogger):
         await self._dispatch_deduct(user_id, payload, attempt=next_attempt)
 
     async def async_log_success_event(self, kwargs, response_obj, start_time, end_time):
-        user_id, lease_id, prompt_est, deduct_id = self._resolve_event_context(kwargs)
+        user_id, lease_id, prompt_est, deduct_id, feature = self._resolve_event_context(kwargs)
         self._stop_lease_refresh(lease_id)
         if not user_id:
             logger.warning("LiteLLM success event missing verified user identity; skip deduct")
@@ -564,11 +599,12 @@ class DeepTutorQuotaCallback(CustomLogger):
             "total_tokens": total_tokens,
             "request_id": request_id,
             "lease_id": lease_id or None,
+            "feature": feature or None,
         }
         await self._dispatch_deduct(user_id, payload, attempt=0)
 
     async def async_log_failure_event(self, kwargs, response_obj, start_time, end_time):
-        user_id, lease_id, _prompt_est, _deduct_id = self._resolve_event_context(kwargs)
+        user_id, lease_id, _prompt_est, _deduct_id, _feature = self._resolve_event_context(kwargs)
         self._stop_lease_refresh(lease_id)
         if not user_id:
             logger.warning("LiteLLM failure event missing verified user identity; skip release")
