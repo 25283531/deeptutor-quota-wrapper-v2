@@ -32,9 +32,16 @@ async def _asgi_call(app, method, path, query=b"", body=b"", headers=None):
         "root_path": "",
     }
     sent = []
+    received = False
 
     async def receive():
-        return {"type": "http.request", "body": body, "more_body": False}
+        # 只回一次 http.request，之后阻塞等待断开（FileResponse 会并发
+        # 监听 disconnect，重复回 http.request 会触发 Starlette 报错）
+        nonlocal received
+        if not received:
+            received = True
+            return {"type": "http.request", "body": body, "more_body": False}
+        await asyncio.Event().wait()
 
     async def send(message):
         sent.append(message)

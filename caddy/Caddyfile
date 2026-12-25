@@ -37,6 +37,23 @@
         }
         respond 403
     }
+    # 批3 管理员用量页与其外置脚本（CSP script-src 'self'）：与管理
+    # 接口同口径，仅本机/内网来源，其余 403；不加此 handle 会落到
+    # 前端注入层，页面与脚本均不可达
+    handle /admin/usage {
+        @admin_usage_internal remote_ip private_ranges
+        handle @admin_usage_internal {
+            reverse_proxy billing-service:8090
+        }
+        respond 403
+    }
+    handle /admin/usage.js {
+        @admin_usage_js_internal remote_ip private_ranges
+        handle @admin_usage_js_internal {
+            reverse_proxy billing-service:8090
+        }
+        respond 403
+    }
 
     # DeepTutor 原生后端 API 与 WebSocket（直连不经 HTML 注入层，零性能损耗）
     handle /api/* {

@@ -109,9 +109,15 @@ def usage_stats(db, days=7, granularity="day", top_users=20,
     by_user = grouped(TokenLedger.user_id, "user_id", "unknown",
                       limit=top_users)
 
-    # 时间桶：SQL 按 UTC 日聚合（func.date 在 SQLite/Postgres 均可用），
-    # week 在内存把日桶滚到 ISO 周一，避免方言相关的周截断函数。
-    day_dim = func.date(TokenLedger.created_at)
+    # 时间桶：SQL 按 UTC 日聚合；week 在内存把日桶滚到 ISO 周一，
+    # 避免方言相关的周截断函数。Postgres 的 date(timestamptz) 按会话
+    # 时区取日，非 UTC 会话会把 UTC 日边界附近的记录错位到相邻日，
+    # 故先 timezone('UTC', created_at) 转 UTC 墙钟再取日；SQLite 存
+    # naive UTC，直接 date() 即 UTC 日。
+    if db.bind is not None and db.bind.dialect.name == "postgresql":
+        day_dim = func.date(func.timezone("UTC", TokenLedger.created_at))
+    else:
+        day_dim = func.date(TokenLedger.created_at)
     daily = db.query(day_dim, *agg).filter(*filters) \
         .group_by(day_dim).order_by(day_dim.asc()).all()
     buckets = {}

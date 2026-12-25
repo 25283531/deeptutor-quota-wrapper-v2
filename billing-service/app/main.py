@@ -216,9 +216,10 @@ def apply_security_headers(response: Response, path: str, scheme: str = "http") 
         response.headers.setdefault(
             "Strict-Transport-Security", "max-age=31536000; includeSubDomains"
         )
-    if path.startswith("/api/") or path == "/vip":
+    if path.startswith("/api/") or path in ("/vip", "/admin/usage"):
         response.headers.setdefault("Cache-Control", "no-store")
-    elif path in ("/vip/widget.js", "/vip/vip.js", "/vip/vip.css"):
+    elif path in ("/vip/widget.js", "/vip/vip.js", "/vip/vip.css",
+                  "/admin/usage.js"):
         response.headers.setdefault("Cache-Control", "no-cache")
     content_type = response.headers.get("content-type", "")
     if content_type.startswith("text/html"):
@@ -2387,6 +2388,18 @@ def admin_usage_page():
         STATIC_DIR / "admin_usage.html",
         media_type="text/html",
         headers={"Cache-Control": "no-store"},
+    )
+
+
+@app.get("/admin/usage.js")
+def admin_usage_js():
+    """批3 管理员用量页脚本（外置文件）：页面 CSP 为 script-src 'self'
+    无 unsafe-inline，内联脚本会被浏览器拦截，故脚本独立成文件由
+    同源静态路由下发，不放宽 CSP。脚本无数据，数据仍走鉴权接口。"""
+    return FileResponse(
+        STATIC_DIR / "admin_usage.js",
+        media_type="application/javascript",
+        headers={"Cache-Control": "no-cache"},
     )
 
 

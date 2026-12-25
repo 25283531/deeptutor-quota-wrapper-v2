@@ -1,5 +1,7 @@
 """批3 用量统计：模型/功能/用户/时间聚合、legacy、筛选、参数校验。"""
 
+import asyncio
+import re
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -7,6 +9,8 @@ import pytest
 from app import main
 from app.database import TokenLedger
 from app.usage_stats import usage_stats
+from tests.helpers import ROOT
+from tests.test_asgi_payment import _asgi_call
 
 NOW = datetime(2026, 12, 25, 12, 0, tzinfo=timezone.utc)  # 周四
 
@@ -103,5 +107,69 @@ def test_admin_usage_endpoint_and_page(db_env):
     page = main.admin_usage_page()
     assert page.path.name == "admin_usage.html"
     html = (main.STATIC_DIR / "admin_usage.html").read_text(encoding="utf-8")
-    assert "/api/admin/usage_stats" in html and "X-Admin-Key" in html
-    assert "localStorage" not in html and "sessionStorage" not in html
+    # CSP script-src 'self' 无 unsafe-inline：脚本必须外置，内联会被拦截
+    assert '<script src="/admin/usage.js" defer></script>' in html
+    assert not re.search(r"<script(?![^>]*\bsrc=)", html)
+    assert "onclick=" not in html
+    js_resp = main.admin_usage_js()
+    assert js_resp.path.name == "admin_usage.js"
+    js = (main.STATIC_DIR / "admin_usage.js").read_text(encoding="utf-8")
+    assert "/api/admin/usage_stats" in js and "X-Admin-Key" in js
+    assert "localStorage" not in html + js
+    assert "sessionStorage" not in html + js
+    routes = {r.path for r in main.app.routes}
+    assert "/admin/usage" in routes and "/admin/usage.js" in routes
+
+
+def test_admin_usage_page_and_script_via_asgi(db_env):
+    """ASGI 全链：页面 CSP 不放宽、脚本同源可达、数据接口仍鉴权。"""
+    _seed(db_env.session)
+
+    def override_get_db():
+        yield db_env.session
+
+    main.app.dependency_overrides[main.get_db] = override_get_db
+    try:
+        status, headers, body = asyncio.run(
+            _asgi_call(main.app, "GET", "/admin/usage"))
+        assert status == 200
+        assert headers["content-type"].startswith("text/html")
+        assert headers["cache-control"] == "no-store"
+        csp = headers["content-security-policy"]
+        script_src = csp.split("script-src")[1].split(";")[0]
+        assert "'self'" in script_src and "'unsafe-inline'" not in script_src
+        html = body.decode("utf-8")
+        assert '<script src="/admin/usage.js" defer></script>' in html
+        assert not re.search(r"<script(?![^>]*\bsrc=)", html)
+
+        status, headers, body = asyncio.run(
+            _asgi_call(main.app, "GET", "/admin/usage.js"))
+        assert status == 200
+        assert "javascript" in headers["content-type"]
+        assert headers["cache-control"] == "no-cache"
+        assert b"/api/admin/usage_stats" in body
+        assert b"X-Admin-Key" in body
+
+        # 数据接口无密钥仍拒绝（页面/脚本公开不等于数据公开）
+        status, _, _ = asyncio.run(
+            _asgi_call(main.app, "GET", "/api/admin/usage_stats"))
+        assert status == 403
+    finally:
+        main.app.dependency_overrides.pop(main.get_db, None)
+
+
+def test_caddy_admin_usage_private_ranges():
+    """Caddy 资产断言：用量页与脚本仅内网来源，不落前端注入层。"""
+    caddy = (ROOT / "caddy" / "Caddyfile").read_text(encoding="utf-8")
+    for handle, matcher in (("handle /admin/usage {", "@admin_usage_internal"),
+                            ("handle /admin/usage.js {",
+                             "@admin_usage_js_internal")):
+        assert handle in caddy, handle
+        block = caddy.split(handle, 1)[1].split("\n    handle ", 1)[0]
+        assert f"{matcher} remote_ip private_ranges" in block
+        assert f"handle {matcher}" in block
+        assert "reverse_proxy billing-service:8090" in block
+        assert "respond 403" in block
+    # 不用通配吞掉 /admin/usagefoo 等相邻路径
+    assert "handle /admin/usage*" not in caddy
+    assert "handle /admin/*" not in caddy

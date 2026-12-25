@@ -78,7 +78,7 @@
 
 ### 安全响应头、限速与审计
 
-- **响应头**：billing-service 中间件统一返回 `X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY`、`Referrer-Policy`、`Permissions-Policy`、`Cross-Origin-Resource-Policy`；HTTPS 请求附带 HSTS。`/vip` 与 mock 收银台 HTML 使用 CSP（`script-src 'self'`，无 `unsafe-inline` 脚本）；`/api/*` 与 `/vip` 返回 `Cache-Control: no-store`，静态 JS/CSS 返回 `no-cache`。Caddy 全站补充 `nosniff`、`Referrer-Policy`、移除 `Server`，并将 `/vip` 路由收窄为 `/vip` 与 `/vip/*`（不再匹配 `/vipfoo`）。
+- **响应头**：billing-service 中间件统一返回 `X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY`、`Referrer-Policy`、`Permissions-Policy`、`Cross-Origin-Resource-Policy`；HTTPS 请求附带 HSTS。`/vip`、mock 收银台与 `/admin/usage` HTML 使用 CSP（`script-src 'self'`，无 `unsafe-inline` 脚本，脚本均外置同源文件）；`/api/*`、`/vip` 与 `/admin/usage` 返回 `Cache-Control: no-store`，静态 JS/CSS 返回 `no-cache`。Caddy 全站补充 `nosniff`、`Referrer-Policy`、移除 `Server`，并将 `/vip` 路由收窄为 `/vip` 与 `/vip/*`（不再匹配 `/vipfoo`）。
 - **限速**（应用层单进程滑动窗口，`RATE_LIMIT_ENABLED` 默认开启；多副本部署请在网关或 Redis 层限速）：
   - `/api/pay/notify/*`：300 次/分钟/IP，超限返回 429 纯文本 `fail`
   - `/api/pay/create`、`/api/pay/resume`、`/api/pay/mock_checkout`：30 次/分钟/IP
@@ -321,7 +321,9 @@
   （by_user 受 Top N 截断时除外）。
 - 参数：`days` 1–90（默认 7）、`granularity=day|week`（UTC 日桶 / ISO
   周桶，周一为桶首）、`top_users` 1–100（默认 20），可按 `user_id`/
-  `model`/`feature` 筛选；越界由 Query 校验拒绝（422）。
+  `model`/`feature` 筛选；越界由 Query 校验拒绝（422）。Postgres 日桶
+  用 `date(timezone('UTC', created_at))`，不随会话时区错位（embedded
+  PG 非 UTC 会话时区边界测试覆盖）；SQLite 存 naive UTC 直接取日。
 - 功能维度用批2 `feature` 快照列，历史 NULL/空归 `legacy` 桶
   （`feature=legacy` 可单独筛），不伪造；退款冲销/debt 等非 usage 行
   不计入调用量。聚合走 SQL GROUP BY，复用
@@ -330,8 +332,12 @@
   `ix_token_ledger_entry_feature_created`（迁移幂等纯增量，回滚=回退
   代码，索引保留无害；无新表无回填）。
 - 管理员页面 `GET /admin/usage`（静态壳无数据）：页面内填 Admin Key
-  后请求上述接口渲染四维表，密钥只存页面内存不落 storage。批2
-  `feature_usage` 观察接口保留不变。
+  后请求上述接口渲染四维表，密钥只存页面内存不落 storage。脚本外置
+  为 `GET /admin/usage.js` 同源静态路由（页面 CSP `script-src 'self'`
+  无 `unsafe-inline`，内联脚本会被拦截，不放宽 CSP）；Caddy 对
+  `/admin/usage` 与 `/admin/usage.js` 均加 `private_ranges` 内网限制
+  （其余 403），与 `/api/admin/*` 同口径。批2 `feature_usage` 观察
+  接口保留不变。
 
   | 编号 | 项 | 实现 | 状态 |
   |------|----|------|------|
