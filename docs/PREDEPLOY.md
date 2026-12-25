@@ -7,9 +7,11 @@
 ## 1. 真实镜像冒烟（锁定 digest）
 
 - [ ] 拉取锁定镜像并核对 digest：`docker pull ghcr.io/hkuds/deeptutor:1.7.7@sha256:288c5a731cfbeed951a5676101372ef076db789cd1858e1ced6e9b84086af594`，`docker images --digests` 与 compose/.env 一致。
-- [ ] 沙箱起全栈（mock 支付、假模型 key）：`docker compose up -d`，各服务 healthcheck 全绿。
+- [ ] 沙箱起全栈（mock 支付 + mock 上游或沙箱 key，**不用假 key 冒充真实上游**：上游指向本地 mock 服务或渠道沙箱，`UPSTREAM_OPENAI_API_KEY` 只填沙箱 key）：`docker compose up -d`，各服务 healthcheck 全绿。
+- [ ] billing 不可达 fail-closed 实测：沙箱内停 billing-service 后发起新的模型调用（chat/WS），须被拒绝（不放行、不扣费）；已开始的流式可完成，非模型页面不受影响；恢复 billing 后新调用恢复正常且账本无幽灵扣费。证据留存拒绝响应与账本查询。
 - [ ] 原生登录：真实账号登录 DeepTutor，抓 JWT 解 payload，记录 claim 集合（uid claim 名、exp、iss、aud）与 Cookie 名（预期 `pb_auth`）。
 - [ ] 守卫路径身份透传：`/api/chat`、`/api/solve`、`/api/research`、`/api/question`、WS 均带签名身份，未登录/伪造头被拒（fail-closed）。
+- [ ] WS 功能路由核对：Caddy `handle /ws*` 直连 deeptutor:8001（不经注入层）；overlay `FEATURE_PATH_MAP` 中 `/ws` 与 `/api/ws` 均登记功能 `chat`（倍率 1.0），实测 WS 一轮后账本 usage 行 `feature=chat`，不得落 legacy/未知功能；WS token 仅 websocket scope 可用、过期 token 被拒。
 - [ ] 悬浮球注入：页面含 `/vip/widget.js`，点击打开会员页，`/api/vip/me` 返回正确 tier/余额。
 - [ ] WS 连接：建立 WS 对话一轮，租约 acquire/refresh/release 正常，断开后槽位释放。
 - [ ] 模型别名：`tutor-fast`/`tutor-pro` 经 LiteLLM 各调一次，账本落 usage 行（feature/model/multiplier 快照齐）。
@@ -51,21 +53,51 @@
 - [ ] `ADMIN_ALLOWED_CIDRS` 填管理来源网段；公网可达且未配置时启动拒绝已验证。
 - [ ] mock 守卫：公网组合（wildcard SITE_ADDRESS/非本地 PUBLIC_BASE_URL + mock）启动拒绝；生产 `ALLOW_MOCK_PAYMENTS=false`。
 - [ ] `SITE_ADDRESS`=真实域名，Caddy 证书签发成功，`curl -I https://域名` 核 HSTS/安全头；`/admin/usage` 仅内网。
+- [ ] Caddy 请求体上限 10MB 核对：`caddy/Caddyfile` 全站 `request_body { max_size 10MB }` 在位且 `caddy validate` 通过；实测 >10MB 请求体被拒（413/连接拒绝）、正常大小请求不受影响；注意支付回调另有应用层 `PAYMENT_CALLBACK_MAX_BODY_BYTES`（默认 16384）更严上限，两层不互相替代。
+- [ ] `/admin/usage` 双向实测（缺一不可）：内网来源 `GET /admin/usage` 与 `/admin/usage.js` 均 200、页面可加载四维表（填 Admin Key 后）；公网来源（非 private_ranges，如外部网络/手机流量）同两路径均 **403**，且 `/api/admin/*` 公网同样 403；`/admin/usagefoo` 不被通配吞掉。证据留存两边 curl 状态码与来源说明。
 - [ ] 备份恢复演练：`scripts/backup.sh` 真跑，归档含 `billing/billing.db`，解包 `PRAGMA integrity_check=ok` 且行数据可读；PG 部署另做 pg_dump 演练。
 - [ ] 死信卷：billing 与 litellm 共用持久卷且可写，启动无告警；死信 list/action 内网可达。
-- [ ] 密钥最小注入：各服务只拿所需密钥，无跨服务扩散；`.env` 权限 600。
+- [ ] 密钥最小注入逐服务清单（对照 `docker-compose.yml` 逐项打勾，`docker compose config` 脱敏核对；多一个少一个都登记）：
+
+  | 服务 | 只应注入的密钥 | 不应出现 |
+  |---|---|---|
+  | caddy | 无（仅 `SITE_ADDRESS`） | 任何业务密钥 |
+  | frontend-injector | 无 | 任何业务密钥 |
+  | deeptutor（overlay） | `INTERNAL_API_SECRET`、`DEEPTUTOR_JWT_SECRET`、`LLM_API_KEY`（=LiteLLM master key 的调用凭据） | `ADMIN_API_KEY`、支付渠道密钥、上游 key |
+  | billing-service | `DATABASE_URL`、`INTERNAL_API_SECRET`、`DEEPTUTOR_JWT_SECRET`、`ADMIN_API_KEY`、`LITELLM_MASTER_KEY`、`UPSTREAM_OPENAI_API_KEY`、`EPAY_KEY`、`XUNHU_APPID`/`XUNHU_APPSECRET` | —（密钥汇聚点，权限最严） |
+  | litellm | `INTERNAL_API_SECRET`、`LITELLM_MASTER_KEY`、`UPSTREAM_OPENAI_API_KEY` | `ADMIN_API_KEY`、`DEEPTUTOR_JWT_SECRET`、支付渠道密钥、DB 连接串 |
+  | redis | 无（内网无密码口径，靠网络隔离；如改加密码须同步 billing `REDIS_URL` 并登记） | 任何业务密钥 |
+
+  `.env` 权限 600、不进仓库；沙箱用 mock 上游/沙箱 key 时与生产密钥严格分离，沙箱 `.env` 不得复用生产值。
 - 通过标准：逐项核对记录齐全，演练通过。
 - 证据：配置清单（脱敏）、备份演练输出、curl 头。
 - 回滚：配置版本回退 + 备份恢复。
 
-## 6. 真实支付开启门槛与回滚
+## 6. 两层门槛与两次独立确认
 
-门槛（全满足才开）：
-- [ ] 第 1–5 项全过且证据存档；小江复核、小光验收、张晓辉确认。
-- [ ] 支付渠道沙箱全链（建单/回调/退款/迟到/重复回调）通过，回调验签与时间窗开启。
-- [ ] 对账与告警就位：订单/账本对账可查，迟到队列有人巡检（24h 目标），metrics 可见。
-- [ ] 先小流量/白名单开启，观察一周（功能倍率命中率、死信量、退款率）再扩围。
-回滚：
-- [ ] 一键关真实支付（切回 mock/关闭下单入口），已支付订单履约不受影响。
-- [ ] 代码回滚到上一 main，配置回滚，DB 用部署前备份恢复（先停写）。
-- [ ] 回滚后复验登录、me、账本只读查询。
+门槛分两层，**两次独立确认**，前一层确认不自动授权后一层：
+
+### 第一层：部署/切流量门槛（不含真实支付）
+- [ ] 第 1–5 项全过且证据存档（真实镜像冒烟、PG 死锁 20 轮全绿、iss/aud、uid、配置/密钥/Caddy/双向实测）。
+- [ ] 小江复核、小光验收。
+- [ ] **张晓辉第一次独立确认**：仅确认部署/切流量（此时 `ALLOW_MOCK_PAYMENTS=false` 且真实渠道未启用或下单入口关闭），记录确认时间与范围。
+
+### 第二层：真实支付开启门槛（在第一层已稳定运行后另行确认）
+- [ ] 支付渠道沙箱全链（建单/回调/退款/迟到/重复回调）通过，回调验签与时间窗开启；沙箱 key 与生产商户参数分离核对。
+- [ ] 对账与告警就位：订单/账本对账可查，迟到队列有人巡检（24h 目标），metrics 可见，死信巡检责任人明确。
+- [ ] **张晓辉第二次独立确认**：单独确认开真实支付（与部署确认分开记录，不得以部署确认代替），记录渠道、开启范围（先小流量/白名单）。
+- [ ] 先小流量/白名单开启，观察一周（功能倍率命中率、死信量、退款率）再扩围，扩围另行同步小光。
+
+## 7. 回滚（实际关停步骤 + 沙箱演练 DB 约束）
+
+实际关停（按序执行，先止血后恢复）：
+- [ ] 1. 关真实支付：`PAYMENT_PROVIDER` 切回 mock 且 `ALLOW_MOCK_PAYMENTS=false`（或关闭下单入口），重启 billing-service；验证新建单被拒、已支付订单履约与回调处理不受影响、迟到队列只入队不自动履约。
+- [ ] 2. 止流量：Caddy 切回维护页/上一版本配置或摘除域名解析，切流量前先公告；保留 `/api/pay/*` 回调可达以便渠道重试落迟到队列，不直接断回调。
+- [ ] 3. 停写：停 billing-service 与 litellm 扣费路径（或置只读），确认无在途履约/扣费事务后再动 DB。
+- [ ] 4. 代码/配置回滚到上一 main 与上一版 `.env`（脱敏 diff 存档），重启后复验登录、`/api/vip/me`、账本只读查询、悬浮球。
+- [ ] 5. DB 恢复（仅确需时）：用部署前备份恢复，恢复前先对现状再做一次备份留证；恢复后核对订单/账本/权益行数与关键余额抽查，对账差异登记人工处置，不静默覆盖已支付订单。
+
+沙箱演练 DB 约束（演练不得触碰生产数据）：
+- [ ] 恢复演练只在沙箱/临时实例与沙箱 DB 上做，`DATABASE_URL`/`DATA_ROOT` 指向沙箱目录，演练前打印并核对目标路径，禁止对生产 DB 执行恢复/覆盖类命令。
+- [ ] 演练备份用脱敏或沙箱生成数据；如用生产备份副本演练，须加密存放、演练后销毁，`.env` 与密钥不随备份副本扩散。
+- [ ] 演练结论（恢复时长、integrity_check、行数核对）存档后，才算第 5 项备份演练通过；未演练不得宣称可回滚。
