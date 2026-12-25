@@ -11,4 +11,7 @@ RUN mkdir -p /data
 EXPOSE 8090
 HEALTHCHECK --interval=15s --timeout=5s --start-period=20s --retries=5 \
   CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8090/health', timeout=3)"
-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8090"]
+# SQLite 单 worker 写死（WAL+busy_timeout 见 app/database.py）：多 worker/
+# 多副本写同一 SQLite 会放大锁竞争与 nonce/限速单进程口径失效；
+# 扩容先切 PostgreSQL 并过死锁门槛，不得只改 workers 数
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8090", "--workers", "1"]

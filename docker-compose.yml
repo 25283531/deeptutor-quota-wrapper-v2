@@ -84,6 +84,9 @@ services:
     build:
       context: ./billing-service
     restart: unless-stopped
+    # SQLite 单 worker/单副本写死（与 Dockerfile CMD 一致）：不得
+    # --scale billing-service>1 或改 workers>1；扩容先切 PG 过门槛
+    command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8090", "--workers", "1"]
     environment:
       - DATABASE_URL=${DATABASE_URL:-sqlite:////data/billing.db}
       - REDIS_URL=redis://redis:6379/0
@@ -111,6 +114,8 @@ services:
       - MIN_BALANCE_THRESHOLD_TOKENS=${MIN_BALANCE_THRESHOLD_TOKENS:-5000}
       - MAX_SINGLE_REQUEST_OUTPUT_TOKENS=${MAX_SINGLE_REQUEST_OUTPUT_TOKENS:-32000}
       - MAX_EXPOSURE_TOKENS_PER_USER=${MAX_EXPOSURE_TOKENS_PER_USER:-1000000}
+      # 注册赠送可关：第一层白名单内测设 SIGNUP_BONUS_TOKENS=0
+      - SIGNUP_BONUS_TOKENS=${SIGNUP_BONUS_TOKENS:-50000}
       - FEATURE_MULTIPLIERS_JSON=${FEATURE_MULTIPLIERS_JSON:-}
       - FEATURE_MIN_TOKENS_JSON=${FEATURE_MIN_TOKENS_JSON:-}
       - PUBLIC_BASE_URL=${PUBLIC_BASE_URL:-http://localhost}

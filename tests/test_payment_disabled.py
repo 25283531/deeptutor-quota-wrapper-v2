@@ -1,5 +1,6 @@
 """PAYMENT_PROVIDER=disabled（部署第一层支付关闭）：守卫跳双渠道、
-create/resume 503+审计不建单、notify 拒绝审计不履约、me 正常。"""
+create/resume 503+审计不建单、notify 验签后入迟到队列不履约
+（伪造验签失败拒绝）、注册赠送可关、me 正常。"""
 
 import asyncio
 from urllib.parse import urlencode
@@ -8,8 +9,8 @@ import pytest
 
 from app import config as cfg
 from app import main, payment
-from app.database import AuditLog, PaymentOrder, UserQuota
-from tests.helpers import jwt_headers
+from app.database import AuditLog, LatePaymentCase, PaymentOrder, UserQuota
+from tests.helpers import jwt_headers, signed_epay_params, signed_xunhu_params
 from tests.test_asgi_payment import _asgi_call
 
 
@@ -17,7 +18,7 @@ from tests.test_asgi_payment import _asgi_call
 def disabled_cfg(monkeypatch):
     monkeypatch.setattr(cfg, "PAYMENT_PROVIDER", "disabled")
     monkeypatch.setattr(cfg, "ALLOW_MOCK_PAYMENTS", False)
-    monkeypatch.setattr(cfg, "PUBLIC_BASE_URL", "http://250886.xyz:8080")
+    monkeypatch.setattr(cfg, "PUBLIC_BASE_URL", "http://250886.xyz:18080")
     monkeypatch.setattr(cfg, "ADMIN_ALLOWED_CIDRS", "127.0.0.1/32")
     return monkeypatch
 
@@ -52,7 +53,7 @@ def test_guard_disabled_rejects_mock_switch_and_local_url(disabled_cfg, monkeypa
     with pytest.raises(RuntimeError, match="ALLOW_MOCK_PAYMENTS=false"):
         cfg.validate_runtime_config()
     monkeypatch.setattr(cfg, "ALLOW_MOCK_PAYMENTS", False)
-    monkeypatch.setattr(cfg, "PUBLIC_BASE_URL", "http://localhost:8080")
+    monkeypatch.setattr(cfg, "PUBLIC_BASE_URL", "http://localhost:18080")
     with pytest.raises(RuntimeError, match="PUBLIC_BASE_URL"):
         cfg.validate_runtime_config()
 
@@ -102,39 +103,102 @@ def test_create_resume_503_audit_no_order_via_asgi(asgi_app, db_env, disabled_cf
     assert all(a.actor == "u-disabled" for a in audits)
 
 
-def test_notify_all_channels_rejected_no_fulfill_via_asgi(
+def test_notify_signed_queued_not_fulfilled_via_asgi(
         asgi_app, db_env, disabled_cfg):
+    """disabled 期真实渠道回调：验签照常，已验签成功回调入迟到队列
+    回 success 止重试、不自动履约；不得一刀切 503 丢弃已支付事实。"""
     session = db_env.session
-    session.add(PaymentOrder(
-        order_no="DT-DISABLED", user_id="u-disabled", sku_id="pro_monthly",
-        title="t", amount_fen=1990, provider="epay", status="pending"))
+    for order_no, provider in (("DT-DIS-EPAY", "epay"), ("DT-DIS-XUNHU", "xunhu")):
+        session.add(PaymentOrder(
+            order_no=order_no, user_id="u-disabled", sku_id="pro_monthly",
+            title="t", amount_fen=1990, provider=provider, status="pending",
+            grant_tokens=1_200_000, snapshot_tier="pro", snapshot_tier_days=30))
     session.commit()
 
     cases = [
-        ("POST", "/api/pay/notify/mock",
-         urlencode({"order_no": "DT-DISABLED", "token": "x"}).encode()),
-        ("POST", "/api/pay/notify/epay",
-         urlencode({"out_trade_no": "DT-DISABLED", "trade_status": "TRADE_SUCCESS",
-                    "money": "19.90", "pid": "1001", "trade_no": "T1"}).encode()),
-        ("POST", "/api/pay/notify/xunhu",
-         urlencode({"trade_order_id": "DT-DISABLED", "status": "OD",
-                    "total_fee": "19.90", "transaction_id": "T2"}).encode()),
+        ("/api/pay/notify/epay",
+         urlencode(signed_epay_params("DT-DIS-EPAY", money="19.90")).encode()),
+        ("/api/pay/notify/xunhu",
+         urlencode(signed_xunhu_params(
+             "DT-DIS-XUNHU", total_fee="19.90")).encode()),
     ]
-    for method, path, body in cases:
+    for path, body in cases:
         status, _, resp = asyncio.run(_asgi_call(
-            asgi_app, method, path, body=body,
+            asgi_app, "POST", path, body=body,
             headers={"content-type": "application/x-www-form-urlencoded"}))
-        assert status == 503 and resp == b"fail", path
+        assert status == 200 and resp == b"success", path
+        # 重放同一已验签回调：幂等入队确认，不双入队不履约
+        status, _, resp = asyncio.run(_asgi_call(
+            asgi_app, "POST", path, body=body,
+            headers={"content-type": "application/x-www-form-urlencoded"}))
+        assert status == 200 and resp == b"success", path
 
     session.expire_all()
-    order = session.query(PaymentOrder).filter_by(order_no="DT-DISABLED").first()
-    assert order.status == "pending" and order.trade_no is None
+    for order_no in ("DT-DIS-EPAY", "DT-DIS-XUNHU"):
+        order = session.query(PaymentOrder).filter_by(order_no=order_no).first()
+        assert order.status == "closed"  # 关停期关闭防续付双付
+        assert order.late_payment_status == "queued"
+        assert order.trade_no
+    cases_rows = session.query(LatePaymentCase).all()
+    assert len(cases_rows) == 2
+    assert {c.status for c in cases_rows} == {"queued"}
+    assert {c.paid_amount_fen for c in cases_rows} == {1990}
+    # 不自动履约：无用户建档/发额度
     assert session.query(UserQuota).filter_by(user_id="u-disabled").first() is None
     audits = (session.query(AuditLog)
-              .filter_by(action="pay.disabled_rejected").all())
-    assert len(audits) == 3
-    assert {a.actor for a in audits} == {
-        "gateway:mock", "gateway:epay", "gateway:xunhu"}
+              .filter_by(action="pay.late_payment_queued").all())
+    assert audits and all("reason=payments_disabled" in a.detail for a in audits)
+
+
+def test_notify_forged_signature_rejected_via_asgi(
+        asgi_app, db_env, disabled_cfg):
+    """伪造/无签名回调验签失败拒绝+审计，不入队不履约（与 disabled
+    一刀切拒绝的区别：拒绝理由是验签失败）。mock 非真实渠道 404。"""
+    session = db_env.session
+    session.add(PaymentOrder(
+        order_no="DT-DIS-FORGE", user_id="u-disabled", sku_id="pro_monthly",
+        title="t", amount_fen=1990, provider="epay", status="pending"))
+    session.commit()
+
+    forged = signed_epay_params("DT-DIS-FORGE", money="19.90")
+    forged["sign"] = "0" * 32
+    status, _, resp = asyncio.run(_asgi_call(
+        asgi_app, "POST", "/api/pay/notify/epay",
+        body=urlencode(forged).encode(),
+        headers={"content-type": "application/x-www-form-urlencoded"}))
+    assert status == 400 and resp == b"fail"
+
+    status, _, _ = asyncio.run(_asgi_call(
+        asgi_app, "POST", "/api/pay/notify/mock",
+        body=urlencode({"order_no": "DT-DIS-FORGE", "token": "x"}).encode(),
+        headers={"content-type": "application/x-www-form-urlencoded"}))
+    assert status == 404
+
+    session.expire_all()
+    order = session.query(PaymentOrder).filter_by(order_no="DT-DIS-FORGE").first()
+    assert order.status == "pending" and order.trade_no is None
+    assert session.query(LatePaymentCase).count() == 0
+    audit = (session.query(AuditLog)
+             .filter_by(action="pay.callback_rejected", target="DT-DIS-FORGE")
+             .first())
+    assert audit is not None and "reason=bad_signature" in audit.detail
+
+
+def test_signup_bonus_can_be_disabled(db_env, monkeypatch):
+    """注册赠送实测可关闭：SIGNUP_BONUS_TOKENS=0 新建档余额 0；
+    默认口径 50000；负数启动守卫拒绝。"""
+    monkeypatch.setattr(cfg, "SIGNUP_BONUS_TOKENS", 0)
+    user = main.get_or_create_user(db_env.session, "u-no-bonus")
+    assert user.token_balance == 0
+    monkeypatch.setattr(cfg, "SIGNUP_BONUS_TOKENS", 50_000)
+    user2 = main.get_or_create_user(db_env.session, "u-with-bonus")
+    assert user2.token_balance == 50_000
+    # 已建档用户不追溯
+    again = main.get_or_create_user(db_env.session, "u-no-bonus")
+    assert again.token_balance == 0
+    monkeypatch.setattr(cfg, "SIGNUP_BONUS_TOKENS", -1)
+    with pytest.raises(RuntimeError, match="SIGNUP_BONUS_TOKENS"):
+        cfg.validate_runtime_config()
 
 
 def test_vip_me_and_mock_checkout_in_disabled(asgi_app, db_env, disabled_cfg):

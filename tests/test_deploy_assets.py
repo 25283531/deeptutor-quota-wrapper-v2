@@ -92,6 +92,19 @@ def test_images_pinned_by_digest():
     assert re.search(r"DEEPTUTOR_IMAGE_TAG=1\.7\.7@sha256:[0-9a-f]{64}", env_raw)
 
 
+def test_billing_sqlite_single_worker_and_signup_bonus_env():
+    svc = _compose()["services"]["billing-service"]
+    cmd = " ".join(str(x) for x in svc["command"])
+    assert "--workers 1" in cmd
+    dockerfile = (ROOT / "billing-service" / "Dockerfile").read_text(encoding="utf-8")
+    assert '"--workers", "1"' in dockerfile
+    env = "\n".join(str(x) for x in svc["environment"])
+    assert "SIGNUP_BONUS_TOKENS=${SIGNUP_BONUS_TOKENS:-50000}" in env
+    db_py = (ROOT / "billing-service" / "app" / "database.py").read_text(encoding="utf-8")
+    assert "PRAGMA journal_mode=WAL" in db_py
+    assert "PRAGMA busy_timeout=30000" in db_py
+
+
 def test_redis_persistent_and_memory_bounded():
     redis_svc = _compose()["services"]["redis"]
     cmd = " ".join(str(x) for x in redis_svc["command"])

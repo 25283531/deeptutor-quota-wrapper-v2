@@ -201,6 +201,10 @@ def _env_int(name: str, default: int) -> int:
         )
 
 
+# 新用户首次建档一次性赠送（free 档）：env 可关（=0），部署第一层
+# 白名单内测建议设 0，防任何能访问入口者注册即刷额度；改值只影响
+# 之后新建档用户，不追溯已建档余额。负数/过大由启动守卫拒绝。
+SIGNUP_BONUS_TOKENS = _env_int("SIGNUP_BONUS_TOKENS", 50_000)
 # 待支付订单有效期（分钟，审计 TTL 放宽：默认 30→120），超时自动关闭，
 # 关闭后不可续付；关闭后到达的成功回调进迟到付款异常队列人工处置
 ORDER_TTL_MINUTES = _env_int("ORDER_TTL_MINUTES", 120)
@@ -331,8 +335,11 @@ def public_exposure_reasons() -> List[str]:
 
 def payments_disabled() -> bool:
     """支付关闭模式（部署第一层）：PAYMENT_PROVIDER=disabled 时不建单、
-    不续付、回调拒绝不履约；守卫跳过双渠道商户密钥（服务器不放未启用
-    渠道的假密钥），通用密钥与公网 PUBLIC_BASE_URL 仍强制。"""
+    不续付；真实渠道回调仍验签，已验签成功回调不自动履约、入迟到
+    队列人工处置（不得一刀切拒绝丢弃已支付事实）；守卫跳过双渠道
+    商户密钥（服务器不放未启用渠道的假密钥；已启用过支付再关停时
+    须保留真实商户参数供回调验签），通用密钥与公网 PUBLIC_BASE_URL
+    仍强制。"""
     return PAYMENT_PROVIDER == "disabled"
 
 
@@ -465,6 +472,11 @@ def validate_runtime_config() -> None:
         )
     if LEASE_MAX_REFRESH_COUNT < 1:
         errors.append("LEASE_MAX_REFRESH_COUNT 必须不少于 1：请在 .env 中修正（如 60）后重启")
+    if not (0 <= SIGNUP_BONUS_TOKENS <= 10_000_000):
+        errors.append(
+            f"SIGNUP_BONUS_TOKENS={SIGNUP_BONUS_TOKENS} 必须在 0~10000000 之间"
+            "（0=关闭注册赠送）：请在 .env 中修正后重启"
+        )
     if not (1 <= ORDER_TTL_MINUTES <= 1440):
         errors.append(f"ORDER_TTL_MINUTES={ORDER_TTL_MINUTES} 必须在 1~1440 分钟之间：请在 .env 中修正（如 120）后重启")
 

@@ -6,7 +6,7 @@
 
 ## 1. 真实镜像冒烟（锁定 digest）
 
-- [ ] 拉取锁定镜像并核对 digest：`docker pull ghcr.io/hkuds/deeptutor:1.7.7@sha256:288c5a731cfbeed951a5676101372ef076db789cd1858e1ced6e9b84086af594`，`docker images --digests` 与 compose/.env 一致。
+- [ ] 拉取锁定镜像并核对 digest（目标服务器 GHCR 已实测可达，仍须预拉全量并核 digest，拉取失败才走 CCR 中转/离线包备选）：`docker pull ghcr.io/hkuds/deeptutor:1.7.7@sha256:288c5a731cfbeed951a5676101372ef076db789cd1858e1ced6e9b84086af594`，`docker images --digests` 与 compose/.env 一致。
 - [ ] 沙箱起全栈（mock 支付 + mock 上游或沙箱 key，**不用假 key 冒充真实上游**：上游指向本地 mock 服务或渠道沙箱，`UPSTREAM_OPENAI_API_KEY` 只填沙箱 key）：`docker compose up -d`，各服务 healthcheck 全绿。
 - [ ] billing 不可达 fail-closed 实测：沙箱内停 billing-service 后发起新的模型调用（chat/WS），须被拒绝（不放行、不扣费）；已开始的流式可完成，非模型页面不受影响；恢复 billing 后新调用恢复正常且账本无幽灵扣费。证据留存拒绝响应与账本查询。
 - [ ] 原生登录：真实账号登录 DeepTutor，抓 JWT 解 payload，记录 claim 集合（uid claim 名、exp、iss、aud）与 Cookie 名（预期 `pb_auth`）。
@@ -24,10 +24,10 @@
 ## 2. PG 死锁复核（中级，部署前处置）
 
 背景：embedded PG 连跑时 H3 并发履约用例出现 `DeadlockDetected` 并复现。
-- [ ] 在 embedded/沙箱 PG 上连跑 H3 PG 并发：**20 轮 × 6 并发全绿**才关闭。
+- [ ] SQLite 先行口径（已拍板）：第一层用 SQLite 单 worker/单副本时本项**不关闭、登记顺延**，改做 SQLite 并发冒烟（并发回调只履约/入队一次、并发扣费账本对平）作第一层证据；切 PG 前仍须在 embedded/沙箱 PG 上连跑 H3 PG 并发 **20 轮 × 6 并发全绿**才关闭，未过不切，不得宣称 PG 死锁已关闭。
   命令示例：`for i in $(seq 1 20); do DT_PG_TEST_URL=<pg-url> python -m pytest tests/test_postgres_h3.py -q || break; done`
 - [ ] 若再现死锁：记录死锁日志（参与事务、锁顺序），复核履约/权益/账本写入顺序统一（订单行→用户行→权益→账本），修后重跑 20 轮。
-- 通过标准：20/20 全绿，无 DeadlockDetected。
+- 通过标准：切 PG 时 20/20 全绿，无 DeadlockDetected；SQLite 第一层以并发冒烟+单 worker/WAL 核对为准。
 - 证据：20 轮输出存档。
 - 回滚：未过则不切 PG 生产，继续 SQLite/沙箱。
 
@@ -52,13 +52,13 @@
 
 - [ ] `TRUSTED_PROXY_CIDRS` 只填 Caddy 容器实际网段（`docker network inspect` 查子网），不填整个 RFC1918，默认仅回环。
 - [ ] `ADMIN_ALLOWED_CIDRS` 填管理来源网段；公网可达且未配置时启动拒绝已验证。
-- [ ] mock 守卫：公网组合（wildcard SITE_ADDRESS/非本地 PUBLIC_BASE_URL + mock）启动拒绝；生产 `ALLOW_MOCK_PAYMENTS=false`。第一层支付关闭用 `PAYMENT_PROVIDER=disabled`（守卫跳双渠道密钥、建单/续付 503+审计、回调拒绝不履约），服务器不放未启用渠道假密钥；实测 create/resume 503、notify 拒绝、`/api/vip/me` 正常并留审计证据。
-- [ ] `SITE_ADDRESS`=真实域名，Caddy 证书签发成功，`curl -I https://域名` 核 HSTS/安全头；`/admin/usage` 仅内网。
+- [ ] mock 守卫：公网组合（wildcard SITE_ADDRESS/非本地 PUBLIC_BASE_URL + mock）启动拒绝；生产 `ALLOW_MOCK_PAYMENTS=false`。第一层支付关闭用 `PAYMENT_PROVIDER=disabled`（守卫跳双渠道密钥、建单/续付 503+审计），未启用过支付的服务器不放假密钥、已启用再关停保留真实商户参数供验签；实测 create/resume 503、已验签 notify 入迟到队列不履约回 success、伪造 notify 验签失败拒绝、`/api/vip/me` 正常并留审计证据。
+- [ ] 站点地址与 TLS：有备案/443 可达时 `SITE_ADDRESS`=真实域名、Caddy 证书签发成功、`curl -I https://域名` 核 HSTS/安全头；无备案第一层按下方 5.1 阶段 B 形态（隧道或 8443 TLS），不得以明文端口登录/管理冒充已上线。`/admin/usage` 仅内网/隧道。
 - [ ] Caddy 大文件需求核对（先核需求再定上限）：确认 DeepTutor 原生上传（教材/附件/图片等）实际业务最大文件、前端与上游各自限制；若业务需 >10MB，部署前评估并调整 `request_body max_size`（登记新值与理由、同步本清单与 README），不得部署后才发现上传全挂；若确认 ≤10MB，记录依据（产品口径/原生限制）存档。
 - [ ] Caddy 请求体上限 10MB 核对：`caddy/Caddyfile` 全站 `request_body { max_size 10MB }` 在位且 `caddy validate` 通过；注意支付回调另有应用层 `PAYMENT_CALLBACK_MAX_BODY_BYTES`（默认 16384）更严上限，两层不互相替代。
 - [ ] 接近上限上传冒烟（真实镜像+Caddy 全链）：用接近上限的文件（如 9MB 左右、或调整后上限的 90%）经真实上传入口上传，须成功落盘并可被后续流程读取/解析；略超上限（如 11MB）须被拒（413/连接拒绝）且前端报错可理解、不挂死不白屏；正常小文件与普通请求不受影响。证据：文件大小、状态码、耗时与前端表现记录。
 - [ ] `/admin/usage` 双向实测（缺一不可）：内网来源 `GET /admin/usage` 与 `/admin/usage.js` 均 200、页面可加载四维表（填 Admin Key 后）；公网来源（非 private_ranges，如外部网络/手机流量）同两路径均 **403**，且 `/api/admin/*` 公网同样 403；`/admin/usagefoo` 不被通配吞掉。证据留存两边 curl 状态码与来源说明。
-- [ ] 备份恢复演练：`scripts/backup.sh` 真跑，归档含 `billing/billing.db`，解包 `PRAGMA integrity_check=ok` 且行数据可读；PG 部署另做 pg_dump 演练。
+- [ ] SQLite 单 worker+WAL+备份演练：核 Dockerfile/compose 均 `--workers 1` 且 billing 单副本（不 `--scale>1`）；`PRAGMA journal_mode` 为 `wal`、`busy_timeout` 为 30000；`scripts/backup.sh` 真跑，归档含 `billing/billing.db`，解包到临时目录 `PRAGMA integrity_check=ok` 且订单/账本行数可读，记录演练日期与归档名；PG 部署另做 pg_dump 演练。
 - [ ] 死信卷：billing 与 litellm 共用持久卷且可写，启动无告警；死信 list/action 内网可达。
 - [ ] 密钥最小注入逐服务清单（对照 `docker-compose.yml` 逐项打勾，`docker compose config` 脱敏核对；多一个少一个都登记）：
 
@@ -76,12 +76,22 @@
 - 证据：配置清单（脱敏）、备份演练输出、curl 头。
 - 回滚：配置版本可直接回退并复验；备份/DB 恢复一律按第 7 项步骤 5 的硬约束执行（含已支付写入导出补录，否则不恢复 DB），不得在本项直接恢复覆盖。
 
+### 5.1 目标服务器第一层形态（阶段 B，服务器事实已核）
+
+服务器事实：国内腾讯云 2核4G/70G/6Mbps、域名 `250886.xyz` 无备案；**8080 已被占用，第一层改 `HTTP_PORT=18080`**；可用内存约 **2.3G**；**GHCR 可达**（仍预拉核 digest，CCR/离线包仅作失败备选）。
+
+- [ ] **明文禁登录/管理**：`http://250886.xyz:18080` 明文禁止登录与管理（口令/JWT/Admin Key 不得明文传输），安全组不对公网开放 18080（仅隧道落点/健康核对）。阶段 B 登录/管理二选一并实测留证：① SSH 隧道 `ssh -L 18080:127.0.0.1:18080 <server>` → `http://localhost:18080` 登录+`/admin/usage`（仅管理员/SSH 白名单）；② 8443 TLS：`HTTPS_PORT=8443`+DNS-01 签发或外部证书挂载（现 caddy 镜像无 DNS 插件，须换插件镜像或改 Caddyfile `tls` 挂载并 `caddy validate`），`https://250886.xyz:8443` 登录，白名单安全组限源 IP。未完成其一不得开放登录。
+- [ ] 配置口径：`SITE_ADDRESS=:80`（容器内监听，宿主机映射 18080）、`HTTP_PORT=18080`、`HTTPS_PORT=8443`、`PUBLIC_BASE_URL=http://250886.xyz:18080`（disabled 守卫公网口径；该明文 URL 不得用于登录/管理，8443 TLS 形态改 `https://250886.xyz:8443`）、`PAYMENT_PROVIDER=disabled`、`ALLOW_MOCK_PAYMENTS=false`、`SIGNUP_BONUS_TOKENS=0`。
+- [ ] 注册赠送实测可关闭：`SIGNUP_BONUS_TOKENS=0` 起栈后新注册/首次建档用户余额为 0（`/api/vip/me` 留证），已建档用户余额不变；恢复赠送须改值重启且只影响之后新建档。
+- [ ] 内存限额按可用 2.3G 收紧（服务器本地 override，不改仓库 compose；限额为上限非预留）：deeptutor 1024m、litellm 576m、billing-service 320m、redis 160m、caddy 64m、frontend-injector 32m（合计约 2.18G），日志 json-file 10m×3，2G swap 仅缓冲；上线巡检 `docker stats`/OOM，触顶先限并发/白名单再谈升配。
+- [ ] 镜像预拉：GHCR 可达口径下窗口前预拉全部锁定 digest 并构建 overlay/billing，`docker images --digests` 逐一核对；失败才走 CCR 私有仓/离线包，改引用须审核且 digest 一致；禁 prune 回滚版。
+
 ## 6. 两层门槛与两次独立确认
 
 门槛分两层，**两次独立确认**，前一层确认不自动授权后一层：
 
 ### 第一层：部署/切流量门槛（不含真实支付）
-- [ ] 第 1–5 项全过且证据存档（真实镜像冒烟含逐功能账本标签、PG 死锁 20 轮全绿、iss/aud、uid、配置/密钥/Caddy 大文件与双向实测），且第 7 项回滚演练（选定关停方案）已必做通过。
+- [ ] 第 1–5 项全过且证据存档（真实镜像冒烟含逐功能账本标签、SQLite 并发冒烟（PG 死锁 20 轮顺延登记、切 PG 前关闭）、iss/aud、uid、配置/密钥/Caddy 大文件与双向实测、阶段 B 隧道/8443 TLS 登录形态），且第 7 项回滚演练（选定关停方案）已必做通过。
 - [ ] 小江复核、小光验收。
 - [ ] **张晓辉第一次独立确认**：仅确认部署/切流量（此时 `PAYMENT_PROVIDER=disabled`、`ALLOW_MOCK_PAYMENTS=false` 且下单入口关闭（可叠加 Caddy 封下单片段双保险）），记录确认时间与范围。
 
@@ -96,9 +106,9 @@
 实际关停（按序执行，先止血后恢复）：
 - [ ] 1. 关真实支付（二选一，部署前选定并写死在本清单，演练按选定方案执行）：
   - **禁止**把 `PAYMENT_PROVIDER` 切回 mock 关停：`mock`+`ALLOW_MOCK_PAYMENTS=false` 会被启动守卫拒绝（billing 起不来），`mock`+`true` 公网组合同样被拒；关停期间保持当前 provider 不变（第一层 `disabled`，或已开启支付的 `epay/xunhu`）、`ALLOW_MOCK_PAYMENTS=false` 不变。
-  - 方案 A（kill switch）：新增 `PAYMENTS_ENABLED` 开关（**当前代码尚无此开关，选 A 须部署前先实现**：配置项+`/api/pay/create` 与 `/api/pay/resume` 关闭时拒绝建单/续付并审计+测试，回调 `/api/pay/notify/*` 不受开关影响）；关停=置 `PAYMENTS_ENABLED=false` 重启 billing。未实现前不得选 A 或宣称可一键关停。
-  - 方案 B（Caddy 封下单，现可执行）：Caddy 对 `/api/pay/create` 与 `/api/pay/resume` 加 `handle` 直接 `respond 503`（维护文案），`caddy validate` 后 reload；`/api/pay/notify/*` 保持反代可达，渠道重试正常履约/入迟到队列；会员页公告暂停充值。恢复=摘除 503 handle 并 reload，小额建单验证。
-  - 验证（两方案同）：新建单与续付被拒、已支付订单履约与回调处理不受影响、迟到队列只入队不自动履约；证据留存拒绝响应与回调入账/入队记录。
+  - 方案 A（kill switch）：`PAYMENT_PROVIDER=disabled` 即关停开关（建单/续付 503+审计，真实渠道回调验签后入迟到队列不自动履约）；关停=改 `disabled` 并保留真实商户参数供验签、重启 billing。不得另宣称尚不存在的 `PAYMENTS_ENABLED` 开关。
+  - 方案 B（Caddy 封下单，现可执行）：Caddy 对 `/api/pay/create` 与 `/api/pay/resume` 加 `handle` 直接 `respond 503`（维护文案），`caddy validate` 后 reload；`/api/pay/notify/*` 保持反代可达（provider 仍为 epay/xunhu 时渠道重试正常履约/入迟到队列；已切 disabled 时验签后只入迟到队列）；会员页公告暂停充值。恢复=摘除 503 handle 并 reload，小额建单验证。
+  - 验证（两方案同）：新建单与续付被拒、已验签回调入迟到队列只入队不自动履约并回 success、伪造回调验签失败拒绝；证据留存拒绝响应与回调入队记录。
 - [ ] 2. 止流量：Caddy 切回维护页/上一版本配置或摘除域名解析，切流量前先公告；保留 `/api/pay/*` 回调可达以便渠道重试落迟到队列，不直接断回调。
 - [ ] 3. 停写：停 billing-service 与 litellm 扣费路径（或置只读），确认无在途履约/扣费事务后再动 DB。
 - [ ] 4. 代码/配置回滚到上一 main 与上一版 `.env`（脱敏 diff 存档），重启后复验登录、`/api/vip/me`、账本只读查询、悬浮球。
