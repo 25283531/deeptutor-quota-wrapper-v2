@@ -156,9 +156,8 @@ DeepTutor 二次开发有两条路线：
 「备份、恢复与回滚」：C-1 备份快照/自检/权限、L-14 CI 真跑 backup 断言
 与恢复演练、H-3 mock 公网可达守卫 + 一次性 HMAC token、H-6 ASGI 测试
 骨架先行。审计其余分诊备案：H-5 归批H2（管理口不对外暴露）；H-6 全量
-归批H2；M-4 死信挂卷未做，登记随批H1/H3 关闭（挂卷先于重放）；H-2 口径（仅全额退款、已消耗
-超出记 debt_tokens 后续发放先抵扣、管理员可豁免留审计）随批H1 实现并
-写 README；每批 PR 加 exit criteria 打勾。
+归批H2；M-4 死信挂卷随批H1 落地（重放留 H3）；H-2 debt_tokens 口径随批H1
+实现并写 README；每批 PR 加 exit criteria 打勾。
 
 ## 定版顺序（2026-12-24 三方探讨后拍板）
 
@@ -175,12 +174,24 @@ DeepTutor 二次开发有两条路线：
    状态、退款流水号）本批只预留列，行为仍属批H1。
 3. **批H1 支付硬化**：resume 绑定订单 provider、trade_no 唯一、建单幂等键、
    late-payment 异常队列（不自动履约/退款，人工处置，目标 24 小时）。
-   已知缺口关闭项（批1 登记，H1/H3 扩围与真实支付前必须关闭）：legacy 订单
-   退款无快照/无 entitlement 事件，回收量回退当前 config 且等级不自动重算，
-   响应已带 `legacy` 标记，暂以人工核对 + `set_tier` 处置，H1/H3 前完成
-   legacy entitlement 回填或人工处置流程验证；Postgres 路径未真机验证，
-   H1/H3 补真 Postgres 组件测试（迁移幂等、履约/退款/重算）为验收证据。
+   实现状态：上述四项与回调计数/金额快照校验已落地（见 README
+   「支付硬化（批H1）」）；legacy 退款改为正式人工处置（`confirm_legacy`
+   强制确认 + 手工回收量/等级处置 + 审计，未确认不自动放行），历史无快照
+   事实不变、未传手工值仍回退 config；Postgres 已用 embedded PG 16.2
+   真组件验证迁移幂等/唯一索引/迟到队列/履约退款一轮
+   （`tests/test_postgres_h1.py`，CI 未配置 PG 时跳过），生产 PG 并发语义
+   仍属 H3。热修合并后 H1 已 rebase/merge 到新 main 并并入审计项：
+   TTL 放宽（默认 120 分钟）+ L-17 前端倒计时/过期提示、H-2 debt_tokens
+   （记账/后续发放抵扣/管理员豁免审计）、M-6 回调时间窗、M-7 订单号
+   64bit 随机后缀、M-11 管理员写审计（已列操作）、L-3 已退款回调回 success 止重试、
+   L-7 审计脱敏、L-12 配置报错可操作、M-4 死信落持久卷（重放留 H3）；
+   支付核心路径经 ASGI 层测试；exit criteria 见 README。编号以审计分诊表
+   为准，README 为 PR 映射。仍 open、未关闭（不得记为已关闭）：`create_order`
+   异常透出、回调 body 大小上限、CSRF 防护，登记批H2 关闭、H3 复核；
+   M-4 仅挂卷真关闭、重放仍 open。
 4. **批H2 身份/租约硬化**：canonical uid、exp 必填、callback 以签名头为准、
+   H-5 管理口 IP 限制、H-6 ASGI 全量，以及 H1 仍 open 三项——`create_order`
+   异常透出改通用文案、回调 body 大小上限、CSRF 防护（token/Origin 校验），
    fail 策略全 fail-closed（billing 不可达拒绝新的额度消耗型模型调用，已开始流式
    可结束，非模型页面不受影响）、流式租约续期、服务端 lease_id、限速只信受信
    代理链。额度真预留延后期间以最低余额门槛+单请求最大输出+并发上限计算最坏
@@ -190,8 +201,7 @@ DeepTutor 二次开发有两条路线：
 5. **批H3 并发与审计事务**：履约行锁/CAS、管理员写单事务审计同事务、密钥按
    provider 最小注入。main.py 渐进拆分：新逻辑不堆进 main.py，纯搬移与行为
    变更分开提交。次要待办（批1 登记）：读路径 recompute 并发写竞争、queued
-   事件直接 expired 的状态/留痕口径、退首单到期提前的用户文案；legacy 退款
-   缺口与 Postgres 真机验证若 H1 未关闭，H3 前必须关闭。
+   事件直接 expired 的状态/留痕口径、退首单到期提前的用户文案；legacy 退款已由 H1 正式处置关闭自动放行风险；Postgres 生产并发语义 H3 前补齐。
 6. **批2 功能倍率**（P0-2）：先全 1.0，最低消费仅 research/question 小额，
    观察一周再调。**批3 统计**（P0-3）。批4 模型分配、额度真预留、main 全面
    拆分、P1 机构功能延后；P1 只读验证尖峰可并行不阻塞主线。

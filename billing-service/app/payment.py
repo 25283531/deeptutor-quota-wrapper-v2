@@ -117,11 +117,14 @@ def verify_mock_token(order_no: str, amount_fen: int, token: str, consume: bool 
     return True
 
 
-async def create_payment_url(order_no: str, title: str, amount_fen: int) -> dict:
-    """根据 PAYMENT_PROVIDER 生成收银台跳转链接。"""
+async def create_payment_url(order_no: str, title: str, amount_fen: int,
+                             provider: str = None) -> dict:
+    """生成收银台跳转链接。provider 缺省用当前配置 PAYMENT_PROVIDER；
+    resume 等续付通道必须显式传订单建单 provider 并先做一致性校验（H1）。"""
+    provider = (provider or PAYMENT_PROVIDER or "").strip().lower()
     money_yuan = f"{amount_fen / 100:.2f}"
 
-    if PAYMENT_PROVIDER == "mock":
+    if provider == "mock":
         if not mock_payments_allowed():
             raise ValueError("mock 支付未启用：需 ALLOW_MOCK_PAYMENTS=true 且 PUBLIC_BASE_URL 指向本机")
         token = make_mock_token(order_no, amount_fen)
@@ -130,7 +133,7 @@ async def create_payment_url(order_no: str, title: str, amount_fen: int) -> dict
             "pay_url": f"/api/pay/mock_checkout?order_no={quote(order_no)}&token={quote(token)}",
         }
 
-    if PAYMENT_PROVIDER == "epay":
+    if provider == "epay":
         if not (EPAY_API_URL and EPAY_PID and EPAY_KEY):
             raise ValueError("请先在 .env 中配置 EPAY_API_URL / EPAY_PID / EPAY_KEY")
         params = {
@@ -149,7 +152,7 @@ async def create_payment_url(order_no: str, title: str, amount_fen: int) -> dict
             "pay_url": f"{EPAY_API_URL}?{urlencode(params)}",
         }
 
-    if PAYMENT_PROVIDER == "xunhu":
+    if provider == "xunhu":
         if not (XUNHU_APPID and XUNHU_APPSECRET):
             raise ValueError("请先在 .env 中配置 XUNHU_APPID / XUNHU_APPSECRET")
         payload = {
@@ -171,4 +174,4 @@ async def create_payment_url(order_no: str, title: str, amount_fen: int) -> dict
                 raise ValueError(f"虎皮椒下单失败: {data}")
             return {"provider": "xunhu", "pay_url": data["url"]}
 
-    raise ValueError(f"不支持的支付渠道: {PAYMENT_PROVIDER}")
+    raise ValueError(f"不支持的支付渠道: {provider}")

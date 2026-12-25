@@ -5,9 +5,13 @@
 import csv
 import hmac
 import io
+import re
+import secrets
+import time
 import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 from decimal import Decimal, InvalidOperation
 from html import escape as html_escape
 from pathlib import Path
@@ -39,6 +43,7 @@ from .config import (
     EPAY_PID,
     INTERNAL_API_SECRET,
     ORDER_TTL_MINUTES,
+    PAYMENT_CALLBACK_WINDOW_SECONDS,
     PAYMENT_PROVIDER,
     PRODUCT_SKUS,
     RATE_LIMIT_ENABLED,
@@ -55,6 +60,7 @@ from .config import (
 from .database import (
     AuditLog,
     EntitlementEvent,
+    LatePaymentCase,
     PaymentOrder,
     SessionLocal,
     TokenLedger,
@@ -129,6 +135,33 @@ def _iso_utc(value: Optional[datetime]) -> Optional[str]:
     return utc_value.isoformat() if utc_value else None
 
 
+def fen_to_yuan(amount_fen) -> str:
+    """分→元展示统一口径（顺带一致性改进，不对应审计编号）：Decimal 精确两位小数，已列展示路径共用。"""
+    return f"{(Decimal(int(amount_fen or 0)) / Decimal(100)):.2f}"
+
+
+def _mask_value(value) -> str:
+    """日志/审计脱敏（审计 L-7）：trade_no 等标识只保留首尾，中间打码。"""
+    text = str(value or "")
+    if len(text) <= 6:
+        return "***" if text else ""
+    return f"{text[:3]}***{text[-3:]}"
+
+
+_SENSITIVE_DETAIL_RE = re.compile(
+    r"\b(sign|hash|token|secret|key|password)=([^\s&]+)", re.IGNORECASE
+)
+_TRADE_NO_DETAIL_RE = re.compile(r"\b(trade_no|refund_trade_no|bound|observed)=([^\s&]+)")
+
+
+def _redact_detail(detail: str) -> str:
+    """审计 detail 落库前脱敏（L-7）：签名/密钥类值全打码，流水号只留首尾。"""
+    text = _SENSITIVE_DETAIL_RE.sub(lambda m: f"{m.group(1)}=***", detail or "")
+    return _TRADE_NO_DETAIL_RE.sub(
+        lambda m: f"{m.group(1)}={_mask_value(m.group(2))}", text
+    )
+
+
 def _client_ip(request: Request) -> str:
     return client_ip_from_headers(
         {k.lower(): v for k, v in request.headers.items()},
@@ -152,7 +185,7 @@ def record_audit(
             actor=(actor or "unknown")[:64],
             action=(action or "unknown")[:64],
             target=(target or "")[:128] or None,
-            detail=(detail or "")[:1000] or None,
+            detail=_redact_detail(detail or "")[:1000] or None,
             ip=(resolved_ip or "")[:64] or None,
         )
     )
@@ -224,7 +257,7 @@ def close_expired_orders(db: Session, user_id: Optional[str] = None,
     result = db.execute(
         update(PaymentOrder)
         .where(*conditions)
-        .values(status="closed", closed_at=current)
+        .values(status="closed", closed_at=current, idempotency_key=None)
         .execution_options(synchronize_session=False)
     )
     db.commit()
@@ -238,7 +271,7 @@ def serialize_order(order: PaymentOrder) -> dict:
         "sku_id": order.sku_id,
         "title": order.title,
         "amount_fen": order.amount_fen,
-        "amount_yuan": f"{order.amount_fen / 100:.2f}",
+        "amount_yuan": fen_to_yuan(order.amount_fen),
         "provider": order.provider,
         "status": order.status,
         "status_label": ORDER_STATUS_LABELS.get(order.status, order.status),
@@ -253,6 +286,12 @@ def serialize_order(order: PaymentOrder) -> dict:
         "grant_tokens": order.grant_tokens,
         "snapshot_tier": order.snapshot_tier,
         "snapshot_tier_days": order.snapshot_tier_days,
+        "paid_amount_fen": order.paid_amount_fen,
+        "callback_count": order.callback_count or 0,
+        "last_callback_at": _iso_utc(order.last_callback_at),
+        "late_payment_status": order.late_payment_status or "none",
+        "refund_amount_fen": order.refund_amount_fen,
+        "refund_trade_no": order.refund_trade_no,
     }
 
 
@@ -319,7 +358,7 @@ def validate_callback_order(
     merchant_id=None,
     expected_merchant_id=None,
 ) -> bool:
-    """支付回调要素绑定校验（必须在幂等履约/已支付判定之前执行）。
+    """支付回调要素绑定校验（保留兼容；通道入口已改走 handle_payment_callback）。
 
     - 订单必须存在，且 order.provider 与当前回调通道一致
     - 金额（元）必须与订单 amount_fen 完全一致（Decimal 精确比较）
@@ -353,7 +392,7 @@ def validate_callback_order(
             db.execute(
                 update(PaymentOrder)
                 .where(PaymentOrder.order_no == order.order_no, PaymentOrder.status == "pending")
-                .values(status="closed", closed_at=datetime.now(timezone.utc))
+                .values(status="closed", closed_at=datetime.now(timezone.utc), idempotency_key=None)
                 .execution_options(synchronize_session=False)
             )
             db.commit()
@@ -411,26 +450,79 @@ def get_or_create_user(db: Session, user_id: str) -> UserQuota:
     return user
 
 
+def apply_grant_with_debt_offset(
+    db: Session, user: UserQuota, grant_tokens: int,
+    order_no: Optional[str] = None, source: str = "grant",
+) -> tuple:
+    """发放额度先抵扣 debt_tokens 再入余额（审计 H-2）。
+
+    返回 (debt_offset, net_grant)。抵扣写账本 debt_offset 行
+    （weighted_tokens 为负的抵扣量，与余额实际入账 net 对账：
+    grant = offset + net）；不提交事务，由调用方统一 commit。
+    """
+    grant = max(0, int(grant_tokens or 0))
+    db.refresh(user)
+    debt_before = max(0, int(user.debt_tokens or 0))
+    offset = min(debt_before, grant)
+    net = grant - offset
+    db.execute(
+        update(UserQuota)
+        .where(UserQuota.user_id == user.user_id)
+        .values(
+            token_balance=case(
+                (UserQuota.token_balance >= 0, UserQuota.token_balance + net),
+                else_=net,
+            ),
+            debt_tokens=case(
+                (UserQuota.debt_tokens >= offset, UserQuota.debt_tokens - offset),
+                else_=0,
+            ),
+        )
+        .execution_options(synchronize_session=False)
+    )
+    if offset > 0:
+        db.add(TokenLedger(
+            user_id=user.user_id, model="debt_offset",
+            prompt_tokens=0, completion_tokens=0,
+            total_tokens=-offset, weighted_tokens=-offset,
+            request_id=f"debt-offset:{source}:{order_no or uuid.uuid4().hex[:12]}",
+            pricing_version=None, multiplier=None,
+            entry_type="debt_offset", order_no=order_no,
+        ))
+    return offset, net
+
+
 def fulfill_order_idempotent(
     db: Session,
     order_no: str,
     trade_no: str = "",
     actor: str = "gateway",
     ip: str = "",
+    paid_amount_fen: Optional[int] = None,
+    allow_late: bool = False,
 ) -> bool:
-    """幂等履约：用条件 UPDATE 原子认领订单，并发/重复回调只会发放一次。"""
+    """幂等履约：用条件 UPDATE 原子认领订单，并发/重复回调只会发放一次。
+
+    allow_late=True 仅供管理员人工处置迟到付款队列：允许认领 closed/failed
+    且 late_payment_status=queued 的订单，按建单快照履约。
+    """
     order = db.query(PaymentOrder).filter(PaymentOrder.order_no == order_no).first()
     if not order:
         return False
     if order.status == "paid":
         return True  # 已履约，直接幂等返回
-    if order.status != "pending":
+    if allow_late:
+        if not (order.status in ("pending", "closed", "failed")
+                and (order.late_payment_status or "none") == "queued"):
+            return False
+    elif order.status != "pending":
         return False
-    if _order_is_expired(order):
+    if not allow_late and _order_is_expired(order):
         db.execute(
             update(PaymentOrder)
             .where(PaymentOrder.order_no == order_no, PaymentOrder.status == "pending")
-            .values(status="closed", closed_at=datetime.now(timezone.utc))
+            .values(status="closed", closed_at=datetime.now(timezone.utc),
+                    idempotency_key=None)
             .execution_options(synchronize_session=False)
         )
         db.commit()
@@ -452,14 +544,27 @@ def fulfill_order_idempotent(
     now = datetime.now(timezone.utc)
 
     # 原子认领：只有把 pending 成功改成 paid 的那次回调才执行发卡
+    claim_where = [PaymentOrder.order_no == order_no]
+    if allow_late:
+        claim_where += [
+            PaymentOrder.status.in_(("pending", "closed", "failed")),
+            PaymentOrder.late_payment_status == "queued",
+        ]
+    else:
+        claim_where.append(PaymentOrder.status == "pending")
+    claim_values = {
+        "status": "paid",
+        "trade_no": trade_no or order.trade_no,
+        "paid_at": now,
+    }
+    if paid_amount_fen is not None:
+        claim_values["paid_amount_fen"] = int(paid_amount_fen)
+    if allow_late:
+        claim_values["late_payment_status"] = "accepted"
     claimed = db.execute(
         update(PaymentOrder)
-        .where(PaymentOrder.order_no == order_no, PaymentOrder.status == "pending")
-        .values(
-            status="paid",
-            trade_no=trade_no or order.trade_no,
-            paid_at=now,
-        )
+        .where(*claim_where)
+        .values(**claim_values)
         .execution_options(synchronize_session=False)
     )
     if claimed.rowcount != 1:
@@ -468,17 +573,9 @@ def fulfill_order_idempotent(
         return bool(current and current.status == "paid")
 
     try:
-        # 1. 原子叠加 Token 额度（不依赖进程内读改写）
-        db.execute(
-            update(UserQuota)
-            .where(UserQuota.user_id == user.user_id)
-            .values(
-                token_balance=case(
-                    (UserQuota.token_balance >= 0, UserQuota.token_balance + grant_tokens),
-                    else_=grant_tokens,
-                )
-            )
-            .execution_options(synchronize_session=False)
+        # 1. 发放先抵扣退款欠账 debt_tokens，剩余入余额（H-2）
+        debt_offset, net_grant = apply_grant_with_debt_offset(
+            db, user, grant_tokens, order_no=order_no, source="fulfill"
         )
 
         # 2. 权益账本：写发放事件后按事件重放重算等级
@@ -513,7 +610,9 @@ def fulfill_order_idempotent(
             target=order_no,
             detail=(
                 f"user={order.user_id} sku={order.sku_id} "
-                f"amount_fen={order.amount_fen} trade_no={(trade_no or '')[:80]}"
+                f"amount_fen={order.amount_fen} grant_tokens={grant_tokens} "
+                f"debt_offset={debt_offset} net_grant={net_grant} "
+                f"trade_no={trade_no or ''}"
             ),
             ip=ip,
         )
@@ -523,6 +622,243 @@ def fulfill_order_idempotent(
         db.rollback()
         return False
     return True
+
+
+
+LATE_PAYMENT_SLA_HOURS = 24
+
+
+def _parse_amount_fen(amount_value) -> Optional[int]:
+    """回调金额（元）→ 分，Decimal 精确；无法解析/非有限/非整数分返回 None。"""
+    if amount_value is None:
+        return None
+    try:
+        yuan = Decimal(str(amount_value).strip())
+    except (InvalidOperation, ValueError):
+        return None
+    if not yuan.is_finite():
+        return None
+    fen = yuan * 100
+    if fen != fen.to_integral_value():
+        return None
+    return int(fen)
+
+
+_CALLBACK_TS_FIELDS = ("timestamp", "notify_time", "pay_time", "time", "ts")
+
+
+def callback_timestamp_within_window(params: dict, now_ts: Optional[float] = None) -> bool:
+    """回调签名时间窗（审计 M-6）：参数带 timestamp 类字段时校验偏差
+    不超过 PAYMENT_CALLBACK_WINDOW_SECONDS，超窗视为旧签名重放拒绝；
+    渠道未携带时间字段时放行（签名+trade_no 唯一+paid 幂等防重放）。
+    时间字段支持 epoch 秒/毫秒与常见日期时间字符串；无时区字符串按
+    Asia/Shanghai 解析（国内渠道回调时间多为北京时间，按 UTC 解析会偏
+    8 小时导致超窗全量拒绝），带时区按其时区解析。"""
+    raw = None
+    for field in _CALLBACK_TS_FIELDS:
+        if params.get(field) not in (None, ""):
+            raw = str(params[field]).strip()
+            break
+    if raw is None:
+        return True
+    ts = None
+    try:
+        value = float(raw)
+        ts = value / 1000.0 if value > 1e11 else value
+    except ValueError:
+        # 带时区 ISO 字符串（如 2026-12-25T12:00:00+08:00）按其时区解析
+        try:
+            parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+            if parsed.tzinfo is not None:
+                ts = parsed.timestamp()
+        except ValueError:
+            ts = None
+        if ts is None:
+            for fmt in ("%Y-%m-%d %H:%M:%S", "%Y/%m/%d %H:%M:%S",
+                        "%Y-%m-%dT%H:%M:%S"):
+                try:
+                    ts = datetime.strptime(raw[:19], fmt).replace(
+                        tzinfo=ZoneInfo("Asia/Shanghai")).timestamp()
+                    break
+                except ValueError:
+                    continue
+    if ts is None:
+        return False
+    current = time.time() if now_ts is None else now_ts
+    return abs(current - ts) <= PAYMENT_CALLBACK_WINDOW_SECONDS
+
+
+def handle_payment_callback(
+    db: Session,
+    provider: str,
+    order_no: str,
+    trade_no: str = "",
+    amount_value=None,
+    merchant_id=None,
+    expected_merchant_id=None,
+    ip: str = "",
+) -> tuple:
+    """H1 支付成功回调统一处理（签名/成功状态已在通道入口校验）。
+
+    返回 (acknowledge, outcome)：acknowledge=True 表示回网关 success
+    （已履约、幂等重放、或迟到付款已入异常队列停止重试）。
+    校验顺序：订单存在 → 通道与建单 provider 一致 → 商户号 → 金额与
+    建单快照 amount_fen 一致 → trade_no 未绑定其他订单 → 状态分流
+    （paid 幂等 / pending 未过期履约 / 过期·closed·failed 入迟到队列 /
+    refunded 回 success 止重试，审计 L-3）。每次到达的成功回调都递增 callback_count 并记
+    last_callback_at；拒绝与入队均审计。
+    """
+    now = datetime.now(timezone.utc)
+    order_no = (order_no or "").strip()
+    trade_no = (trade_no or "").strip()
+    actor = f"gateway:{provider}"
+    order = (
+        db.query(PaymentOrder).filter(PaymentOrder.order_no == order_no).first()
+        if order_no else None
+    )
+    if not order:
+        record_audit(db, None, actor=actor, action="pay.callback_rejected",
+                     target=order_no[:128], detail=f"reason=unknown_order provider={provider}",
+                     ip=ip)
+        db.commit()
+        return False, "unknown_order"
+
+    # 回调计数真实递增（原子 UPDATE，避免并发丢计数）
+    db.execute(
+        update(PaymentOrder)
+        .where(PaymentOrder.order_no == order_no)
+        .values(
+            callback_count=case(
+                (PaymentOrder.callback_count.is_(None), 1),
+                else_=PaymentOrder.callback_count + 1,
+            ),
+            last_callback_at=now,
+        )
+        .execution_options(synchronize_session=False)
+    )
+    db.commit()
+    db.refresh(order)
+
+    def reject(reason: str, detail: str = ""):
+        record_audit(db, None, actor=actor, action="pay.callback_rejected",
+                     target=order_no,
+                     detail=f"reason={reason} provider={provider} {detail}".strip()[:1000],
+                     ip=ip)
+        db.commit()
+        return False, reason
+
+    if order.provider != provider:
+        return reject("provider_mismatch", f"order_provider={order.provider}")
+    if expected_merchant_id is not None:
+        if not str(expected_merchant_id).strip() or \
+                str(merchant_id or "").strip() != str(expected_merchant_id).strip():
+            return reject("merchant_mismatch")
+    # 真实渠道回调必须带金额与流水号，缺失拒绝+审计（mock 本地通道
+    # 无金额字段，金额以订单快照为准，流水号由入口合成）
+    if provider != "mock" and (amount_value is None or str(amount_value).strip() == ""):
+        return reject("missing_amount")
+    if not trade_no:
+        return reject("missing_trade_no")
+    paid_fen = None
+    if amount_value is not None:
+        paid_fen = _parse_amount_fen(amount_value)
+        if paid_fen is None or paid_fen != int(order.amount_fen):
+            return reject(
+                "amount_mismatch",
+                f"expected_fen={order.amount_fen} observed={str(amount_value)[:32]}",
+            )
+    else:
+        paid_fen = int(order.amount_fen)
+    if trade_no:
+        conflict = (
+            db.query(PaymentOrder)
+            .filter(PaymentOrder.trade_no == trade_no,
+                    PaymentOrder.order_no != order_no)
+            .first()
+        )
+        if conflict:
+            return reject("trade_no_conflict",
+                          f"trade_no={trade_no[:80]} bound_order={conflict.order_no}")
+        if order.trade_no and order.trade_no != trade_no and order.status == "paid":
+            return reject("trade_no_mismatch",
+                          f"bound={order.trade_no[:80]} observed={trade_no[:80]}")
+
+    if order.status == "paid":
+        return True, "already_paid"
+    if order.status == "refunded":
+        # 审计 L-3：已退款订单收到成功回调回 success 止网关重试
+        # （回 fail 会无限重试），不重复发放，审计留痕
+        record_audit(db, None, actor=actor,
+                     action="pay.callback_after_refund",
+                     target=order_no,
+                     detail=f"provider={provider} trade_no={trade_no[:80]}",
+                     ip=ip)
+        db.commit()
+        return True, "already_refunded"
+
+    expired = _order_is_expired(order, now)
+    if order.status == "pending" and not expired:
+        ok = fulfill_order_idempotent(
+            db, order_no, trade_no=trade_no, actor=actor, ip=ip,
+            paid_amount_fen=paid_fen,
+        )
+        return (True, "fulfilled") if ok else reject("fulfill_failed")
+
+    # 迟到付款：pending 已过期 / closed / failed 收到成功回调。
+    # 不自动履约、不自动退款，进异常队列人工处置（目标 24 小时内）。
+    if order.status == "pending":  # 已过期，先关闭
+        db.execute(
+            update(PaymentOrder)
+            .where(PaymentOrder.order_no == order_no, PaymentOrder.status == "pending")
+            .values(status="closed", closed_at=now, idempotency_key=None)
+            .execution_options(synchronize_session=False)
+        )
+        db.commit()
+        db.refresh(order)
+    case_row = (
+        db.query(LatePaymentCase).filter(LatePaymentCase.order_no == order_no).first()
+    )
+    if case_row and case_row.status != "queued":
+        # 已人工处置后又收到回调：幂等确认，避免网关无限重试，审计留痕
+        record_audit(db, None, actor=actor, action="pay.late_callback_after_resolve",
+                     target=order_no,
+                     detail=f"case_status={case_row.status} trade_no={trade_no[:80]}", ip=ip)
+        db.commit()
+        return True, "late_already_resolved"
+    if case_row:
+        case_row.callback_count = int(case_row.callback_count or 0) + 1
+        case_row.updated_at = now
+        outcome = "late_queued_duplicate"
+    else:
+        db.add(LatePaymentCase(
+            order_no=order_no, user_id=order.user_id, provider=provider,
+            trade_no=trade_no or None, paid_amount_fen=paid_fen,
+            status="queued", callback_count=1, created_at=now, updated_at=now,
+        ))
+        outcome = "late_queued"
+    db.execute(
+        update(PaymentOrder)
+        .where(PaymentOrder.order_no == order_no)
+        .values(
+            late_payment_status="queued",
+            paid_amount_fen=paid_fen,
+            trade_no=trade_no or order.trade_no,
+        )
+        .execution_options(synchronize_session=False)
+    )
+    record_audit(db, None, actor=actor, action="pay.late_payment_queued",
+                 target=order_no,
+                 detail=(f"user={order.user_id} provider={provider} "
+                         f"paid_amount_fen={paid_fen} trade_no={trade_no[:80]} "
+                         f"sla_hours={LATE_PAYMENT_SLA_HOURS}"),
+                 ip=ip)
+    try:
+        db.commit()
+    except IntegrityError:
+        # 并发重复迟到回调撞队列唯一约束：回滚后按已入队幂等确认
+        db.rollback()
+        return True, "late_queued_duplicate"
+    return True, outcome
 
 
 # -------------------- 请求模型 --------------------
@@ -567,6 +903,22 @@ class RefundRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     reason: str = Field(default="", max_length=200)
+    # H1 legacy 正式处置：legacy 订单退款必须显式 confirm_legacy=true，
+    # 可手工指定核对后的回收量与等级处置（manual_tier/manual_tier_days），
+    # 全部审计留痕；非 legacy 订单忽略这些字段
+    confirm_legacy: bool = False
+    manual_clawback_tokens: Optional[int] = Field(default=None, ge=0)
+    manual_tier: Optional[str] = None
+    manual_tier_days: int = Field(default=0, ge=0, le=3650)
+
+
+class LatePaymentResolveRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    # fulfill=按订单快照人工履约；refund_mark=渠道已退款后标记
+    action: str = Field(pattern="^(fulfill|refund_mark)$")
+    note: str = Field(default="", max_length=500)
+    refund_trade_no: Optional[str] = Field(default=None, max_length=128)
 
 
 class SetTierRequest(BaseModel):
@@ -582,6 +934,14 @@ class SetTierRequest(BaseModel):
 class TopupRequest(BaseModel):
     user_id: str
     tokens: int = Field(gt=0)
+
+
+class DebtWaiveRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    # amount_tokens 缺省/None = 豁免全部 debt；传值不得超过当前 debt
+    amount_tokens: Optional[int] = Field(default=None, gt=0)
+    reason: str = Field(default="", max_length=200)
 
 
 # -------------------- 内部接口 --------------------
@@ -761,12 +1121,13 @@ def vip_widget_js():
 def list_skus():
     return {
         "payment_provider": PAYMENT_PROVIDER,
+        "order_ttl_minutes": ORDER_TTL_MINUTES,
         "skus": [
             {
                 "sku_id": s.sku_id,
                 "title": s.title,
                 "description": s.description,
-                "price_yuan": f"{s.price_fen / 100:.2f}",
+                "price_yuan": fen_to_yuan(s.price_fen),
                 "grant_tokens": s.grant_tokens,
                 "unit_price_per_million_yuan": f"{price_per_million_yuan(s):.2f}",
                 "upgrade_tier": s.upgrade_tier,
@@ -807,6 +1168,7 @@ def get_my_quota(request: Request, db: Session = Depends(get_db)):
         "tier_display": policy.display_name,
         "tier_status": describe_tier_status(user.tier, user.tier_expires_at),
         "token_balance": user.token_balance,
+        "debt_tokens": int(user.debt_tokens or 0),
         "total_used_tokens": user.total_used_tokens,
         "max_concurrency": policy.max_concurrency,
         "allowed_models": policy.allowed_models,
@@ -827,7 +1189,7 @@ def get_my_quota(request: Request, db: Session = Depends(get_db)):
             {
                 "order_no": o.order_no,
                 "title": o.title,
-                "amount_yuan": f"{o.amount_fen / 100:.2f}",
+                "amount_yuan": fen_to_yuan(o.amount_fen),
                 "status": o.status,
                 "status_label": ORDER_STATUS_LABELS.get(o.status, o.status),
                 "created_at": _iso_utc(o.created_at),
@@ -852,6 +1214,7 @@ def get_my_summary(request: Request, db: Session = Depends(get_db)):
         "tier_display": policy.display_name,
         "tier_status": describe_tier_status(user.tier, user.tier_expires_at),
         "token_balance": user.token_balance,
+        "debt_tokens": int(user.debt_tokens or 0),
         "total_used_tokens": user.total_used_tokens,
         "tier_expires_at": _iso_utc(user.tier_expires_at),
         "low_balance_threshold": LOW_BALANCE_THRESHOLD,
@@ -870,10 +1233,63 @@ async def create_order(req: CreateOrderRequest, request: Request, db: Session = 
     if not sku:
         raise HTTPException(status_code=400, detail="无效的商品套餐")
 
+    # H1 建单幂等：Idempotency-Key 同用户唯一；同 key+同 sku 返回原订单，
+    # 同 key 不同 sku 冲突拒绝。key 保留至订单 paid/refunded（审计），
+    # 订单 closed/failed 时释放，过期后可复用 key 新建。
+    idem_key = (request.headers.get("idempotency-key") or "").strip()[:128] or None
     close_expired_orders(db, user_id=resolved_uid)
+    if idem_key:
+        existing = (
+            db.query(PaymentOrder)
+            .filter(PaymentOrder.user_id == resolved_uid,
+                    PaymentOrder.idempotency_key == idem_key)
+            .first()
+        )
+        if existing:
+            if existing.sku_id != req.sku_id:
+                record_audit(db, request, actor=resolved_uid,
+                             action="pay.idempotency_conflict", target=existing.order_no,
+                             detail=f"existing_sku={existing.sku_id} requested_sku={req.sku_id}")
+                db.commit()
+                raise HTTPException(status_code=409,
+                                    detail="Idempotency-Key 已用于其他商品，请更换后重试")
+            if existing.status == "paid":
+                return {"order_no": existing.order_no,
+                        "expire_at": _iso_utc(existing.expire_at),
+                        "provider": existing.provider,
+                        "pay_url": f"/vip?paid={existing.order_no}",
+                        "idempotent_replay": True}
+            if existing.status == "pending":
+                if existing.provider != PAYMENT_PROVIDER:
+                    record_audit(db, request, actor=resolved_uid,
+                                 action="pay.resume_provider_mismatch",
+                                 target=existing.order_no,
+                                 detail=(f"order_provider={existing.provider} "
+                                         f"current_provider={PAYMENT_PROVIDER} via=create_replay"))
+                    db.commit()
+                    raise HTTPException(
+                        status_code=409,
+                        detail="该订单的支付通道已切换，无法继续支付，请重新下单")
+                try:
+                    pay_info = await create_payment_url(
+                        existing.order_no, existing.title, existing.amount_fen,
+                        provider=existing.provider)
+                except Exception:
+                    raise HTTPException(status_code=500, detail="支付网关暂不可用，请稍后重试")
+                return {"order_no": existing.order_no,
+                        "expire_at": _iso_utc(existing.expire_at),
+                        "idempotent_replay": True, **pay_info}
+            # refunded 等终态：返回原订单状态，不新建
+            return {"order_no": existing.order_no,
+                    "expire_at": _iso_utc(existing.expire_at),
+                    "provider": existing.provider, "status": existing.status,
+                    "pay_url": f"/vip?paid={existing.order_no}",
+                    "idempotent_replay": True}
+
     now = datetime.now(timezone.utc)
     pricing = ensure_pricing_version(db, now)
-    order_no = f"DT{now.strftime('%Y%m%d%H%M%S')}{uuid.uuid4().hex[:8].upper()}"
+    # 订单号不可预测（审计 M-7）：时间前缀 + 64bit 随机后缀（secrets）
+    order_no = f"DT{now.strftime('%Y%m%d%H%M%S')}{secrets.token_hex(8).upper()}"
     order = PaymentOrder(
         order_no=order_no,
         user_id=resolved_uid,
@@ -889,14 +1305,35 @@ async def create_order(req: CreateOrderRequest, request: Request, db: Session = 
         snapshot_tier_days=sku.tier_days,
         late_payment_status="none",
         callback_count=0,
+        idempotency_key=idem_key,
     )
     db.add(order)
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        # 并发同 key 建单撞唯一索引：回滚后返回已建订单（参数不一致则冲突）
+        db.rollback()
+        existing = (
+            db.query(PaymentOrder)
+            .filter(PaymentOrder.user_id == resolved_uid,
+                    PaymentOrder.idempotency_key == idem_key)
+            .first()
+        ) if idem_key else None
+        if existing and existing.sku_id == req.sku_id and existing.status == "pending":
+            pay_info = await create_payment_url(
+                existing.order_no, existing.title, existing.amount_fen,
+                provider=existing.provider)
+            return {"order_no": existing.order_no,
+                    "expire_at": _iso_utc(existing.expire_at),
+                    "idempotent_replay": True, **pay_info}
+        raise HTTPException(status_code=409, detail="Idempotency-Key 冲突，请更换后重试")
 
     try:
-        pay_info = await create_payment_url(order_no, sku.title, sku.price_fen)
+        pay_info = await create_payment_url(order_no, sku.title, sku.price_fen,
+                                            provider=order.provider)
     except Exception as exc:
         order.status = "failed"
+        order.idempotency_key = None  # 释放 key，允许同 key 重试新建
         db.commit()
         raise HTTPException(status_code=500, detail=str(exc))
 
@@ -919,9 +1356,22 @@ async def resume_order(req: ResumeOrderRequest, request: Request, db: Session = 
         raise HTTPException(status_code=400, detail="订单已过期并关闭，请重新下单")
     if order.status != "pending":
         label = ORDER_STATUS_LABELS.get(order.status, order.status)
-        raise HTTPException(status_code=400, detail=f"订单状态为「{label}」，无法继续支付")
+        hint = "，请重新下单" if order.status in ("closed", "failed") else ""
+        raise HTTPException(
+            status_code=400, detail=f"订单状态为「{label}」，无法继续支付{hint}")
+    # H1：resume 通道必须与建单 provider 一致；配置已切换通道则拒绝并审计，
+    # 不得用新通道生成链接（回调会因 provider 不一致被拒，钱货两空风险）
+    if order.provider != PAYMENT_PROVIDER:
+        record_audit(db, request, actor=resolved_uid,
+                     action="pay.resume_provider_mismatch", target=order.order_no,
+                     detail=(f"order_provider={order.provider} "
+                             f"current_provider={PAYMENT_PROVIDER} via=resume"))
+        db.commit()
+        raise HTTPException(status_code=409,
+                            detail="该订单的支付通道已切换，无法继续支付，请重新下单")
     try:
-        pay_info = await create_payment_url(order.order_no, order.title, order.amount_fen)
+        pay_info = await create_payment_url(order.order_no, order.title, order.amount_fen,
+                                            provider=order.provider)
     except Exception:
         raise HTTPException(status_code=500, detail="支付网关暂不可用，请稍后重试")
     return {"order_no": order.order_no, "expire_at": _iso_utc(order.expire_at), **pay_info}
@@ -933,6 +1383,8 @@ def mock_checkout_page(order_no: str, token: str = "", db: Session = Depends(get
     order = db.query(PaymentOrder).filter(PaymentOrder.order_no == order_no).first()
     if not order:
         raise HTTPException(status_code=404, detail="Order not found")
+    if order.provider != "mock":
+        raise HTTPException(status_code=400, detail="该订单不是 mock 通道订单，无法打开模拟收银台")
     if order.status == "pending" and _order_is_expired(order):
         close_expired_orders(db, user_id=order.user_id)
         raise HTTPException(status_code=400, detail="订单已过期并关闭，请重新下单")
@@ -980,7 +1432,7 @@ def mock_checkout_page(order_no: str, token: str = "", db: Session = Depends(get
   <dt>商品</dt><dd>{safe_title}</dd>
   <dt>有效期至</dt><dd>{html_escape(expire_text)}</dd>
 </dl>
-<div class="price">¥{order.amount_fen/100:.2f}</div>
+<div class="price">¥{fen_to_yuan(order.amount_fen)}</div>
 <form method="post" action="/api/pay/notify/mock">
   <input type="hidden" name="order_no" value="{safe_order_no}" />
   <input type="hidden" name="token" value="{safe_token}" />
@@ -999,8 +1451,6 @@ async def mock_notify(request: Request, db: Session = Depends(get_db)):
     _ensure_mock_allowed()
     form = await request.form()
     order_no = str(form.get("order_no", ""))
-    if not validate_callback_order(db, order_no, "mock"):
-        return PlainTextResponse("fail", status_code=400)
     # 一次性 HMAC token（审计 H-3）：绑定 order_no+amount，用后失效；
     # 无签名/过期/重放/不匹配一律拒绝，不履约。
     order = db.query(PaymentOrder).filter(PaymentOrder.order_no == order_no).first()
@@ -1008,11 +1458,11 @@ async def mock_notify(request: Request, db: Session = Depends(get_db)):
         order.order_no, order.amount_fen, str(form.get("token", "")), consume=True
     ):
         return PlainTextResponse("fail", status_code=400)
-    ok = fulfill_order_idempotent(
-        db,
-        order_no,
-        trade_no=f"MOCK-{uuid.uuid4().hex[:8]}",
-        actor="gateway:mock",
+    # mock 流水号按订单确定性生成，重放回调幂等且不撞 trade_no 唯一约束；
+    # 通道/金额/状态分流（迟到入队等）统一走 handle_payment_callback（H1）
+    ok, _outcome = handle_payment_callback(
+        db, "mock", order_no,
+        trade_no=f"MOCK-{order_no}"[:128],
         ip=_client_ip(request),
     )
     if not ok:
@@ -1029,27 +1479,28 @@ async def epay_notify(request: Request, db: Session = Depends(get_db)):
 
     if not verify_epay_callback(params):
         return PlainTextResponse("fail", status_code=400)
+    if not callback_timestamp_within_window(params):
+        record_audit(db, request, actor="gateway:epay",
+                     action="pay.callback_rejected",
+                     target=str(params.get("out_trade_no", ""))[:128],
+                     detail="reason=callback_timestamp_out_of_window provider=epay")
+        db.commit()
+        return PlainTextResponse("fail", status_code=400)
     if params.get("trade_status") != "TRADE_SUCCESS":
         return PlainTextResponse("fail", status_code=400)
 
     out_trade_no = str(params.get("out_trade_no", ""))
-    # 先完成金额/商户号/通道校验，再做幂等履约（已 paid 订单同样必须校验通过）
-    if not validate_callback_order(
-        db,
-        out_trade_no,
-        "epay",
+    # 通道/商户号/金额(快照)/trade_no 校验与状态分流统一处理；
+    # 迟到付款入异常队列后回 success 停止网关重试，人工处置
+    ok, _outcome = handle_payment_callback(
+        db, "epay", out_trade_no,
+        trade_no=str(params.get("trade_no", "")),
         amount_value=params.get("money"),
         merchant_id=params.get("pid"),
         expected_merchant_id=EPAY_PID,
-    ):
-        return PlainTextResponse("fail", status_code=400)
-
-    trade_no = str(params.get("trade_no", ""))
-    if fulfill_order_idempotent(
-        db, out_trade_no, trade_no=trade_no, actor="gateway:epay", ip=_client_ip(request)
-    ):
-        return PlainTextResponse("success")
-    return PlainTextResponse("fail", status_code=400)
+        ip=_client_ip(request),
+    )
+    return PlainTextResponse("success") if ok else PlainTextResponse("fail", status_code=400)
 
 
 @app.post("/api/pay/notify/xunhu")
@@ -1059,26 +1510,26 @@ async def xunhu_notify(request: Request, db: Session = Depends(get_db)):
 
     if not verify_xunhu_callback(params):
         return PlainTextResponse("fail", status_code=400)
+    if not callback_timestamp_within_window(params):
+        record_audit(db, request, actor="gateway:xunhu",
+                     action="pay.callback_rejected",
+                     target=str(params.get("trade_order_id", ""))[:128],
+                     detail="reason=callback_timestamp_out_of_window provider=xunhu")
+        db.commit()
+        return PlainTextResponse("fail", status_code=400)
     if params.get("status") != "OD":
         return PlainTextResponse("fail", status_code=400)
 
     order_no = str(params.get("trade_order_id", ""))
-    if not validate_callback_order(
-        db,
-        order_no,
-        "xunhu",
+    ok, _outcome = handle_payment_callback(
+        db, "xunhu", order_no,
+        trade_no=str(params.get("transaction_id", "")),
         amount_value=params.get("total_fee"),
         merchant_id=params.get("appid"),
         expected_merchant_id=XUNHU_APPID,
-    ):
-        return PlainTextResponse("fail", status_code=400)
-
-    trade_no = str(params.get("transaction_id", ""))
-    if fulfill_order_idempotent(
-        db, order_no, trade_no=trade_no, actor="gateway:xunhu", ip=_client_ip(request)
-    ):
-        return PlainTextResponse("success")
-    return PlainTextResponse("fail", status_code=400)
+        ip=_client_ip(request),
+    )
+    return PlainTextResponse("success") if ok else PlainTextResponse("fail", status_code=400)
 
 
 # -------------------- 管理员接口 --------------------
@@ -1118,21 +1569,20 @@ def admin_set_tier(req: SetTierRequest, request: Request, db: Session = Depends(
         now + timedelta(days=req.days) if req.tier != "free" else None
     )
     db.commit()
+    debt_offset = net_grant = 0
     if req.grant_tokens > 0:
-        db.execute(
-            update(UserQuota)
-            .where(UserQuota.user_id == user.user_id)
-            .values(token_balance=UserQuota.token_balance + req.grant_tokens)
-            .execution_options(synchronize_session=False)
+        # 管理员发放同样先抵扣 debt（H-2）
+        debt_offset, net_grant = apply_grant_with_debt_offset(
+            db, user, req.grant_tokens, source="admin_set_tier"
         )
-        db.commit()
     record_audit(
         db,
         request,
         actor="admin",
         action="admin.set_tier",
         target=req.user_id,
-        detail=f"tier={req.tier} days={req.days} grant_tokens={req.grant_tokens}",
+        detail=(f"tier={req.tier} days={req.days} grant_tokens={req.grant_tokens} "
+                f"debt_offset={debt_offset} net_grant={net_grant}"),
     )
     db.commit()
     db.refresh(user)
@@ -1142,6 +1592,9 @@ def admin_set_tier(req: SetTierRequest, request: Request, db: Session = Depends(
         "tier": user.tier,
         "tier_expires_at": ensure_utc(user.tier_expires_at).isoformat() if user.tier_expires_at else None,
         "granted_tokens": req.grant_tokens,
+        "debt_offset_tokens": debt_offset,
+        "net_granted_tokens": net_grant,
+        "debt_tokens": int(user.debt_tokens or 0),
         "token_balance": user.token_balance,
     }
 
@@ -1149,11 +1602,9 @@ def admin_set_tier(req: SetTierRequest, request: Request, db: Session = Depends(
 @app.post("/api/admin/topup", dependencies=[Depends(verify_admin)])
 def admin_topup(req: TopupRequest, request: Request, db: Session = Depends(get_db)):
     user = get_or_create_user(db, req.user_id)
-    db.execute(
-        update(UserQuota)
-        .where(UserQuota.user_id == user.user_id)
-        .values(token_balance=UserQuota.token_balance + req.tokens)
-        .execution_options(synchronize_session=False)
+    # 管理员发放先抵扣 debt（H-2）
+    debt_offset, net_grant = apply_grant_with_debt_offset(
+        db, user, req.tokens, source="admin_topup"
     )
     record_audit(
         db,
@@ -1161,11 +1612,60 @@ def admin_topup(req: TopupRequest, request: Request, db: Session = Depends(get_d
         actor="admin",
         action="admin.topup",
         target=req.user_id,
-        detail=f"tokens={req.tokens}",
+        detail=f"tokens={req.tokens} debt_offset={debt_offset} net_grant={net_grant}",
     )
     db.commit()
     db.refresh(user)
-    return {"ok": True, "user_id": user.user_id, "token_balance": user.token_balance}
+    return {"ok": True, "user_id": user.user_id, "token_balance": user.token_balance,
+            "debt_offset_tokens": debt_offset, "net_granted_tokens": net_grant,
+            "debt_tokens": int(user.debt_tokens or 0)}
+
+
+@app.post("/api/admin/users/{user_id}/debt/waive", dependencies=[Depends(verify_admin)])
+def admin_waive_debt(
+    user_id: str,
+    req: DebtWaiveRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    """管理员豁免退款欠账 debt_tokens（审计 H-2）：缺省豁免全部，
+    传 amount_tokens 部分豁免（不得超过当前 debt）；账本+审计留痕。"""
+    user = db.query(UserQuota).filter(UserQuota.user_id == user_id).first()
+    if not user:
+        raise HTTPException(status_code=404, detail="用户不存在")
+    debt_before = max(0, int(user.debt_tokens or 0))
+    waive = debt_before if req.amount_tokens is None else int(req.amount_tokens)
+    if waive > debt_before:
+        raise HTTPException(
+            status_code=400,
+            detail=f"豁免量 {waive} 超过当前 debt_tokens {debt_before}")
+    if waive > 0:
+        db.execute(
+            update(UserQuota)
+            .where(UserQuota.user_id == user_id)
+            .values(debt_tokens=case(
+                (UserQuota.debt_tokens >= waive, UserQuota.debt_tokens - waive),
+                else_=0,
+            ))
+            .execution_options(synchronize_session=False)
+        )
+        db.add(TokenLedger(
+            user_id=user_id, model="debt_waive",
+            prompt_tokens=0, completion_tokens=0,
+            total_tokens=-waive, weighted_tokens=-waive,
+            request_id=f"debt-waive:{user_id}:{uuid.uuid4().hex[:12]}",
+            pricing_version=None, multiplier=None, entry_type="debt_waive",
+        ))
+    record_audit(
+        db, request, actor="admin", action="admin.debt_waive", target=user_id,
+        detail=(f"waived_tokens={waive} debt_before={debt_before} "
+                f"reason={(req.reason or '')[:120]}"),
+    )
+    db.commit()
+    db.refresh(user)
+    return {"ok": True, "user_id": user_id, "waived_tokens": waive,
+            "debt_tokens": int(user.debt_tokens or 0),
+            "token_balance": int(user.token_balance or 0)}
 
 
 @app.get("/api/admin/orders", dependencies=[Depends(verify_admin)])
@@ -1208,7 +1708,7 @@ def admin_refund_order(
 ):
     """人工退款登记（仅全额退款，不支持部分退款）：仅已支付订单可退款；
     按订单快照回收 Token（下限 0），账本 reversal 行记实际回收量
-    min(回收前余额, 应回收量)，保证账本与余额变动对账一致；
+    min(回收前余额, 应回收量)，已消耗差额记 debt_tokens（H-2）；
     冲销该单 entitlement 事件并重算等级。"""
     order = db.query(PaymentOrder).filter(PaymentOrder.order_no == order_no).first()
     if not order:
@@ -1216,6 +1716,19 @@ def admin_refund_order(
     if order.status != "paid":
         label = ORDER_STATUS_LABELS.get(order.status, order.status)
         raise HTTPException(status_code=400, detail=f"仅已支付订单可退款，当前状态：{label}")
+    # H1 legacy 正式处置：无快照订单退款必须管理员显式确认已人工核对，
+    # 未确认直接 409 不改变任何状态（不得自动放行）
+    legacy_refund = order.grant_tokens is None or order.pricing_version in (None, LEGACY_VERSION)
+    if legacy_refund and not req.confirm_legacy:
+        raise HTTPException(
+            status_code=409,
+            detail=("legacy 订单无建单快照：请人工核对实际发放/剩余权益后，"
+                    "带 confirm_legacy=true 重试，可同时传 manual_clawback_tokens "
+                    "与 manual_tier/manual_tier_days 指定处置"))
+    if req.manual_tier is not None and req.manual_tier not in TIER_POLICIES:
+        raise HTTPException(status_code=400, detail=f"Unknown tier: {req.manual_tier}")
+    if req.manual_tier not in (None, "free") and req.manual_tier_days <= 0:
+        raise HTTPException(status_code=400, detail="manual_tier 为付费档时 manual_tier_days 必须大于 0")
     now = datetime.now(timezone.utc)
     reason = (req.reason or "").strip()[:255] or None
     claimed = db.execute(
@@ -1236,17 +1749,40 @@ def admin_refund_order(
     # legacy 缺口（登记，H1/H3 前关闭）：无快照回收量可能与实际发放不一致，
     # 且批1 前履约的订单无 entitlement 事件，退款后等级不自动重算，
     # 需人工核对后用 set_tier 处置（见 README/ROADMAP 已知缺口）
-    legacy_refund = order.grant_tokens is None or order.pricing_version in (None, LEGACY_VERSION)
-    if order.grant_tokens is not None:
+    if legacy_refund and req.manual_clawback_tokens is not None:
+        # 管理员人工核对后的实际发放量为准，不再回退当前 config
+        clawback = int(req.manual_clawback_tokens)
+    elif order.grant_tokens is not None:
         clawback = int(order.grant_tokens)
     else:
         sku = PRODUCT_SKUS.get(order.sku_id)
         clawback = sku.grant_tokens if sku else 0
-    # 实际回收量：已消耗部分无法回收，账本只记实际从余额扣走的量，
-    # 否则 reversal 全额与余额实际变动对不上（差额不形成欠账）
+    # 实际回收量：已消耗部分无法从余额回收，账本 reversal 只记实际回收量；
+    # 差额记 debt_tokens 欠账（审计 H-2），后续发放先抵扣，管理员可豁免
     user = db.query(UserQuota).filter(UserQuota.user_id == order.user_id).first()
-    balance_before = int(user.token_balance) if user else 0
+    if user is None:
+        user = get_or_create_user(db, order.user_id)
+    balance_before = int(user.token_balance or 0)
     actual_clawback = min(balance_before, clawback) if clawback > 0 else 0
+    debt_increment = max(0, clawback - actual_clawback)
+    if debt_increment > 0:
+        db.execute(
+            update(UserQuota)
+            .where(UserQuota.user_id == order.user_id)
+            .values(debt_tokens=case(
+                (UserQuota.debt_tokens >= 0, UserQuota.debt_tokens + debt_increment),
+                else_=debt_increment,
+            ))
+            .execution_options(synchronize_session=False)
+        )
+        db.add(TokenLedger(
+            user_id=order.user_id, model="debt_accrual",
+            prompt_tokens=0, completion_tokens=0,
+            total_tokens=debt_increment, weighted_tokens=0,
+            request_id=f"debt-accrual:{order_no}",
+            pricing_version=order.pricing_version or LEGACY_VERSION,
+            multiplier=None, entry_type="debt_accrual", order_no=order_no,
+        ))
     if actual_clawback > 0:
         db.execute(
             update(UserQuota)
@@ -1309,6 +1845,25 @@ def admin_refund_order(
     db.flush()  # autoflush=False：冲销状态先落库再重放
     if user is not None and has_entitlement_events(db, order.user_id):
         recompute_entitlements(db, user, now)
+    if legacy_refund and req.manual_tier is not None and user is not None:
+        # 人工等级处置：supersede 既有事件 + manual 事件（与 set_tier 同口径），审计留痕
+        for event in grant_events(db, user.user_id):
+            event.status = "superseded"
+        if req.manual_tier != "free":
+            db.add(EntitlementEvent(
+                user_id=user.user_id, order_no=order_no, event_type="manual",
+                tier=req.manual_tier, tier_days=req.manual_tier_days,
+                grant_tokens=0, pricing_version=LEGACY_VERSION,
+                starts_at=now, expires_at=now + timedelta(days=req.manual_tier_days),
+                status="active",
+                source_key=f"legacy-refund:{order_no}:{uuid.uuid4().hex[:8]}",
+                detail="legacy refund manual tier disposition", created_at=now,
+            ))
+        user.tier = req.manual_tier
+        user.tier_expires_at = (
+            now + timedelta(days=req.manual_tier_days) if req.manual_tier != "free" else None
+        )
+        db.flush()
     record_audit(
         db,
         request,
@@ -1318,7 +1873,11 @@ def admin_refund_order(
         detail=(
             f"user={order.user_id} sku={order.sku_id} amount_fen={order.amount_fen} "
             f"clawback_tokens={clawback} actual_clawback_tokens={actual_clawback} "
+            f"debt_increment={debt_increment} "
             f"legacy={int(legacy_refund)} "
+            f"confirm_legacy={int(bool(req.confirm_legacy))} "
+            f"manual_clawback={req.manual_clawback_tokens} "
+            f"manual_tier={req.manual_tier or ''} "
             f"reason={(reason or '')[:120]}"
         ),
     )
@@ -1332,10 +1891,13 @@ def admin_refund_order(
         "refunded_at": _iso_utc(now),
         "clawback_tokens": clawback,
         "actual_clawback_tokens": actual_clawback,
+        "debt_tokens_increment": debt_increment,
+        "debt_tokens": int(fresh.debt_tokens or 0) if fresh else debt_increment,
         "legacy": legacy_refund,
         "legacy_warning": (
-            "legacy 订单无建单快照：回收量按当前 config 回退、等级未自动重算，"
-            "请人工核对后用 set_tier 处置"
+            "legacy 订单已按人工确认处置：回收量以 manual_clawback_tokens 为准"
+            "（未传则回退当前 config）；未传 manual_tier 时等级未自动重算，"
+            "请核对后用 set_tier 处置"
             if legacy_refund else None
         ),
         "token_balance": int(fresh.token_balance if fresh else 0),
@@ -1343,6 +1905,118 @@ def admin_refund_order(
         "tier": tier_after,
         "tier_expires_at": _iso_utc(fresh.tier_expires_at) if fresh else None,
     }
+
+
+def _serialize_late_case(case_row: LatePaymentCase, order: Optional[PaymentOrder],
+                         now: Optional[datetime] = None) -> dict:
+    current = ensure_utc(now) or datetime.now(timezone.utc)
+    created = ensure_utc(case_row.created_at)
+    age_seconds = int((current - created).total_seconds()) if created else 0
+    return {
+        "order_no": case_row.order_no,
+        "user_id": case_row.user_id,
+        "provider": case_row.provider,
+        "trade_no": case_row.trade_no,
+        "paid_amount_fen": case_row.paid_amount_fen,
+        "status": case_row.status,
+        "callback_count": case_row.callback_count,
+        "created_at": _iso_utc(case_row.created_at),
+        "age_seconds": age_seconds,
+        # 24 小时处置目标：无外部告警通道，overdue 字段供管理员巡检（明示）
+        "sla_hours": LATE_PAYMENT_SLA_HOURS,
+        "overdue": case_row.status == "queued" and age_seconds > LATE_PAYMENT_SLA_HOURS * 3600,
+        "resolved_at": _iso_utc(case_row.resolved_at),
+        "resolved_by": case_row.resolved_by,
+        "resolution_note": case_row.resolution_note,
+        "order": serialize_order(order) if order else None,
+    }
+
+
+@app.get("/api/admin/late_payments", dependencies=[Depends(verify_admin)])
+def admin_list_late_payments(
+    status: Annotated[Optional[str], Query()] = "queued",
+    limit: Annotated[int, Query(ge=1, le=200)] = 50,
+    offset: Annotated[int, Query(ge=0)] = 0,
+    db: Session = Depends(get_db),
+):
+    """迟到付款异常队列：默认只看 queued，带 age/overdue（24h 目标）。"""
+    if status and status not in ("queued", "fulfilled", "refund_marked", "all"):
+        raise HTTPException(status_code=400, detail=f"Unknown status: {status}")
+    query = db.query(LatePaymentCase)
+    if status and status != "all":
+        query = query.filter(LatePaymentCase.status == status)
+    total = query.count()
+    rows = (query.order_by(LatePaymentCase.created_at.asc(), LatePaymentCase.id.asc())
+            .offset(offset).limit(limit).all())
+    now = datetime.now(timezone.utc)
+    items = []
+    for row in rows:
+        order = db.query(PaymentOrder).filter_by(order_no=row.order_no).first()
+        items.append(_serialize_late_case(row, order, now))
+    return {"total": total, "limit": limit, "offset": offset,
+            "sla_hours": LATE_PAYMENT_SLA_HOURS, "items": items}
+
+
+@app.post("/api/admin/late_payments/{order_no}/resolve", dependencies=[Depends(verify_admin)])
+def admin_resolve_late_payment(
+    order_no: str,
+    req: LatePaymentResolveRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    """人工处置迟到付款：fulfill 按订单快照履约；refund_mark 登记渠道已退款。
+    同动作重复处置幂等返回，不同动作冲突 409。"""
+    case_row = db.query(LatePaymentCase).filter_by(order_no=order_no).first()
+    if not case_row:
+        raise HTTPException(status_code=404, detail="迟到付款队列项不存在")
+    order = db.query(PaymentOrder).filter_by(order_no=order_no).first()
+    target_status = "fulfilled" if req.action == "fulfill" else "refund_marked"
+    if case_row.status != "queued":
+        if case_row.status == target_status:
+            return {"ok": True, "idempotent_replay": True,
+                    **_serialize_late_case(case_row, order)}
+        raise HTTPException(status_code=409,
+                            detail=f"该队列项已处置为 {case_row.status}，不可改处置方式")
+    now = datetime.now(timezone.utc)
+    note = (req.note or "").strip()[:500] or None
+    if req.action == "fulfill":
+        ok = fulfill_order_idempotent(
+            db, order_no, trade_no=case_row.trade_no or "",
+            actor="admin:late_payment", ip=_client_ip(request),
+            paid_amount_fen=case_row.paid_amount_fen, allow_late=True,
+        )
+        if not ok:
+            raise HTTPException(status_code=409, detail="履约失败，订单状态已变更，请刷新后重试")
+        db.refresh(case_row)
+        case_row.status = "fulfilled"
+    else:
+        db.execute(
+            update(PaymentOrder)
+            .where(PaymentOrder.order_no == order_no)
+            .values(
+                late_payment_status="rejected",
+                refund_amount_fen=case_row.paid_amount_fen,
+                refund_trade_no=(req.refund_trade_no or None),
+                refund_reason=note,
+            )
+            .execution_options(synchronize_session=False)
+        )
+        case_row.status = "refund_marked"
+    case_row.resolved_at = now
+    case_row.resolved_by = "admin"
+    case_row.resolution_note = note
+    case_row.updated_at = now
+    record_audit(db, request, actor="admin", action="admin.late_payment_resolve",
+                 target=order_no,
+                 detail=(f"action={req.action} paid_amount_fen={case_row.paid_amount_fen} "
+                         f"trade_no={(case_row.trade_no or '')[:80]} "
+                         f"refund_trade_no={(req.refund_trade_no or '')[:80]} "
+                         f"note={(note or '')[:160]}"))
+    db.commit()
+    db.refresh(case_row)
+    order = db.query(PaymentOrder).filter_by(order_no=order_no).first()
+    return {"ok": True, **_serialize_late_case(case_row, order)}
+
 
 def _day_range(date_str: Optional[str]):
     if date_str:
@@ -1393,11 +2067,11 @@ def _reconcile_summary(db: Session, start: datetime, end: datetime) -> dict:
         "by_status": by_status,
         "by_provider": by_provider,
         "paid_amount_fen": paid_total,
-        "paid_amount_yuan": f"{paid_total / 100:.2f}",
+        "paid_amount_yuan": fen_to_yuan(paid_total),
         "refunded_amount_fen": refund_total,
-        "refunded_amount_yuan": f"{refund_total / 100:.2f}",
+        "refunded_amount_yuan": fen_to_yuan(refund_total),
         "net_amount_fen": paid_total - refund_total,
-        "net_amount_yuan": f"{(paid_total - refund_total) / 100:.2f}",
+        "net_amount_yuan": fen_to_yuan(paid_total - refund_total),
     }
 
 

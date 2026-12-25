@@ -203,3 +203,81 @@ def test_env_example_defaults_cannot_receive_mock_publicly(monkeypatch):
     assert cfg.mock_payments_allowed() is False
     with pytest.raises(RuntimeError):
         cfg.validate_runtime_config()
+
+
+# ---------- H1 核心路径经 ASGI（建单幂等/回调/迟到入队/resume 拒绝） ----------
+
+def _json_body(body):
+    import json as _json
+    return _json.loads(body.decode("utf-8"))
+
+
+def test_create_order_idempotent_via_asgi(asgi_app, db_env):
+    from tests.helpers import jwt_headers
+
+    headers = {"content-type": "application/json",
+               "idempotency-key": "asgi-idem-1", **jwt_headers("u-asgi-create")}
+    body = b'{"sku_id": "pack_500k"}'
+    status, _, resp = asyncio.run(_asgi_call(
+        asgi_app, "POST", "/api/pay/create", body=body, headers=headers))
+    assert status == 200
+    first = _json_body(resp)
+    assert first["order_no"].startswith("DT") and "mock_checkout" in first["pay_url"]
+
+    # 同 key 重放返回原订单，不新建
+    status, _, resp = asyncio.run(_asgi_call(
+        asgi_app, "POST", "/api/pay/create", body=body, headers=headers))
+    assert status == 200
+    replay = _json_body(resp)
+    assert replay["order_no"] == first["order_no"]
+    assert replay.get("idempotent_replay") is True
+    db_env.session.expire_all()
+    assert db_env.session.query(PaymentOrder).filter_by(
+        user_id="u-asgi-create").count() == 1
+
+    # 同 key 不同 SKU 冲突 409
+    status, _, _ = asyncio.run(_asgi_call(
+        asgi_app, "POST", "/api/pay/create",
+        body=b'{"sku_id": "pro_monthly"}', headers=headers))
+    assert status == 409
+
+
+def test_late_payment_queue_via_asgi(asgi_app, db_env):
+    from datetime import datetime, timedelta, timezone
+
+    from app.database import LatePaymentCase
+
+    session = db_env.session
+    order = _add_order(session, "ASGI-LATE")
+    order.expire_at = datetime.now(timezone.utc) - timedelta(minutes=5)
+    session.commit()
+    token = payment.make_mock_token("ASGI-LATE", 1990)
+    form = urlencode({"order_no": "ASGI-LATE", "token": token}).encode()
+    status, headers, _ = asyncio.run(_asgi_call(
+        asgi_app, "POST", "/api/pay/notify/mock", body=form,
+        headers={"content-type": "application/x-www-form-urlencoded"}))
+    assert status == 303  # 入队后确认，停网关重试
+    session.expire_all()
+    order = session.query(PaymentOrder).filter_by(order_no="ASGI-LATE").first()
+    assert order.status == "closed" and order.late_payment_status == "queued"
+    assert session.query(LatePaymentCase).filter_by(
+        order_no="ASGI-LATE", status="queued").count() == 1
+    assert _balance(session, "u-asgi") is None  # 未自动履约
+
+
+def test_resume_provider_mismatch_via_asgi(asgi_app, db_env):
+    from datetime import datetime, timedelta, timezone
+
+    from tests.helpers import jwt_headers
+
+    session = db_env.session
+    order = _add_order(session, "ASGI-RESUME")
+    order.provider = "epay"  # 建单通道与当前配置 mock 不一致
+    order.expire_at = datetime.now(timezone.utc) + timedelta(minutes=60)
+    session.commit()
+    status, _, resp = asyncio.run(_asgi_call(
+        asgi_app, "POST", "/api/pay/resume",
+        body=b'{"order_no": "ASGI-RESUME"}',
+        headers={"content-type": "application/json", **jwt_headers("u-asgi")}))
+    assert status == 409
+    assert "重新下单" in _json_body(resp)["detail"]

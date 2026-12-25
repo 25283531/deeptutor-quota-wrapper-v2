@@ -20,6 +20,7 @@
     skus: [],
     skusError: false,
     busySku: null,
+    idempotencyKeys: {},
     busyOrder: null,
     paidTimer: null,
     pendingTimer: null,
@@ -205,6 +206,9 @@
       ["累计消耗（折算 Token）", num(data.total_used_tokens)],
       ["最大并发请求数", num(data.max_concurrency)],
     ];
+    if (Number(data.debt_tokens || 0) > 0) {
+      items.push(["退款欠账（后续发放先抵扣）", num(data.debt_tokens)]);
+    }
     items.forEach(function (pair) {
       var card = el("div", "metric");
       card.appendChild(el("div", "label", pair[0]));
@@ -312,6 +316,23 @@
     }
   }
 
+  function orderExpiryHint(order) {
+    // L-17：待支付倒计时与服务端 expire_at（ORDER_TTL_MINUTES，默认 120 分钟）一致，
+    // 以服务端返回的 expire_at 为准，不在前端写死分钟数
+    if (!order.expire_at) return "";
+    var ms = new Date(order.expire_at).getTime() - Date.now();
+    if (order.status === "pending" && ms > 0) {
+      var mins = Math.ceil(ms / 60000);
+      return mins >= 60
+        ? "约 " + Math.floor(mins / 60) + " 小时 " + (mins % 60) + " 分钟后过期"
+        : "约 " + mins + " 分钟后过期";
+    }
+    if (order.status === "pending" || order.status === "closed") {
+      return "已过期，请重新下单";
+    }
+    return "";
+  }
+
   function renderOrders(data) {
     var body = $("orders");
     if (!body) return;
@@ -331,7 +352,10 @@
       tr.appendChild(el("td", "", order.title || "—"));
       tr.appendChild(el("td", "", "¥" + String(order.amount_yuan || "0.00")));
       var st = statusKey(order.status);
-      tr.appendChild(el("td", "status-" + st, statusText(order)));
+      var statusCell = el("td", "status-" + st, statusText(order));
+      var hint = orderExpiryHint(order);
+      if (hint) statusCell.appendChild(el("div", "cell-muted", hint));
+      tr.appendChild(statusCell);
       tr.appendChild(el("td", "", formatDateTime(order.created_at)));
       var actionCell = el("td", "order-action");
       var expired = order.expire_at && new Date(order.expire_at).getTime() <= Date.now();
@@ -498,6 +522,21 @@
     renderSkus();
   }
 
+  function idempotencyKeyFor(skuId) {
+    // 同一 SKU 的重试复用同一 Idempotency-Key，避免网络重试重复建单；
+    // 成功跳转后页面离开，失败保留 key 供重试（服务端终态释放）
+    if (!state.idempotencyKeys[skuId]) {
+      var rand = "";
+      if (window.crypto && window.crypto.randomUUID) {
+        rand = window.crypto.randomUUID();
+      } else {
+        rand = Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 14);
+      }
+      state.idempotencyKeys[skuId] = "vip-" + rand;
+    }
+    return state.idempotencyKeys[skuId];
+  }
+
   async function buySku(skuId) {
     if (state.busySku) return;
     state.busySku = skuId;
@@ -505,7 +544,10 @@
     try {
       var data = await api("/api/pay/create", {
         method: "POST",
-        headers: Object.assign({ "Content-Type": "application/json" }, authHeaders()),
+        headers: Object.assign(
+          { "Content-Type": "application/json", "Idempotency-Key": idempotencyKeyFor(skuId) },
+          authHeaders()
+        ),
         body: JSON.stringify({ sku_id: skuId }),
       });
       if (!data.pay_url) throw new Error("未获取到支付链接");

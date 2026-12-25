@@ -122,7 +122,7 @@ def signed_xunhu_params(order_no: str, total_fee: str = "99.00", appid: str = No
         "total_fee": total_fee,
         "transaction_id": transaction_id,
         "status": status,
-        "time": "1700000000",
+        "time": str(int(__import__("time").time())),  # M-6 回调时间窗内
         "nonce_str": "abc123",
     }
     params["hash"] = sign_xunhu(params, cfg.XUNHU_APPSECRET)

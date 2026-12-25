@@ -32,7 +32,33 @@ IDENTITY_HEADER = "x-dt-internal-identity"
 IDENTITY_TTL_SECONDS = int(os.getenv("IDENTITY_TOKEN_TTL", "60") or "60")
 DEDUCT_MAX_RETRIES = int(os.getenv("DEDUCT_MAX_RETRIES", "5") or "5")
 DEDUCT_RETRY_BASE_SECONDS = float(os.getenv("DEDUCT_RETRY_BASE_SECONDS", "1.0") or "1.0")
-DEDUCT_DEAD_LETTER_PATH = os.getenv("DEDUCT_DEAD_LETTER_PATH", "/tmp/dt_deduct_dead_letter.jsonl")
+# 审计 M-4：死信默认落持久卷（compose 挂载 ${DATA_ROOT}/litellm -> /data/litellm），
+# 不再默认 /tmp（容器重建即丢）；重放工具留批H3
+DEDUCT_DEAD_LETTER_PATH = os.getenv(
+    "DEDUCT_DEAD_LETTER_PATH", "/data/litellm/dt_deduct_dead_letter.jsonl"
+)
+
+
+def ensure_dead_letter_writable(path: str = None) -> bool:
+    """启动校验死信目录可写（M-4）：建目录+探针写入；不可写明确告警
+    并返回 False（不静默丢死信；是否 fail-closed 由部署决定，默认告警
+    继续运行避免计费网关整体不可用，/health 巡检应关注该日志）。"""
+    target = path or DEDUCT_DEAD_LETTER_PATH
+    try:
+        directory = os.path.dirname(os.path.abspath(target))
+        os.makedirs(directory, exist_ok=True)
+        probe = os.path.join(directory, ".dead_letter_write_probe")
+        with open(probe, "w", encoding="utf-8") as fh:
+            fh.write("ok")
+        os.remove(probe)
+        return True
+    except Exception as exc:
+        logger.error(
+            "deduct dead letter path not writable path=%s error=%s; "
+            "check DEDUCT_DEAD_LETTER_PATH volume mount/permissions",
+            target, exc,
+        )
+        return False
 
 
 def _b64url_decode(segment: str) -> bytes:
@@ -212,6 +238,7 @@ def _get_usage(response_obj, kwargs: dict):
 class DeepTutorQuotaCallback(CustomLogger):
     def __init__(self):
         self._retry_tasks = set()
+        self.dead_letter_writable = ensure_dead_letter_writable()
 
     @staticmethod
     def _resolve_event_context(kwargs: dict):
@@ -299,6 +326,8 @@ class DeepTutorQuotaCallback(CustomLogger):
             "error": str(error)[:500],
         }
         try:
+            os.makedirs(os.path.dirname(os.path.abspath(DEDUCT_DEAD_LETTER_PATH)),
+                        exist_ok=True)
             with open(DEDUCT_DEAD_LETTER_PATH, "a", encoding="utf-8") as fh:
                 fh.write(json.dumps(record, ensure_ascii=False) + "\n")
         except Exception as exc:

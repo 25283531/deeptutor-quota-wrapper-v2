@@ -12,7 +12,7 @@
    - 实时显示当前会员等级与剩余 Token，低余额红点提醒，点击一键跳转 `/vip` 充值页。
 3. **可插拔支付回调与幂等发卡 (`payment.py` + `PaymentOrder`)**：
    - 内置 `mock`（本地一键模拟支付）、`epay`（彩虹易支付）、`xunhu`（虎皮椒）三种模式。
-   - 订单履约采用幂等校验，同一订单多次回调绝不重复加额度；会员状态机按等级比较处理续费/升级/低等级购买（详见下方"商业模型与会员状态机"）。
+   - 订单履约采用幂等校验，已列回调路径（已 paid 重放、迟到队列唯一约束）下同一订单多次回调不重复加额度；并发履约的行锁/CAS 属批H3，未在此宣称；会员状态机按等级比较处理续费/升级/低等级购买（详见下方"商业模型与会员状态机"）。
 
 ## 快速联调与验证
 
@@ -20,7 +20,7 @@
 2. 启动服务：`docker compose up -d --build`
 3. 打开 DeepTutor 首页并登录原生账号，确认右下角出现黑色圆角悬浮球并显示当前等级与余额。
 4. 点击悬浮球进入 `/vip`，选择任意套餐点击“立即购买” → 在模拟收银台点击“模拟支付成功”，返回 `/vip` 即可看到余额与会员等级实时到账。
-5. 正式上线收款时，在 `.env` 将 `PAYMENT_PROVIDER` 改为 `epay` 或 `xunhu`（并关闭 `ALLOW_MOCK_PAYMENTS=false`），填入真实商户参数、公网 `PUBLIC_BASE_URL` 与域名 `SITE_ADDRESS`；此时 mock 收银台/回调接口一律返回 404，`/api/admin/*` 仅允许内网来源访问。
+5. 正式上线收款时，在 `.env` 将 `PAYMENT_PROVIDER` 改为 `epay` 或 `xunhu`（并关闭 `ALLOW_MOCK_PAYMENTS=false`），填入真实商户参数、公网 `PUBLIC_BASE_URL` 与域名 `SITE_ADDRESS`；此时 mock 收银台/回调接口按配置返回 404（以 `ALLOW_MOCK_PAYMENTS=false` 且 provider 非 mock 为前提）；`/api/admin/*` 的内网来源限制依赖 Caddy 部署配置与 `ADMIN_ALLOWED_CIDRS`，管理口 IP 限制的完整硬化（审计 H-5）归批H2，未在此宣称已全覆盖。
 
 ## 部署与数据目录说明
 
@@ -42,14 +42,14 @@
 | `free` 体验版 | 免费 | 注册一次性赠 50,000 | — | 永久 | 仅可用 `tutor-fast`，最大并发 2 |
 
 - **可交付模型单一来源**：LiteLLM 实际只暴露 `tutor-fast`、`tutor-pro` 两个模型；`TIER_POLICIES` 不再使用 `"*"` 通配或未接入模型名。`tests/test_membership.py` 会强制校验目录模型集合与 `litellm/config.yaml` 的 `model_name` 完全一致。
-- **计费倍率**：`tutor-fast` ×1.0、`tutor-pro` ×2.0；未登记倍率的模型在 `/internal/check` 与 `calc_weighted_tokens` 均直接拒绝（fail-closed），不会按 1.0 静默计费。扣费金额 = 实际 Token × 倍率，从余额扣除。
+- **计费倍率**：`tutor-fast` ×1.0、`tutor-pro` ×2.0；未登记倍率的模型在已列两处路径（`/internal/check` 的模型校验与 `calc_weighted_tokens`）直接拒绝（fail-closed），不按 1.0 静默计费；未列调用路径不在此宣称范围内。扣费金额 = 实际 Token × 倍率，从余额扣除。
 - **额度口径**：`TierPolicy.signup_bonus_tokens` 仅表示新用户首次建档一次性赠送（免费档 50,000）；月卡的发放在各自 SKU 的 `grant_tokens` 中一次性明确发放，**不存在自动按月重置/重复赠送**。管理员 `POST /api/admin/set_tier` 不再有 `grant_monthly_tokens` 字段，改为显式传入 `grant_tokens`（默认 0），重复调用不会凭空发额度。
 - **会员状态机**（`billing-service/app/membership.py`）：
   - 归一：付费等级缺少到期时间或 `tier_expires_at <= now` 时自动降回 `free`（保留剩余 Token 余额，不删除流水）；`free` 无到期时间。
   - 续费：同等级购买时从原到期时间顺延 `tier_days`。
   - 升级：立即切换为新等级，并保留原等级剩余时长（新到期时间 = 原到期时间 + 新时长）。
   - 低等级购买延后权益：当前高等级未到期时购买低等级月卡，Token 立即到账，**不降级、不缩短剩余时长**；低等级权益排队保存（entitlement 事件 `deferred/queued`），高等级到期后自动接续生效。
-  - 退款冲销：**仅支持全额退款，不支持部分退款**。退款回收该单快照发放的 Token（下限 0，已消耗部分无法回收、差额不形成欠账），冲销该单 entitlement 事件并按剩余事件重算等级（如 max 退款后排队中的 pro 提前生效，无剩余权益则回落 `free`）；账本 `refund_reversal` 行记**实际回收量** `min(回收前余额, 应回收量)`，与余额实际变动对账一致，响应/审计同时保留应回收量 `clawback_tokens` 与实际回收量 `actual_clawback_tokens`。
+  - 退款冲销：**仅支持全额退款，不支持部分退款**。退款回收该单快照发放的 Token（下限 0，已消耗无法回收的差额记 `debt_tokens` 欠账，后续发放先抵扣、管理员可豁免，审计 H-2），冲销该单 entitlement 事件并按剩余事件重算等级（如 max 退款后排队中的 pro 提前生效，无剩余权益则回落 `free`）；账本 `refund_reversal` 行记**实际回收量** `min(回收前余额, 应回收量)`，与余额实际变动对账一致，响应/审计同时保留应回收量 `clawback_tokens` 与实际回收量 `actual_clawback_tokens`。
   - 到期：`free` 档仍可继续使用 `tutor-fast`，剩余 Token 余额保留；前端展示 `tier_status`（`active` / `expired` / `free`）与带 UTC 偏移的 `tier_expires_at`。
   - 目前不提供自动续费/到期自动扣款；退款与开票流程需在上线前按运营政策补齐（见上线检查清单）。
 
@@ -72,7 +72,7 @@
 - **加载/失败/未登录**：额度、套餐、订单、流水加载时显示骨架屏；网络或接口失败显示页内错误卡片与“重试”按钮（不使用 `alert`）；未登录时显示登录说明、3 条权益与“前往 DeepTutor 登录”主 CTA，并禁用购买按钮。
 - **状态提示**：低余额（≤5,000 Token）、会员 3 天内到期、体验版状态以 `alert` 横幅展示；`?paid=<order_no>` 回跳时自动轮询确认到账并弹出“支付成功，Token 额度已到账”Toast；待支付订单展示“去支付”按钮（调用 `/api/pay/resume` 仅为本人未过期订单重新获取支付链接），页面可见且存在待支付订单时每 10 秒静默刷新，`pageshow`（bfcache）与 `visibilitychange` 恢复时也会刷新。
 - **订单状态**：`pending` 待支付 / `paid` 已支付 / `failed` 支付失败 / `closed` 已关闭 / `refunded` 已退款；订单记录带 `status_label`。时间统一标注北京时间（UTC+8），API 返回带 `+00:00` 的 UTC ISO 时间。
-- **XSS 防护**：`vip.js` 全部通过 DOM API 与 `textContent` 渲染，不使用 `innerHTML` 拼接服务端数据；`vip.html` 移除内联脚本与内联事件（`onclick`），脚本拆分为 `/vip/vip.js`、样式为 `/vip/vip.css`；mock 收银台所有字段 HTML 转义且无内联脚本，支付成功后 303 跳转 `/vip?paid=<order_no>`。
+- **XSS 防护**：`vip.js` 渲染服务端数据（额度/套餐/订单/流水）时通过 DOM API 与 `textContent`，该文件不使用 `innerHTML` 拼接服务端数据（悬浮球 `widget.js` 的静态模板 `innerHTML` 不在此列、未拼接服务端数据）；`vip.html` 移除内联脚本与内联事件（`onclick`），脚本拆分为 `/vip/vip.js`、样式为 `/vip/vip.css`；mock 收银台已列动态字段（订单号/token/用户/标题/有效期）经 HTML 转义且无内联脚本，支付成功后 303 跳转 `/vip?paid=<order_no>`。
 - **移动端与可访问性**：表格由 `.table-wrap` 包裹横向滚动并带 `<caption>`/`scope="col"`；按钮与链接最小高度 44px；状态色使用高对比度 `#15803d/#b45309/#b91c1c/#6b7280`，所有文本对比度 ≥4.5:1；页面提供 skip link、`aria-live`、`:focus-visible`、`prefers-reduced-motion` 与移动端两列指标布局。
 - **悬浮球**：改为真实 `<button type="button">` 并带动态 `aria-label`；使用 `env(safe-area-inset-*)`、`z-index:9999`、480px 以下收起“充值”字样、支持 `prefers-color-scheme: dark`；轮询轻量接口 `/api/vip/summary`（不再拉取流水/订单）；请求超时 8s、失败指数退避并显示“暂不可用 · 点击重试”，页面隐藏时暂停定时器，未登录状态用中性灰点与“登录 / 开通”区分，红点仅表示余额不足。点击悬浮球同窗跳转 `/vip`。
 
@@ -84,35 +84,89 @@
   - `/api/pay/create`、`/api/pay/resume`、`/api/pay/mock_checkout`：30 次/分钟/IP
   - `/api/admin/*`：60 次/分钟/IP；`/api/vip/*`：120 次/分钟/IP；`/vip` 与静态资源：180 次/分钟/IP
   - 超限响应带 `Retry-After`。
-- **审计日志**（`audit_logs` 表）：管理员 `set_tier` / `topup` / `refund_order` 与订单履约 `order.paid` 均记录操作者、动作、目标、摘要（不含密钥/Token 值）与来源 IP（优先 `X-Forwarded-For` 首地址）。
+- **审计日志**（`audit_logs` 表）：已列动作（管理员 `set_tier` / `topup` / `refund_order` / `late_payment_resolve` / `debt_waive` 与订单履约 `order.paid` 等，见批H1 M-11 清单）记录操作者、动作、目标、摘要（脱敏后落库，见 L-7）与来源 IP；来源 IP 取 `X-Forwarded-For` 首地址、尚未校验受信代理链（归批H2），不可单独作为身份依据；未列动作不宣称已审计。
 
 ### 订单闭环（超时 / 退款 / 对账）管理接口
 
-以下接口均要求 `X-Admin-Key`，并经 Caddy `/api/admin/*` 内网来源限制；建议同时配置 `ADMIN_ALLOWED_CIDRS` 与 HTTPS：
+以下已列接口在应用层经 `verify_admin` 校验 `X-Admin-Key`；Caddy `/api/admin/*` 内网来源限制取决于部署配置是否启用、非应用层保证（完整硬化 H-5 归批H2），部署时应同时配置 `ADMIN_ALLOWED_CIDRS` 与 HTTPS 并实测来源限制生效：
 
 | 方法与路径 | 说明 |
 |-----------|------|
 | `GET /api/admin/orders?status=&user_id=&limit=&offset=` | 订单列表（自动先关闭过期 pending 单），返回含 `status_label`、各 UTC 时间字段 |
-| `POST /api/admin/orders/{order_no}/refund` | 人工退款登记，body `{"reason":"..."}`；仅 `paid` 可退、**仅全额退款（不支持部分退款）**，原子改为 `refunded`，按订单快照回收发放 Token（下限 0，账本 reversal 记实际回收量），冲销该单 entitlement 并重算等级，记录 `refunded_at/refund_reason/refund_amount_fen` 与审计；返回 `clawback_tokens`（应回收）、`actual_clawback_tokens`（实际回收）、`tier_unchanged` 与重算后 `tier/tier_expires_at` |
+| `POST /api/admin/orders/{order_no}/refund` | 人工退款登记，body `{"reason":"..."}`（legacy 订单另须 `confirm_legacy=true`，可带 `manual_clawback_tokens/manual_tier/manual_tier_days`）；仅 `paid` 可退、**仅全额退款（不支持部分退款）**，原子改为 `refunded`，按订单快照回收发放 Token（下限 0，账本 reversal 记实际回收量），冲销该单 entitlement 并重算等级，记录 `refunded_at/refund_reason/refund_amount_fen` 与审计；返回 `clawback_tokens`（应回收）、`actual_clawback_tokens`（实际回收）、`tier_unchanged` 与重算后 `tier/tier_expires_at` |
 | `GET /api/admin/reconcile?date=YYYY-MM-DD` | 按订单创建时间（UTC 自然日）汇总：状态计数、各渠道支付/退款金额与净额 |
 | `GET /api/admin/reconcile/export?date=YYYY-MM-DD` | 导出对账 CSV（UTF-8 BOM，公式注入防护：以 `=/+/-/@` 开头的单元格加 `'` 前缀） |
 | `GET /api/admin/audit?action=&limit=` | 查询审计日志 |
+| `GET /api/admin/late_payments?status=queued` | 迟到付款异常队列（含 `age_seconds/overdue`，24h 处置目标） |
+| `POST /api/admin/late_payments/{order_no}/resolve` | 人工处置迟到付款：`action=fulfill` 按快照履约 / `action=refund_mark` 登记渠道已退款 |
+| `POST /api/admin/users/{user_id}/debt/waive` | 豁免退款欠账 `debt_tokens`（H-2）：body `{"amount_tokens":123,"reason":"..."}`，缺省豁免全部，超额 400；账本 `debt_waive` + 审计 `admin.debt_waive` |
 
-- 订单新增 `expire_at`（创建时 = 当前时间 + `ORDER_TTL_MINUTES`，默认 30 分钟）、`closed_at`、`refunded_at`、`refund_reason`；启动时 `init_db()` 自动为旧库补列（SQLite/PostgreSQL 通用 `ALTER TABLE ADD COLUMN`）。
+- 订单新增 `expire_at`（创建时 = 当前时间 + `ORDER_TTL_MINUTES`，默认 120 分钟，审计 TTL 放宽）、`closed_at`、`refunded_at`、`refund_reason`；启动时 `init_db()` 自动为旧库补列（SQLite/PostgreSQL 通用 `ALTER TABLE ADD COLUMN`）。
 
 ### 价格版本、权益账本与迁移（批1）
 
 - **价格版本表 `pricing_versions`**：SKU 价格/发放/等级/天数与模型倍率以 JSON 快照存版本行；当前 config 播种为 `v1`，config 调价后下一次建单/扣费自动生成新版本（`v2`…），旧版本保留不改。订单建单写入 `pricing_version/amount_fen/grant_tokens/snapshot_tier/snapshot_tier_days/provider` 快照，**履约与退款回收以订单快照为准**，后续调价不影响已建订单。扣费账本 `token_ledgers` 写入当时 `pricing_version` 与 `multiplier` 快照。
 - **Entitlement 账本 `entitlement_events`**：履约写 `grant/deferred` 事件，当前等级由未冲销事件按序重放重算（同档续费顺延、升级保留剩余时长、低等级排队接续、退款冲销后回落）；排队接续记 `consume`、到期记 `expire`、退款记 `refund_reversal`。历史/管理员既有等级首次写事件时固化为 `baseline`（只确证等级与到期，不伪造来源）；管理员 `set_tier` supersede 既有事件并写 `manual` 事件。
-- **H1 预留字段**：订单表已一次加齐 `paid_amount_fen/callback_count/last_callback_at/late_payment_status/refund_amount_fen/refund_trade_no`，批1 不实现迟到付款队列等 H1 行为（`late_payment_status` 恒为 `none`）。
+- **H1 支付硬化（已落地）**：`paid_amount_fen/callback_count/last_callback_at/late_payment_status/refund_amount_fen/refund_trade_no` 已启用（见下「支付硬化（批H1）」）。
 - **迁移（幂等）**：`init_db()` → `migrate_db()` 建新表、为旧表逐列补齐（SQLite/PostgreSQL 通用），可重复执行。回填规则：历史订单/账本 `pricing_version='legacy'`；快照列（`grant_tokens/snapshot_tier/snapshot_tier_days/multiplier`）无法确证留 `NULL`，**不按当前 config 伪造**；账本 `entry_type` 历史行置 `usage`。无快照的 legacy 订单履约/退款回退当前 config（与批1 前行为一致）。
 - **备份与回滚**：迁移前先备份——SQLite 复制 DB 文件或跑 `scripts/backup.sh`（见下文），PostgreSQL 用 `pg_dump` 导出。回滚 = 停服务后恢复备份并切回上一版代码/镜像；新增表与列为纯增量，旧代码忽略新列也可运行，但批1 后产生的快照/事件数据在旧代码下不被使用，恢复备份是唯一完整回滚。
-- 过期 pending 单会在查询额度、创建/续付订单、管理查询、收银台打开与支付回调校验时被原子置为 `closed`；关闭后的订单不可支付、不可打开收银台、回调返回 fail。
+- 过期 pending 单会在查询额度、创建/续付订单、管理查询、收银台打开时被原子置为 `closed`；关闭后的订单不可续付、不可打开收银台；若仍收到支付成功回调（迟到付款），不自动履约/退款，进异常队列人工处置（见下）。
 - 退款只做站内 Token 回收、entitlement 冲销与状态留痕，**仅全额退款、不支持部分退款**，真实资金退款需在支付渠道后台操作后在此登记；等级按剩余 entitlement 事件自动重算，无需再用 `set_tier` 单独调整（管理员直设仍为权威覆盖，会 supersede 既有事件）。
-- **已知缺口（登记，须在批H1/H3 扩围与真实支付前关闭）**：
-  - **legacy 订单退款**：批1 前订单无建单快照、无 entitlement 事件，退款回收量只能回退当前 config（可能与实际发放不一致），且等级不自动重算。退款响应带 `legacy: true` 与 `legacy_warning`，审计 detail 记 `legacy=1`；处置为人工核对实际发放/剩余权益后用 `set_tier` 调整。关闭条件：H1/H3 前完成 legacy entitlement 回填方案或人工处置流程验证并留痕，在此之前 legacy 退款不得自动放行扩围。
-  - **Postgres 未真机验证**：批1 迁移/重放/退款仅在 SQLite 测试通过，PostgreSQL 路径（`ALTER TABLE`、时区、并发语义）未验证。批H1/H3 须补真 Postgres 组件测试（迁移幂等、履约/退款/重算）作为验收证据，未补前不得宣称 Postgres 已验证。
+- **已知缺口状态（批H1 更新）**：
+  - **legacy 订单退款（H1 已给正式处置，关闭自动放行风险）**：legacy 退款必须管理员显式 `confirm_legacy=true`（未确认 409 不改状态），可传 `manual_clawback_tokens`（人工核对实际发放量，不再回退 config）与 `manual_tier/manual_tier_days`（人工等级处置，写 manual 事件）；响应带 `legacy/legacy_warning`，审计记 `legacy/confirm_legacy/manual_*`。剩余：历史订单本身无快照的事实不变，未传手工值时仍回退 config 且等级不自动重算，靠人工核对兜底。
+  - **Postgres 真组件（H1 已验证一轮）**：`tests/test_postgres_h1.py` 在 embedded PostgreSQL 16.2 上验证迁移幂等（含重复 trade_no 去重）、唯一索引、迟到入队、人工履约、退款冲销；该测试需 `DT_PG_TEST_URL` 才运行，CI 未配置时跳过。生产 PG 的并发/连接池语义仍属 H3 范围，未宣称全面验证。
   - **批H3 待办（次要，只登记）**：读路径 `get_or_create_user` 内 recompute 并发写竞争；queued 事件窗口整体已过期时直接转 `expired`（未经历 consume）的状态/留痕口径；退首单（同档多单退最早一单）后到期时间提前的用户文案说明。
+
+### 支付硬化（批H1）
+
+- **resume 通道绑定**：续付（`/api/pay/resume`、建单幂等重放、mock 收银台）必须与订单建单 `provider` 一致；配置已切换通道时拒绝（409）并审计 `pay.resume_provider_mismatch`，不用新通道生成链接。
+- **回调统一校验**：签名与成功状态后依次校验订单存在、通道一致、商户号、金额与建单快照 `amount_fen` 精确一致、`trade_no` 未绑定其他订单；每次成功回调递增 `callback_count` 并记 `last_callback_at`，拒绝审计 `pay.callback_rejected`（含 reason）。已 paid 重放幂等回 success 不重复发放。
+- **迟到付款异常队列**：过期/`closed`/`failed` 订单收到成功回调不自动履约、不自动退款，写 `late_payment_cases` 队列并置 `late_payment_status=queued`、`paid_amount_fen`，回网关 success 停止重试；重复迟到回调幂等（队列唯一、计数递增）。管理员 `GET /api/admin/late_payments` 看队列（含 `age_seconds/overdue`，24 小时处置目标；无外部告警通道，靠巡检 `overdue` 字段与审计），`POST /api/admin/late_payments/{order_no}/resolve` 二选一：`fulfill` 按订单快照人工履约，或 `refund_mark` 登记渠道已退款（`refund_amount_fen/refund_trade_no`）；同动作重复处置幂等、改处置方式 409。
+- **trade_no 唯一**：`payment_orders.trade_no` partial unique index（空值不冲突，SQLite/PostgreSQL 通用）；迁移时历史重复流水号保留最早一单原值、其余追加 `#dup-<order_no>` 后缀不丢数据，空字符串归一为 NULL。
+- **建单幂等键**：`POST /api/pay/create` 支持 `Idempotency-Key` 头（`vip.js` 同 SKU 重试复用同一 key）；同用户同 key 同 SKU 返回原订单（pending 重新给支付链接、paid 返回回跳），同 key 不同 SKU 409 冲突并审计。key 保留至订单 paid/refunded，订单 closed/failed 时释放可复用。
+- **退款欠账 debt_tokens（审计 H-2）**：仅全额退款；应回收量超出余额的已消耗差额记入用户 `debt_tokens`（账本 `debt_accrual`、退款响应 `debt_tokens_increment/debt_tokens`、审计含 `debt_increment`）。后续经已列路径的发放（订单履约含迟到人工履约、管理员 `topup`/`set_tier` 的 `grant_tokens`）先抵扣 debt 再入余额，抵扣写账本 `debt_offset` 行（`grant = offset + net` 对账），响应/审计含 `debt_offset/net_grant`。管理员 `POST /api/admin/users/{user_id}/debt/waive` 可部分/全部豁免（账本 `debt_waive` + 审计）。`/api/vip/me|summary` 返回 `debt_tokens`，前端有欠账时展示。迁移幂等为 `user_quotas` 补 `debt_tokens` 列（server_default 0，历史用户 0）。
+- **审计并入项（H1，编号以本段映射表为权威（PM 拍板））**：真关闭（本 PR 实现+测试）：TTL 放宽+L-17、H-2、M-4（挂卷部分，重放仍 open 留 H3）、M-6（带时间字段时）、M-7、M-11（已列操作）、L-3（refunded 回调 ack）、L-7（审计 detail 脱敏）、L-12。仍 open（未关闭、不得记为已关闭，见下「仍 open 登记」）：`create_order` 异常透出、回调 body 大小上限、CSRF 防护；另 H-5/H-6 全量归 H2、M-4 重放归 H3。
+  - TTL 放宽 + L-17：`ORDER_TTL_MINUTES` 默认 30→120（可配置，`.env.example`/compose 同步）；前端待支付倒计时以服务端 `expire_at` 为准显示剩余时长，过期订单 resume/收银台明确提示「请重新下单」；迟到付款窗口口径不变（过期后成功回调入异常队列）。
+  - M-6 回调时间窗：`PAYMENT_CALLBACK_WINDOW_SECONDS`（默认 900）校验回调 `timestamp/notify_time/pay_time/time/ts` 字段偏差，超窗拒绝并审计 `pay.callback_rejected`（reason=callback_timestamp_out_of_window）；渠道未带时间字段时本项不拦截（无时间可校验），仅靠签名 + `trade_no` 唯一 + 已 paid 幂等防重放，不宣称时间窗全覆盖。
+  - M-7 订单号熵：`DT` + 14 位时间 + 16 位十六进制随机（64bit，`secrets`），不可预测/枚举。
+  - M-11 管理员写审计（限下列已列操作）：`set_tier/topup/refund_order/late_payment_resolve/debt_waive` 写操作均审计（含 debt 抵扣/豁免量）。
+  - L-3 已退款订单回调：`refunded` 订单收到成功回调回 success 止网关重试（不重复发放），审计 `pay.callback_after_refund`。金额展示分→元统一 `fen_to_yuan` 为顺带一致性改进，不对应审计编号。
+  - L-7 日志脱敏：审计 detail 落库前脱敏，`sign/hash/token/secret/key/password` 值全打码，`trade_no/refund_trade_no` 只留首尾。
+  - L-12 配置报错可操作：已列启动守卫报错含变量名与修正方法（限已覆盖变量，未列不宣称）；已列整数环境变量非法值给出 `.env` 修正指引。
+  - M-4 死信挂卷：`DEDUCT_DEAD_LETTER_PATH` 默认 `/data/litellm/dt_deduct_dead_letter.jsonl`，compose 挂载 `${DATA_ROOT}/litellm:/data/litellm` 持久卷（备份随 DATA_ROOT 覆盖）；回调插件启动校验目录可写，不可写仅 error 告警、不阻断网关启动（告警未处置时死信仍可能丢失，须巡检日志）；死信重放工具留批H3。
+- **审计分诊映射表（批H1，真落地对照）**：
+
+  | 分诊编号 | 分诊定义 | 实现位置/测试 | 状态 |
+  |---|---|---|---|
+  | TTL 放宽 | 订单有效期过短，`ORDER_TTL_MINUTES` 默认 30→120 分钟 | `config.py` 默认 120、`.env.example`/compose 同步；`test_h1_audit_items.py::test_order_ttl_default_relaxed_to_120` | 真关闭 |
+  | L-17 | 前端倒计时/过期提示与 TTL 不一致 | `vip.js` 以服务端 `expire_at` 倒计时、过期提示重新下单；`test_resume_expired_order_prompts_reorder` | 真关闭 |
+  | H-2 | 退款已消耗差额无欠账记录 | `debt_tokens` 列+迁移、退款记债/发放抵扣/管理员豁免（`main.py`/`database.py`）；`test_refund_consumed_tokens_accrue_debt_and_next_grant_offsets`、`test_admin_grant_offsets_debt_and_waive`、`test_debt_tokens_migration_idempotent` | 真关闭（并发抵扣竞态归 H3） |
+  | M-4 | 扣费死信未落持久卷 | 默认 `/data/litellm/dt_deduct_dead_letter.jsonl`+compose 挂卷+启动可写校验；`test_dead_letter_on_persistent_volume` | 挂卷真关闭；重放仍 open（批H3） |
+  | M-6 | 回调无时间窗防重放 | `PAYMENT_CALLBACK_WINDOW_SECONDS`（默认 900）校验已列时间字段、超窗拒绝审计；`test_callback_timestamp_window` | 真关闭（限带时间字段的回调；无时间字段靠签名/trade_no 唯一/paid 幂等） |
+  | M-7 | 订单号可预测/可枚举 | `DT`+14 位时间+16 位十六进制随机（64bit，`secrets`，`main.py` create_order）；`test_order_no_entropy_and_amount_format` | 真关闭 |
+  | M-11 | 管理员写操作审计不全 | 已列操作 `set_tier/topup/refund_order/late_payment_resolve/debt_waive` 审计；`test_h1_audit_items.py`/`test_h1_payment_hardening.py` 相关用例 | 真关闭（限已列操作，未列不宣称） |
+  | L-3 | 已退款订单回调 ack（refunded 回 success 止网关重试） | `main.py` 回调处理审计 `pay.callback_after_refund`；`test_refunded_callback_acknowledges` | 真关闭 |
+  | L-7 | 审计 detail/日志敏感值未脱敏 | `_redact_detail` 落库前脱敏（签名/密钥类打码、trade_no 留首尾）；`test_audit_detail_redaction` | 真关闭（限审计 detail 落库路径） |
+  | L-12 | 配置校验报错不可操作 | 已列守卫报错含变量名/修正方法（限已覆盖变量）；`test_config_errors_actionable` | 真关闭 |
+  | H-5 | 管理口 IP 限制完整硬化 | 本 PR 未实现（仅应用层 `X-Admin-Key`+部署侧 Caddy/CIDRS 前提） | 仍 open（批H2） |
+  | H-6 | ASGI 层支付测试全覆盖 | 热修骨架+H1 核心路径（`test_asgi_payment.py` 建单幂等/回调/迟到入队/resume 拒绝） | 骨架+核心路径已落地；全量仍 open（批H2） |
+  | 无编号登记-1 | `create_order` 异常原文透出前端 | 本 PR 未实现，见下「仍 open 登记」① | 仍 open（批H2，H3 复核） |
+  | 无编号登记-2 | 回调 body 无大小上限 | 本 PR 未实现，见下「仍 open 登记」② | 仍 open（批H2，H3 复核） |
+  | 无编号登记-3 | cookie 鉴权写接口无 CSRF 防护 | 本 PR 未实现，见下「仍 open 登记」③ | 仍 open（批H2，H3 复核） |
+
+  注：金额展示分→元统一 `fen_to_yuan` 为顺带一致性改进，不对应任何审计编号（L-3 仅指已退款订单回调 ack）。
+- **仍 open 登记（审计分诊，未关闭）**：以下三项本 PR 未实现、不宣称关闭，登记批H2 关闭（H3 复核）：① `create_order` 异常透出——建单调网关失败时仍将异常原文放入 500 detail 返回前端（`billing-service/app/main.py` create_order），待改通用错误文案+服务端日志留痕；② 回调 body 大小上限——epay/xunhu/mock 回调入口直接解析 form，未设 body 字节上限，待加限流/413 拒绝与审计；③ CSRF 防护——cookie 鉴权的写接口（建单/resume 等）未加 CSRF token/Origin 校验，待随 H2 身份硬化一并落地。三项关闭前仅内部/沙箱验证、不扩大真实支付（与 H-5/H-6 全量同口径）。
+- **批H1 exit criteria**（下列打勾仅覆盖已列真关闭项；上列三项 open 不属 H1 关闭范围）：
+  - [x] resume 绑定 provider、迟到队列、trade_no 唯一、建单幂等键、legacy 正式处置
+  - [x] TTL 默认 120 分钟 + 前端倒计时/过期提示一致（L-17）
+  - [x] debt_tokens 记账/抵扣/豁免 + 账本审计（H-2）
+  - [x] M-6/M-7/M-11/L-3/L-7/L-12 实现并登记（见上）
+  - [x] M-4 死信落持久卷 + 启动可写校验（重放留 H3）
+  - [x] 支付核心路径经 ASGI 层测试（建单幂等/回调/迟到入队/resume 拒绝）
+  - [x] 全量测试通过（含 embedded PG 真组件一轮，CI 无 PG 时该项跳过）
+  - [ ] CI 以最新 head 绿
+  - [ ] 小江审核通过后由小光验收合并
+- **迁移/回滚/备份（H1 增量）**：迁移幂等新增 `late_payment_cases` 表、`idempotency_key` 列与两个唯一索引，可重复执行；回填仅空 trade_no→NULL 与重复 trade_no 加后缀，不伪造其他历史。迁移前备份同批1（SQLite 复制文件/`scripts/backup.sh`，PostgreSQL `pg_dump`）；回滚恢复备份并切回上一版，新增表/列/索引为纯增量旧代码可忽略，但迟到队列与幂等数据在旧代码下不被使用。
 
 ## 镜像锁定、健康检查与运维
 
@@ -151,7 +205,7 @@
   tar -tzf backups/deeptutor-quota-backup-<时间戳>.tar.gz | grep billing/billing.db
   ```
 - 恢复：`docker compose -p <项目名> down` → 将备份包解压覆盖 `DATA_ROOT`（`tar -xzf backups/xxx.tar.gz -C "$DATA_ROOT"`）→ `docker compose -p <项目名> up -d`。
-- 恢复演练（上线前与每次备份策略变更后各做一次）：解归档到临时目录 → `sqlite3 <临时目录>/billing/billing.db "PRAGMA integrity_check;"` 应为 `ok` → 抽查订单/账本行数与线上量级一致 → 记录演练日期与归档名。CI 与 `tests/test_backup_hotfix.py` 已真跑备份+恢复断言（L-14）。
+- 恢复演练（上线前与每次备份策略变更后各做一次）：解归档到临时目录 → `sqlite3 <临时目录>/billing/billing.db "PRAGMA integrity_check;"` 应为 `ok` → 抽查订单/账本行数与线上量级一致 → 记录演练日期与归档名。经 pytest（`tests/test_backup_hotfix.py`，CI 中运行）真跑备份+恢复断言（L-14）。
 - 升级回滚：记录当前 `.env` 的镜像 digest 与 `docker-compose.yml` 提交哈希；出问题时切回上一版 digest，`docker compose up -d --build` 即可回滚（数据库 schema 变更从 `create_all` 出发，建议升级前先执行一次 `scripts/backup.sh`）。
 - 审计热修 exit criteria（C-1/H-3/L-14/H-6 骨架）：
   - [x] `tar -tzf` 归档含 `billing/billing.db`，结尾自检大小 > 0，失败删半成品
@@ -160,7 +214,7 @@
   - [x] 默认配置无法对外收 mock：`.env.example` 默认 `ALLOW_MOCK_PAYMENTS=false` + `SITE_ADDRESS=localhost`，公网可达+mock 启动拒绝
   - [x] mock 回调一次性 HMAC token（绑定订单+金额，无签名/重放拒绝）
   - [x] 支付接口 ASGI 层测试骨架先行（H-6，H2 扩全量）
-- 审计其余分诊备案（只登记，随对应批次关闭）：H-5 归批H2（管理口不对外暴露）；H-6 全量归批H2（本热修仅 ASGI 骨架）；M-4 死信挂卷未做，登记随批H1/H3 关闭（挂卷先于重放）；其余 H1/H2/H3 并入项见 ROADMAP 定版顺序。
+- 审计其余分诊备案（只登记，随对应批次关闭）：H-5 归批H2（管理口不对外暴露）；H-6 全量归批H2（本热修仅 ASGI 骨架）；M-4 死信挂卷已随批H1 落地（持久卷+启动可写校验），重放留批H3；`create_order` 异常透出、回调 body 大小上限、CSRF 防护三项仍 open，登记批H2（见「支付硬化（批H1）」仍 open 登记）；其余 H1/H2/H3 并入项见 ROADMAP 定版顺序。
 - 密钥轮换：更新 `.env` 中对应密钥后重建 `billing-service` / `deeptutor` / `litellm`；`DEEPTUTOR_JWT_SECRET` 必须始终与 DeepTutor 原生签发密钥一致。
 
 ## 自动化测试与 CI
@@ -185,10 +239,13 @@ pytest -q
 - `test_health.py`：`/health` 正常返回 200、Redis 异常返回 503、`quota_engine.ping`
 - `test_membership.py`：SKU 定价不倒挂、可交付模型与 LiteLLM 配置一致、模型权限与未知模型 fail-closed、续费/升级/低等级购买/到期归一状态机、管理员显式 `grant_tokens`（重复 set_tier 不重复发额度）与 UTC 时间序列化
 - `test_orders.py`：订单 `expire_at` 与超时关闭、续付归属/状态校验、退款 Token 回收（下限 0）与等级重算/状态/审计、管理员订单列表过滤、对账汇总与 CSV 导出（含公式注入防护）、审计列表、轻量摘要接口
+- `test_h1_payment_hardening.py`：resume 通道切换拒绝审计、回调计数/实付快照/重放、trade_no 冲突与迁移去重、迟到付款入队→人工履约/退款标记→overdue、建单幂等键、legacy 退款确认与手工处置
+- `test_postgres_h1.py`：Postgres 真组件（需 `DT_PG_TEST_URL`，CI 未配置跳过）：迁移幂等、唯一索引、迟到队列、履约/退款
 - `test_batch1_pricing_entitlement.py`：建单快照后调价履约仍按快照、账本版本/倍率快照、max 期间买 pro 排队接续、退款冲销等级回落（排队 pro/free/升级还原）、同档续费顺延、老库迁移幂等与 legacy 不伪造
 - `test_security_http.py`：滑动窗口限速与 429/`Retry-After`、安全响应头/CSP/缓存策略中间件、Caddy 安全头与 `/vip` 精确路由、`vip.html`/`vip.js`/`vip.css`/`widget.js` 前端安全与可访问性资产约束、新路由注册与静态资源类型
 - `test_deploy_assets.py`：overlay `.pth`、`DATA_ROOT` 绑定、可配置端口、镜像 digest 锁定、healthcheck 与 `service_healthy` 依赖、依赖锁文件与备份脚本
 - `test_backup_hotfix.py`：backup.sh 真跑断言（归档含 billing.db、权限 600/700、WAL/SHM 不入档）、恢复演练（解归档 + integrity_check + 行数据）、billing 目录无 db 安全侧失败（C-1/L-14）
-- `test_asgi_payment.py`：支付接口经 ASGI 层骨架（H-6 先行）、mock 一次性 HMAC token（无签名/过期/重放/订单金额不匹配拒绝）、公网可达+mock 启动守卫与 `.env.example` 默认安全侧（H-3）
+- `test_asgi_payment.py`：支付接口经 ASGI 层（H-6 骨架 + H1 核心路径：建单幂等、mock 回调、迟到入队、resume 通道拒绝）、mock 一次性 HMAC token（无签名/过期/重放/订单金额不匹配拒绝）、公网可达+mock 启动守卫与 `.env.example` 默认安全侧（H-3）
+- `test_h1_audit_items.py`：TTL 120/L-17、H-2 debt 记账抵扣豁免与迁移、M-6 回调时间窗、M-7 订单号熵、L-3 已退款回调止重试/缺金额流水号拒绝、金额格式、L-7 审计脱敏、L-12 配置报错、M-4 死信挂卷与可写校验
 
-CI：`.github/workflows/ci.yml` 在 push / PR 到 `main` 时使用 Python 3.12 安装依赖、执行编译检查、`pytest -q`，并真跑 `scripts/backup.sh` 断言归档含 `billing.db`、权限 600 与恢复完整性（L-14）。
+CI：`.github/workflows/ci.yml` 在 push / PR 到 `main` 时使用 Python 3.12 安装依赖、执行编译检查、`pytest -q`，backup 真跑断言经 pytest（`test_backup_hotfix.py`）执行，断言归档含 `billing.db`、权限 600 与恢复完整性（L-14）。

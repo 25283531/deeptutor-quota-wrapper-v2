@@ -380,7 +380,7 @@ def test_legacy_order_refund_marked_for_manual_set_tier(db_env):
     ))
     session.commit()
 
-    out = main.admin_refund_order("OLD-REFUND", main.RefundRequest(reason="legacy退款"),
+    out = main.admin_refund_order("OLD-REFUND", main.RefundRequest(reason="legacy退款", confirm_legacy=True),
                                   _admin_req(), db=session)
     assert out["legacy"] is True and out["legacy_warning"]
     assert "set_tier" in out["legacy_warning"]
