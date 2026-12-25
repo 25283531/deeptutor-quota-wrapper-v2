@@ -149,6 +149,17 @@ DeepTutor 二次开发有两条路线：
 - 照搬 AILearning 的工程做法：单机 SQLite 商业库、Windows 一键启动脚本、整体改名、
   服务端 Key 加密存数据库。本仓库的 Postgres 可选、digest 锁定、启动守卫与测试覆盖保持不变。
 
+## 审计热修（插队，先于批H1 合并）
+
+外部审计 C-1（backup.sh 归档缺 billing.db）已复现，独立热修先行，批H1
+随后 rebase 并补审计并入项再审核。热修范围与 exit criteria 见 README
+「备份、恢复与回滚」：C-1 备份快照/自检/权限、L-14 CI 真跑 backup 断言
+与恢复演练、H-3 mock 公网可达守卫 + 一次性 HMAC token、H-6 ASGI 测试
+骨架先行。审计其余分诊备案：H-5 归批H2（管理口不对外暴露）；H-6 全量
+归批H2；M-4 死信挂卷先做、重放留批H3；H-2 口径（仅全额退款、已消耗
+超出记 debt_tokens 后续发放先抵扣、管理员可豁免留审计）随批H1 实现并
+写 README；每批 PR 加 exit criteria 打勾。
+
 ## 定版顺序（2026-12-24 三方探讨后拍板）
 
 1. **批0 升级契约**：DeepTutor 1.7.5→1.7.7，digest 锁定更新，契约回归覆盖
