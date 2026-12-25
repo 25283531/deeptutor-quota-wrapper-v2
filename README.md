@@ -248,4 +248,4 @@ pytest -q
 - `test_asgi_payment.py`：支付接口经 ASGI 层（H-6 骨架 + H1 核心路径：建单幂等、mock 回调、迟到入队、resume 通道拒绝）、mock 一次性 HMAC token（无签名/过期/重放/订单金额不匹配拒绝）、公网可达+mock 启动守卫与 `.env.example` 默认安全侧（H-3）
 - `test_h1_audit_items.py`：TTL 120/L-17、H-2 debt 记账抵扣豁免与迁移、M-6 回调时间窗、M-7 订单号熵、L-3 已退款回调止重试/缺金额流水号拒绝、金额格式、L-7 审计脱敏、L-12 配置报错、M-4 死信挂卷与可写校验
 
-CI：`.github/workflows/ci.yml` 在 push / PR 到 `main` 时使用 Python 3.12 安装依赖、执行编译检查、`pytest -q`，并真跑 `scripts/backup.sh` 断言归档含 `billing.db`、权限 600 与恢复完整性（L-14）。
+CI：`.github/workflows/ci.yml` 在 push / PR 到 `main` 时使用 Python 3.12 安装依赖、执行编译检查、`pytest -q`，backup 真跑断言经 pytest（`test_backup_hotfix.py`）执行，断言归档含 `billing.db`、权限 600 与恢复完整性（L-14）。
