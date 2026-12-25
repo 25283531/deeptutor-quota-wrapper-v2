@@ -20,7 +20,7 @@
 2. 启动服务：`docker compose up -d --build`
 3. 打开 DeepTutor 首页并登录原生账号，确认右下角出现黑色圆角悬浮球并显示当前等级与余额。
 4. 点击悬浮球进入 `/vip`，选择任意套餐点击“立即购买” → 在模拟收银台点击“模拟支付成功”，返回 `/vip` 即可看到余额与会员等级实时到账。
-5. 正式上线收款时，在 `.env` 将 `PAYMENT_PROVIDER` 改为 `epay` 或 `xunhu`（并关闭 `ALLOW_MOCK_PAYMENTS=false`），填入真实商户参数、公网 `PUBLIC_BASE_URL` 与域名 `SITE_ADDRESS`；此时 mock 收银台/回调接口按配置返回 404（以 `ALLOW_MOCK_PAYMENTS=false` 且 provider 非 mock 为前提）；`/api/admin/*` 的内网来源限制依赖 Caddy 部署配置与 `ADMIN_ALLOWED_CIDRS`，管理口 IP 限制的完整硬化（审计 H-5）归批H2，未在此宣称已全覆盖。
+5. 正式上线收款时，在 `.env` 将 `PAYMENT_PROVIDER` 改为 `epay` 或 `xunhu`（并关闭 `ALLOW_MOCK_PAYMENTS=false`），填入真实商户参数、公网 `PUBLIC_BASE_URL` 与域名 `SITE_ADDRESS`；此时 mock 收银台/回调接口按配置返回 404（以 `ALLOW_MOCK_PAYMENTS=false` 且 provider 非 mock 为前提）；`/api/admin/*` 的内网来源限制依赖 Caddy 部署配置与 `ADMIN_ALLOWED_CIDRS`，管理口 IP 限制已随批H2 硬化（真实 IP 白名单+拒绝审计，见「身份/租约硬化（批H2）」）；公网可达部署必须配置 `ADMIN_ALLOWED_CIDRS`，否则启动拒绝。
 
 ## 部署与数据目录说明
 
@@ -84,11 +84,11 @@
   - `/api/pay/create`、`/api/pay/resume`、`/api/pay/mock_checkout`：30 次/分钟/IP
   - `/api/admin/*`：60 次/分钟/IP；`/api/vip/*`：120 次/分钟/IP；`/vip` 与静态资源：180 次/分钟/IP
   - 超限响应带 `Retry-After`。
-- **审计日志**（`audit_logs` 表）：已列动作（管理员 `set_tier` / `topup` / `refund_order` / `late_payment_resolve` / `debt_waive` 与订单履约 `order.paid` 等，见批H1 M-11 清单）记录操作者、动作、目标、摘要（脱敏后落库，见 L-7）与来源 IP；来源 IP 取 `X-Forwarded-For` 首地址、尚未校验受信代理链（归批H2），不可单独作为身份依据；未列动作不宣称已审计。
+- **审计日志**（`audit_logs` 表）：已列动作（管理员 `set_tier` / `topup` / `refund_order` / `late_payment_resolve` / `debt_waive` 与订单履约 `order.paid` 等，见批H1 M-11 清单）记录操作者、动作、目标、摘要（脱敏后落库，见 L-7）与来源 IP；来源 IP 为受信代理链解析的真实 IP（批H2，仅 `TRUSTED_PROXY_CIDRS` 直连来源可透传 XFF，伪造不生效），仍不可单独作为身份依据；未列动作不宣称已审计。
 
 ### 订单闭环（超时 / 退款 / 对账）管理接口
 
-以下已列接口在应用层经 `verify_admin` 校验 `X-Admin-Key`；Caddy `/api/admin/*` 内网来源限制取决于部署配置是否启用、非应用层保证（完整硬化 H-5 归批H2），部署时应同时配置 `ADMIN_ALLOWED_CIDRS` 与 HTTPS 并实测来源限制生效：
+以下已列接口在应用层经 `verify_admin` 校验 `X-Admin-Key`；应用层以受信代理链解析的真实 IP 校验 `ADMIN_ALLOWED_CIDRS`（H-5，批H2；未配置时仅回环/RFC1918 私网放行，公网部署未配置启动拒绝，非白名单拒绝并审计 `admin.rejected`）；Caddy 内网限制为纵深防御，部署时应同时配置 HTTPS 并实测：
 
 | 方法与路径 | 说明 |
 |-----------|------|
@@ -148,14 +148,14 @@
   | L-3 | 已退款订单回调 ack（refunded 回 success 止网关重试） | `main.py` 回调处理审计 `pay.callback_after_refund`；`test_refunded_callback_acknowledges` | 真关闭 |
   | L-7 | 审计 detail/日志敏感值未脱敏 | `_redact_detail` 落库前脱敏（签名/密钥类打码、trade_no 留首尾）；`test_audit_detail_redaction` | 真关闭（限审计 detail 落库路径） |
   | L-12 | 配置校验报错不可操作 | 已列守卫报错含变量名/修正方法（限已覆盖变量）；`test_config_errors_actionable` | 真关闭 |
-  | H-5 | 管理口 IP 限制完整硬化 | 本 PR 未实现（仅应用层 `X-Admin-Key`+部署侧 Caddy/CIDRS 前提） | 仍 open（批H2） |
-  | H-6 | ASGI 层支付测试全覆盖 | 热修骨架+H1 核心路径（`test_asgi_payment.py` 建单幂等/回调/迟到入队/resume 拒绝） | 骨架+核心路径已落地；全量仍 open（批H2） |
-  | 无编号登记-1 | `create_order` 异常原文透出前端 | 本 PR 未实现，见下「仍 open 登记」① | 仍 open（批H2，H3 复核） |
-  | 无编号登记-2 | 回调 body 无大小上限 | 本 PR 未实现，见下「仍 open 登记」② | 仍 open（批H2，H3 复核） |
-  | 无编号登记-3 | cookie 鉴权写接口无 CSRF 防护 | 本 PR 未实现，见下「仍 open 登记」③ | 仍 open（批H2，H3 复核） |
+  | H-5 | 管理口 IP 限制完整硬化 | 批H2：真实 IP 白名单+拒绝审计（见批H2 段） | 真关闭（批H2） |
+  | H-6 | ASGI 层支付测试全覆盖 | 热修骨架+H1 核心路径+批H2 全权限冒烟矩阵（`test_h2_identity_lease.py`） | 真关闭（批H2，限已列接口矩阵） |
+  | 无编号登记-1 | `create_order` 异常原文透出前端 | 批H2 通用错误文案+服务端日志（见批H2 段） | 真关闭（批H2，H3 复核） |
+  | 无编号登记-2 | 回调 body 无大小上限 | 批H2 body 上限 413+审计（见批H2 段） | 真关闭（批H2，H3 复核） |
+  | 无编号登记-3 | cookie 鉴权写接口无 CSRF 防护 | 批H2 CSRF 自定义头+Origin 校验（见批H2 段） | 真关闭（批H2，H3 复核） |
 
   注：金额展示分→元统一 `fen_to_yuan` 为顺带一致性改进，不对应任何审计编号（L-3 仅指已退款订单回调 ack）。
-- **仍 open 登记（审计分诊，未关闭）**：以下三项本 PR 未实现、不宣称关闭，登记批H2 关闭（H3 复核）：① `create_order` 异常透出——建单调网关失败时仍将异常原文放入 500 detail 返回前端（`billing-service/app/main.py` create_order），待改通用错误文案+服务端日志留痕；② 回调 body 大小上限——epay/xunhu/mock 回调入口直接解析 form，未设 body 字节上限，待加限流/413 拒绝与审计；③ CSRF 防护——cookie 鉴权的写接口（建单/resume 等）未加 CSRF token/Origin 校验，待随 H2 身份硬化一并落地。三项关闭前仅内部/沙箱验证、不扩大真实支付（与 H-5/H-6 全量同口径）。
+- **仍 open 登记（H1 时点）已随批H2 关闭**：`create_order` 异常透出、回调 body 大小上限、CSRF 防护三项均已在批H2 实现+测试（见下「身份/租约硬化（批H2）」映射表），H3 复核；H-5/H-6 全量同批关闭。M-4 死信重放仍 open 留批H3。
 - **批H1 exit criteria**（下列打勾仅覆盖已列真关闭项；上列三项 open 不属 H1 关闭范围）：
   - [x] resume 绑定 provider、迟到队列、trade_no 唯一、建单幂等键、legacy 正式处置
   - [x] TTL 默认 120 分钟 + 前端倒计时/过期提示一致（L-17）
@@ -167,6 +167,58 @@
   - [ ] CI 以最新 head 绿
   - [ ] 小江审核通过后由小光验收合并
 - **迁移/回滚/备份（H1 增量）**：迁移幂等新增 `late_payment_cases` 表、`idempotency_key` 列与两个唯一索引，可重复执行；回填仅空 trade_no→NULL 与重复 trade_no 加后缀，不伪造其他历史。迁移前备份同批1（SQLite 复制文件/`scripts/backup.sh`，PostgreSQL `pg_dump`）；回滚恢复备份并切回上一版，新增表/列/索引为纯增量旧代码可忽略，但迟到队列与幂等数据在旧代码下不被使用。
+
+
+### 身份/租约硬化（批H2）
+
+- **fail-closed**：billing 不可达时 overlay 守卫路径与 LiteLLM pre_call 均拒绝新的额度消耗调用（503/402），不再降级放行；已开始流式不经事前检查可完成，非守卫（非模型）页面不受影响。守卫路径身份校验失败拒绝不放行。metadata 不可信字段不作计费依据：`dt_user_id/dt_lease_id/dt_deduct_id/dt_prompt_est` 须带 HMAC 签名（`dt_meta_sig`，pre_call 签发）才采信，metadata 内 headers 一律忽略，身份只认签名头。
+- **租约续期**：LiteLLM pre_call 占槽后启动续期任务，每 `LEASE_REFRESH_INTERVAL_SECONDS`（默认 60）调用 `/internal/refresh_slot`，成功/失败事件取消；续期间隔必须小于 `LEASE_TTL_SECONDS`，billing 与 LiteLLM 两侧启动校验、不满足拒绝启动。单租约最大总时长 `LEASE_MAX_LIFETIME_SECONDS`（默认 3600）与最大续期次数 `LEASE_MAX_REFRESH_COUNT`（默认 60）任一超限：服务端拒绝续期并释放槽位、客户端停续期任务并 error 告警，防僵尸长流式永久占槽。租约过期释放后 refresh 返回 False 停任务并告警；过期租约在下次 acquire 时清理释放。
+- **管理员真实 IP（H-5）+ XFF 受信代理**：真实 IP 仅当直连来源在 `TRUSTED_PROXY_CIDRS` 内才解析 X-Forwarded-For，从链尾剥离受信代理取首个非受信地址，伪造链首不生效；审计/限速/管理口共用同一真实 IP。`TRUSTED_PROXY_CIDRS` 默认仅回环（`127.0.0.0/8,::1/128`，compose 同默认）；部署时必须显式填 Caddy 容器所在网段（`docker network inspect` 查实际子网），切勿填整个 RFC1918，否则同私网任意来源可伪造 XFF。`ADMIN_ALLOWED_CIDRS` 配置时必须命中；未配置仅回环/RFC1918/ULA 放行；公网可达部署未配置白名单启动拒绝。非白名单/密钥错误拒绝并审计 `admin.rejected`。
+- **JWT exp/iss/aud + canonical uid 单 claim**：`exp` 必填且须数值型，无 exp/过期拒绝；`DEEPTUTOR_JWT_ISSUER`/`DEEPTUTOR_JWT_AUDIENCE` 配置后必须精确匹配（aud 支持数组），**为空表示不校验 iss/aud，不宣称已校验**（原生签发未确认前登记口径，部署确认后应填）。uid 只认 `DEEPTUTOR_JWT_UID_CLAIM`（默认 `sub`）单 claim，不再多 claim 兜底；**存量迁移提醒**：切换前核对原生签发实际 claim，存量 uid 由其他 claim 派生时先做 user_id 映射迁移或将配置改为实际 claim 名，否则用户被拆成新计费主体。billing 与 overlay 两侧一致。
+- **内部接口防重放**：`/internal/check|deduct|release_slot|refresh_slot` 须带 `X-DT-Timestamp`+`X-DT-Nonce`+`X-DT-Signature`（HMAC 绑定方法/路径/body 哈希），时间窗 `INTERNAL_REPLAY_WINDOW_SECONDS`（默认 300），nonce 缓存过期取 `max(now, ts)+window`（+1 秒边界余量），未来时间戳签名在全部有效期内 nonce 不提前失效、窗内重放拒绝；nonce 单进程缓存（单 worker 口径，多副本共享存储登记 H3）；仅密钥无签名一律拒绝。overlay/LiteLLM 客户端已同步签名。
+- **非 ASCII 头**：身份/Authorization 头含非 ASCII 安全拒绝不崩不绕过；非 ASCII uid 经 b64url 签名令牌承载。
+- **金额字段强制**：回调金额仅接受 ASCII 十进制字符串（无符号/指数/千分位/前导零，小数至多 2 位）或 int 元，float/bool/非 ASCII 数字拒绝（缺失拒绝为 H1 已有）。
+- **H1 仍 open 三项关闭**：① `create_order` 网关异常改通用文案「支付网关暂不可用，请稍后重试」，异常原文只进服务端日志；② 回调 body 上限 `PAYMENT_CALLBACK_MAX_BODY_BYTES`（默认 16384，含 query 与 chunked 流式累计），超限 413+审计 `pay.callback_rejected`（reason=body_too_large）；③ cookie 鉴权写接口（建单/resume）CSRF：要求自定义头 `X-DT-Requested-With: fetch`（vip.js 已带）且 Origin/Referer 若带必须同源，Bearer/内部签名豁免。
+- **敞口公式+数值上限**（额度真预留延后期间，内部/沙箱口径）：单用户最坏敞口 = 最高档并发（15）× 单请求最大输出 `MAX_SINGLE_REQUEST_OUTPUT_TOKENS`（默认 32000，LiteLLM pre_call 钳制 `max_tokens`）× 最高倍率（2.0）= **960,000 加权 Token**；最坏超额 = 敞口 − 最低余额门槛 `MIN_BALANCE_THRESHOLD_TOKENS`（默认 5000，占槽调用余额须达门槛）= **955,000**。守卫：敞口超过 `MAX_EXPOSURE_TOKENS_PER_USER`（默认 1,000,000）启动拒绝，处置顺序先降并发、其次降单请求最大输出，仍超限阻断扩围并告警，恢复后人工确认再放开。批0+1+H1+H2+H3 全过前不扩大真实支付。
+- **审计分诊映射表（批H2，真落地对照）**：
+
+  | 分诊编号 | 定义 | 实现/测试 | 状态 |
+  |---|---|---|---|
+  | fail-closed | billing 不可达降级放行 | overlay+LiteLLM 拒绝新调用；`test_sitecustomize_billing_unreachable_fail_closed`、`test_litellm_pre_call_billing_unreachable_fail_closed` | 真关闭 |
+  | metadata 信任 | metadata 字段作计费依据 | dt_* HMAC 签名才采信、metadata headers 忽略；`test_metadata_untrusted_not_billing_basis` | 真关闭 |
+  | 租约续期 | 长流式租约过期误杀 | pre_call 续期任务+事件取消；`test_lease_refresh_loop_and_stop` | 真关闭 |
+  | 租约续期上限（H2 阻塞） | 无限续期永久占槽、续期间隔可 ≥TTL | 最大总时长/次数双封顶（服务端释放+客户端停任务告警）、间隔<TTL 两侧启动拒绝；`test_lease_refresh_caps_server_side`、`test_lease_refresh_interval_startup_guard`、`test_lease_refresh_loop_cap_stops_and_alerts` | 真关闭 |
+  | 受信代理默认过宽（H2 阻塞） | compose 默认整个 RFC1918 可透传 XFF | 默认收窄仅回环、部署显式填 Caddy 网段；`test_trusted_proxy_default_loopback_only` | 真关闭 |
+  | nonce 未来时间戳（H2 阻塞） | nonce 按 now+window 过期，未来 ts 签名仍有效时可重放 | 过期改 max(now,ts)+window；`test_nonce_future_timestamp_replay_rejected` | 真关闭 |
+  | H-5 | 管理口 IP 限制 | 真实 IP 白名单+拒绝审计+公网未配置启动拒绝；`test_admin_real_ip_and_xff_spoof` | 真关闭 |
+  | XFF 受信代理 | XFF 首地址无条件信任 | 受信链尾剥离、默认仅回环；`test_security_http.py`+H2 用例 | 真关闭 |
+  | JWT exp/iss/aud | exp 可缺、iss/aud 不校验、多 claim 兜底 | exp 必填、iss/aud 配置化（空不校验登记）、单 claim；`test_jwt_exp_required_and_iss_aud`、`test_canonical_uid_single_claim` | 真关闭（iss/aud 以配置为准） |
+  | 内部防重放 | 内部接口可重放 | 时间戳+nonce+HMAC 绑定 body、nonce 过期覆盖未来 ts；`test_internal_replay_protection_via_asgi`、`test_nonce_future_timestamp_replay_rejected` | 真关闭（nonce 单进程，多副本 H3） |
+  | 非 ASCII 头 | 非 ASCII 身份头崩溃/绕过 | 安全拒绝+b64url 承载；`test_non_ascii_identity_header_safe` | 真关闭 |
+  | 金额格式强制 | 回调金额格式宽松 | ASCII 十进制严格格式；`test_amount_format_strict` | 真关闭 |
+  | H-6 全量 | ASGI 权限覆盖不全 | 全权限冒烟矩阵（未登录/普通/管理员/内部）；`test_asgi_permission_matrix` | 真关闭（限已列接口） |
+  | 敞口公式 | 超额敞口无公式/上限 | 公式+数值守卫+max_tokens 钳制+最低余额门槛；`test_exposure_formula_and_cap` 等 | 真关闭 |
+  | 无编号登记-1 | create_order 异常透出 | 通用文案+日志；`test_create_order_generic_error` | 真关闭（H3 复核） |
+  | 无编号登记-2 | 回调 body 无上限 | 413+审计；`test_callback_body_limit_413_audit` | 真关闭（H3 复核） |
+  | 无编号登记-3 | cookie 写接口无 CSRF | 自定义头+Origin；`test_csrf_cookie_write` | 真关闭（H3 复核） |
+  | M-4 重放 | 死信重放工具 | 未实现 | 仍 open（批H3） |
+
+- **批H2 exit criteria**：
+  - [x] fail-closed（billing 不可达拒绝新调用、已开始流式可完成、非模型页不受影响）+ metadata 不作计费依据
+  - [x] 租约续期/过期释放；续期最大时长/次数封顶、间隔<TTL 启动校验（H2 阻塞修复）
+  - [x] 受信代理默认仅回环、部署显式填 Caddy 网段（H2 阻塞修复）
+  - [x] nonce 过期覆盖未来时间戳、窗内重放拒绝（H2 阻塞修复）
+  - [x] H-5 管理员真实 IP 白名单+拒绝审计；XFF 仅受信代理链
+  - [x] JWT exp 必填、iss/aud 配置化、canonical uid 单 claim+存量迁移提醒
+  - [x] 内部接口 nonce/时间窗防重放
+  - [x] 非 ASCII 身份头安全拒绝/编码
+  - [x] 回调金额格式/类型强制
+  - [x] H-6 ASGI 全权限冒烟矩阵
+  - [x] 敞口公式文档化+数值上限守卫（960,000/955,000，内部/沙箱口径）
+  - [x] H1 三项关闭：create_order 通用文案、回调 body 413+审计、CSRF
+  - [x] 全量测试通过
+  - [ ] CI 以最新 head 绿
+  - [ ] 小江审核通过后由小光验收合并
 
 ## 镜像锁定、健康检查与运维
 
@@ -214,7 +266,7 @@
   - [x] 默认配置无法对外收 mock：`.env.example` 默认 `ALLOW_MOCK_PAYMENTS=false` + `SITE_ADDRESS=localhost`，公网可达+mock 启动拒绝
   - [x] mock 回调一次性 HMAC token（绑定订单+金额，无签名/重放拒绝）
   - [x] 支付接口 ASGI 层测试骨架先行（H-6，H2 扩全量）
-- 审计其余分诊备案（只登记，随对应批次关闭）：H-5 归批H2（管理口不对外暴露）；H-6 全量归批H2（本热修仅 ASGI 骨架）；M-4 死信挂卷已随批H1 落地（持久卷+启动可写校验），重放留批H3；`create_order` 异常透出、回调 body 大小上限、CSRF 防护三项仍 open，登记批H2（见「支付硬化（批H1）」仍 open 登记）；其余 H1/H2/H3 并入项见 ROADMAP 定版顺序。
+- 审计其余分诊备案（只登记，随对应批次关闭）：H-5/H-6 全量与 `create_order` 异常透出、回调 body 大小上限、CSRF 防护三项已随批H2 关闭（见「身份/租约硬化（批H2）」）；M-4 死信挂卷已随批H1 落地（持久卷+启动可写校验），重放仍 open 留批H3；其余 H1/H2/H3 并入项见 ROADMAP 定版顺序。
 - 密钥轮换：更新 `.env` 中对应密钥后重建 `billing-service` / `deeptutor` / `litellm`；`DEEPTUTOR_JWT_SECRET` 必须始终与 DeepTutor 原生签发密钥一致。
 
 ## 自动化测试与 CI
@@ -246,6 +298,7 @@ pytest -q
 - `test_deploy_assets.py`：overlay `.pth`、`DATA_ROOT` 绑定、可配置端口、镜像 digest 锁定、healthcheck 与 `service_healthy` 依赖、依赖锁文件与备份脚本
 - `test_backup_hotfix.py`：backup.sh 真跑断言（归档含 billing.db、权限 600/700、WAL/SHM 不入档）、恢复演练（解归档 + integrity_check + 行数据）、billing 目录无 db 安全侧失败（C-1/L-14）
 - `test_asgi_payment.py`：支付接口经 ASGI 层（H-6 骨架 + H1 核心路径：建单幂等、mock 回调、迟到入队、resume 通道拒绝）、mock 一次性 HMAC token（无签名/过期/重放/订单金额不匹配拒绝）、公网可达+mock 启动守卫与 `.env.example` 默认安全侧（H-3）
+- `test_h2_identity_lease.py`：批H2 fail-closed/metadata 签名/租约续期/H-5 真实 IP/XFF 受信链/JWT exp·iss·aud/内部防重放/非 ASCII 头/金额格式/敞口公式/CSRF/body 上限/create_order 通用文案/ASGI 全权限矩阵（H-6）
 - `test_h1_audit_items.py`：TTL 120/L-17、H-2 debt 记账抵扣豁免与迁移、M-6 回调时间窗、M-7 订单号熵、L-3 已退款回调止重试/缺金额流水号拒绝、金额格式、L-7 审计脱敏、L-12 配置报错、M-4 死信挂卷与可写校验
 
 CI：`.github/workflows/ci.yml` 在 push / PR 到 `main` 时使用 Python 3.12 安装依赖、执行编译检查、`pytest -q`，backup 真跑断言经 pytest（`test_backup_hotfix.py`）执行，断言归档含 `billing.db`、权限 600 与恢复完整性（L-14）。

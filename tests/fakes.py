@@ -15,6 +15,7 @@ class FakeScript:
         args = args or []
         key = keys[0]
         zset = self.redis.zsets.setdefault(key, {})
+        meta = self.redis.hashes.setdefault(keys[1], {}) if len(keys) > 1 else {}
 
         if "ZREMRANGEBYSCORE" in self.src:
             now_ms = int(args[0])
@@ -27,10 +28,12 @@ class FakeScript:
                 return [0, len(zset), "CONCURRENCY_LIMIT"]
             zset[lease_id] = now_ms + ttl_ms
             self.redis.expires[key] = ttl_ms * 2
+            meta[lease_id] = f"{now_ms}:0"
             return [1, len(zset), "OK"]
 
-        if "ZREM" in self.src:
+        if "ZREM" in self.src and "ZSCORE" not in self.src:
             lease_id = args[0]
+            meta.pop(lease_id, None)
             if lease_id in zset:
                 del zset[lease_id]
                 return 1
@@ -40,11 +43,27 @@ class FakeScript:
             lease_id = args[0]
             expire_at = int(args[1])
             ttl_ms = int(args[2])
-            if lease_id in zset:
-                zset[lease_id] = expire_at
-                self.redis.expires[key] = ttl_ms * 2
-                return 1
-            return 0
+            now_ms = int(args[3])
+            max_lifetime_ms = int(args[4])
+            max_refresh = int(args[5])
+            if lease_id not in zset:
+                return 0
+            if zset[lease_id] <= now_ms:
+                del zset[lease_id]
+                meta.pop(lease_id, None)
+                return 0
+            created_ms, refreshes = zset[lease_id] - ttl_ms, 0
+            if lease_id in meta:
+                c, r = meta[lease_id].split(":")
+                created_ms, refreshes = int(c), int(r)
+            if now_ms - created_ms >= max_lifetime_ms or refreshes >= max_refresh:
+                del zset[lease_id]
+                meta.pop(lease_id, None)
+                return -1
+            zset[lease_id] = min(expire_at, created_ms + max_lifetime_ms)
+            self.redis.expires[key] = ttl_ms * 2
+            meta[lease_id] = f"{created_ms}:{refreshes + 1}"
+            return 1
 
         raise AssertionError(f"unknown Lua script: {self.src[:40]}")
 
@@ -52,6 +71,7 @@ class FakeScript:
 class FakeRedis:
     def __init__(self):
         self.zsets = {}
+        self.hashes = {}
         self.expires = {}
         self.set_calls = []
 
@@ -98,9 +118,16 @@ class FakeAsyncClient:
     async def __aexit__(self, *args):
         return False
 
-    async def post(self, url, json=None, headers=None, data=None):
+    async def post(self, url, json=None, headers=None, data=None, content=None):
+        if json is None and content:
+            import json as _json
+            try:
+                json = _json.loads(content.decode("utf-8"))
+            except Exception:
+                json = None
         FakeAsyncClient.calls.append(
-            {"url": url, "json": json, "headers": headers or {}, "data": data}
+            {"url": url, "json": json, "headers": headers or {}, "data": data,
+             "content": content}
         )
         if FakeAsyncClient.scripted:
             nxt = FakeAsyncClient.scripted.pop(0)

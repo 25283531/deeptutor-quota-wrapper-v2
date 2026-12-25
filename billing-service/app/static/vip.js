@@ -108,7 +108,7 @@
   }
 
   function authHeaders() {
-    var headers = {};
+    var headers = { "X-DT-Requested-With": "fetch" }; // CSRF 自定义头（批H2）
     var jwt = findNativeJwt();
     if (jwt) headers.Authorization = "Bearer " + jwt;
     return headers;

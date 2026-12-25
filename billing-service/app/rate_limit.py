@@ -37,15 +37,52 @@ def rule_for_path(path: str) -> Optional[str]:
 
 
 def client_ip_from_headers(
-    headers: Dict[str, str], client_host: str = ""
+    headers: Dict[str, str], client_host: str = "",
+    trusted_proxy_cidrs: str = "",
 ) -> str:
-    """优先取 Caddy 透传的 X-Forwarded-For 首个地址，否则用直连地址。"""
+    """真实 IP 解析（批H2 受信代理链）：仅当直连来源在受信代理 CIDR 内
+    才解析 X-Forwarded-For；从链尾向左剥离受信代理，首个非受信地址
+    为真实 IP（客户端伪造的链首地址不生效）。直连来源非受信时忽略
+    XFF，用直连地址。非法 IP 条目截断链解析（fail-closed 取直连）。"""
+    import ipaddress
+
+    direct = (client_host or "").strip()
     forwarded = headers.get("x-forwarded-for") or headers.get("X-Forwarded-For") or ""
-    if forwarded:
-        first = forwarded.split(",")[0].strip()
-        if first:
-            return first[:64]
-    return (client_host or "unknown")[:64]
+    if not forwarded or not direct:
+        return (direct or "unknown")[:64]
+
+    def _trusted(ip_str: str) -> bool:
+        try:
+            ip = ipaddress.ip_address(ip_str)
+        except ValueError:
+            return False
+        for item in (trusted_proxy_cidrs or "").split(","):
+            item = item.strip()
+            if not item:
+                continue
+            try:
+                if "/" in item:
+                    if ip in ipaddress.ip_network(item, strict=False):
+                        return True
+                elif ip == ipaddress.ip_address(item):
+                    return True
+            except ValueError:
+                continue
+        return False
+
+    if not _trusted(direct):
+        return direct[:64]
+    chain = [part.strip() for part in forwarded.split(",") if part.strip()]
+    # 链中任一非法条目：不可信，退回直连地址
+    for entry in chain:
+        try:
+            ipaddress.ip_address(entry)
+        except ValueError:
+            return direct[:64]
+    for entry in reversed(chain):
+        if not _trusted(entry):
+            return entry[:64]
+    return chain[0][:64] if chain else direct[:64]
 
 
 class RateLimiter:

@@ -20,6 +20,7 @@ from urllib.parse import unquote
 
 from fastapi import Request
 
+from . import config as _cfg
 from .config import (
     DEEPTUTOR_JWT_ALG,
     DEEPTUTOR_JWT_SECRET,
@@ -46,11 +47,17 @@ def _b64url_encode(raw: bytes) -> str:
 
 
 def _pick_uid(payload: dict) -> str:
-    for key in ("sub", "user_id", "uid", "id", "username", "email"):
-        val = payload.get(key)
-        if val:
-            return str(val).strip()
-    return ""
+    """canonical uid 单 claim（批H2）：只认配置 claim（默认 sub），不再
+    多 claim 优先级兜底，避免同一用户多主体/claim 混淆。存量迁移提醒
+    见 config.DEEPTUTOR_JWT_UID_CLAIM 注释。值仅接受 str/int（拒 bool/
+    dict/list），裁剪后长度 1~128 且无控制字符。"""
+    val = payload.get(_cfg.DEEPTUTOR_JWT_UID_CLAIM)
+    if isinstance(val, bool) or not isinstance(val, (str, int)):
+        return ""
+    uid = str(val).strip()
+    if not uid or len(uid) > 128 or any(ord(c) < 32 or ord(c) == 127 for c in uid):
+        return ""
+    return uid
 
 
 def verify_jwt(token: str) -> Optional[dict]:
@@ -79,10 +86,23 @@ def verify_jwt(token: str) -> Optional[dict]:
         if not isinstance(payload, dict):
             return None
         now = time.time()
+        # exp 必填（批H2）：无 exp 的永不过期 token 一律拒绝；exp 须为数值
         exp = payload.get("exp")
-        if exp is not None and now > float(exp) + _JWT_LEEWAY_SECONDS:
+        if isinstance(exp, bool) or not isinstance(exp, (int, float)):
             return None
+        if now > float(exp) + _JWT_LEEWAY_SECONDS:
+            return None
+        # iss/aud 配置化校验：配置后必须精确匹配；为空不校验（不误 claim）
+        if _cfg.DEEPTUTOR_JWT_ISSUER and str(payload.get("iss") or "") != _cfg.DEEPTUTOR_JWT_ISSUER:
+            return None
+        if _cfg.DEEPTUTOR_JWT_AUDIENCE:
+            aud = payload.get("aud")
+            auds = aud if isinstance(aud, list) else [aud]
+            if _cfg.DEEPTUTOR_JWT_AUDIENCE not in [str(a) for a in auds]:
+                return None
         nbf = payload.get("nbf")
+        if nbf is not None and (isinstance(nbf, bool) or not isinstance(nbf, (int, float))):
+            return None
         if nbf is not None and now + _JWT_LEEWAY_SECONDS < float(nbf):
             return None
         return payload
@@ -105,6 +125,10 @@ def make_internal_identity(user_id: str) -> str:
 def verify_internal_identity(token: Optional[str], ttl: Optional[int] = None) -> Optional[str]:
     """校验服务间签名身份令牌，返回 user_id；任何校验失败返回 None。"""
     if not INTERNAL_API_SECRET or not token:
+        return None
+    # 非 ASCII 身份头安全拒绝（批H2）：令牌只含 ASCII，含非 ASCII 直接拒，
+    # 不做 latin-1 猜测解码，避免崩溃或绕过；非 ASCII uid 经 b64url 承载。
+    if not token.isascii():
         return None
     try:
         parts = token.strip().split(".")
@@ -143,6 +167,10 @@ def resolve_authenticated_user(request: Request) -> Optional[str]:
     signed = request.headers.get(IDENTITY_HEADER)
     if signed:
         return verify_internal_identity(signed) or None
+    # 非 ASCII Authorization 头直接拒绝（JWT 为 ASCII），不崩不绕过
+    raw_auth = request.headers.get("authorization") or ""
+    if raw_auth and not raw_auth.isascii():
+        return None
 
     # 2. Authorization: Bearer <已验签 JWT>
     auth_header = request.headers.get("authorization", "")

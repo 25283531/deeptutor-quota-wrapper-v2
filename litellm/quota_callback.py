@@ -37,6 +37,33 @@ DEDUCT_RETRY_BASE_SECONDS = float(os.getenv("DEDUCT_RETRY_BASE_SECONDS", "1.0") 
 DEDUCT_DEAD_LETTER_PATH = os.getenv(
     "DEDUCT_DEAD_LETTER_PATH", "/data/litellm/dt_deduct_dead_letter.jsonl"
 )
+# 租约续期（批H2）：长流式期间周期 refresh_slot，间隔须小于 LEASE_TTL
+# （启动校验，不满足拒绝启动）；单租约最大总时长/最大续期次数超限
+# 停续期任务告警（服务端同口径封顶释放，防僵尸长流式永久占槽）
+LEASE_TTL_SECONDS = float(os.getenv("LEASE_TTL_SECONDS", "300") or "300")
+LEASE_REFRESH_INTERVAL_SECONDS = float(os.getenv("LEASE_REFRESH_INTERVAL_SECONDS", "60") or "60")
+LEASE_MAX_LIFETIME_SECONDS = float(os.getenv("LEASE_MAX_LIFETIME_SECONDS", "3600") or "3600")
+LEASE_MAX_REFRESH_COUNT = int(os.getenv("LEASE_MAX_REFRESH_COUNT", "60") or "60")
+
+
+def validate_lease_refresh_config() -> None:
+    if LEASE_REFRESH_INTERVAL_SECONDS <= 0 or LEASE_REFRESH_INTERVAL_SECONDS >= LEASE_TTL_SECONDS:
+        raise RuntimeError(
+            f"LEASE_REFRESH_INTERVAL_SECONDS={LEASE_REFRESH_INTERVAL_SECONDS} 必须大于 0 且小于 "
+            f"LEASE_TTL_SECONDS={LEASE_TTL_SECONDS}：请在 .env 中修正（如 60）后重启"
+        )
+    if LEASE_MAX_LIFETIME_SECONDS < LEASE_TTL_SECONDS:
+        raise RuntimeError(
+            f"LEASE_MAX_LIFETIME_SECONDS={LEASE_MAX_LIFETIME_SECONDS} 不得小于 "
+            f"LEASE_TTL_SECONDS={LEASE_TTL_SECONDS}：请在 .env 中修正（如 3600）后重启"
+        )
+    if LEASE_MAX_REFRESH_COUNT < 1:
+        raise RuntimeError("LEASE_MAX_REFRESH_COUNT 必须不少于 1：请在 .env 中修正（如 60）后重启")
+
+
+validate_lease_refresh_config()
+# 单请求最大输出（敞口公式）：pre_call 钳制 max_tokens，缺省也注入上限
+MAX_SINGLE_REQUEST_OUTPUT_TOKENS = int(os.getenv("MAX_SINGLE_REQUEST_OUTPUT_TOKENS", "32000") or "32000")
 
 
 def ensure_dead_letter_writable(path: str = None) -> bool:
@@ -113,21 +140,55 @@ def _identity_headers(user_id: str) -> dict:
     return headers
 
 
+def _signed_headers(user_id: str, path: str, body: bytes) -> dict:
+    """内部请求头：密钥+签名身份+防重放签名（批H2，绑定路径/body）。"""
+    headers = _identity_headers(user_id)
+    ts = str(int(time.time()))
+    nonce = uuid.uuid4().hex
+    msg = f"{ts}.{nonce}.POST.{path}.".encode("ascii") + hashlib.sha256(body or b"").hexdigest().encode("ascii")
+    headers["X-DT-Timestamp"] = ts
+    headers["X-DT-Nonce"] = nonce
+    headers["X-DT-Signature"] = hmac.new(
+        INTERNAL_API_SECRET.encode("utf-8"), msg, hashlib.sha256).hexdigest()
+    headers["Content-Type"] = "application/json"
+    return headers
+
+
+def _post_body(payload: dict) -> bytes:
+    return json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+
+
+def _sign_metadata(meta: dict) -> dict:
+    """metadata 计费字段签名（批H2）：dt_* 字段不可信，须 HMAC 签名才作
+    计费依据；客户端伪造 metadata 无签名一律忽略。"""
+    msg = "|".join(str(meta.get(k, "")) for k in
+                   ("dt_user_id", "dt_lease_id", "dt_deduct_id", "dt_prompt_est"))
+    meta["dt_meta_sig"] = hmac.new(
+        INTERNAL_API_SECRET.encode("utf-8"), msg.encode("utf-8"),
+        hashlib.sha256).hexdigest()
+    return meta
+
+
+def _metadata_trusted(meta: dict) -> bool:
+    if not INTERNAL_API_SECRET or not isinstance(meta, dict):
+        return False
+    sig = str(meta.get("dt_meta_sig") or "")
+    if not sig:
+        return False
+    msg = "|".join(str(meta.get(k, "")) for k in
+                   ("dt_user_id", "dt_lease_id", "dt_deduct_id", "dt_prompt_est"))
+    expected = hmac.new(INTERNAL_API_SECRET.encode("utf-8"),
+                        msg.encode("utf-8"), hashlib.sha256).hexdigest()
+    return hmac.compare_digest(expected, sig)
+
+
 def _candidate_headers(data: dict) -> dict:
+    """身份头只取 proxy_server_request.headers（批H2）：metadata 里的
+    headers 为客户端可控字段，不作计费依据。"""
     if not isinstance(data, dict):
         return {}
     proxy = data.get("proxy_server_request") or {}
     headers = proxy.get("headers") if isinstance(proxy, dict) else None
-    if not headers:
-        meta = data.get("metadata") or {}
-        if isinstance(meta, dict):
-            headers = meta.get("headers")
-    if not headers:
-        params = data.get("litellm_params") or {}
-        if isinstance(params, dict):
-            meta = params.get("metadata") or {}
-            if isinstance(meta, dict):
-                headers = meta.get("headers")
     return headers if isinstance(headers, dict) else {}
 
 
@@ -238,6 +299,7 @@ def _get_usage(response_obj, kwargs: dict):
 class DeepTutorQuotaCallback(CustomLogger):
     def __init__(self):
         self._retry_tasks = set()
+        self._lease_refresh_tasks = {}
         self.dead_letter_writable = ensure_dead_letter_writable()
 
     @staticmethod
@@ -254,6 +316,8 @@ class DeepTutorQuotaCallback(CustomLogger):
         if isinstance(kwargs.get("metadata"), dict):
             metas.append(kwargs["metadata"])
         for meta in metas:
+            if not _metadata_trusted(meta):
+                continue  # 未签名 metadata 不作计费依据（批H2）
             if not uid:
                 uid = meta.get("dt_user_id") or ""
             if not lease_id:
@@ -290,17 +354,34 @@ class DeepTutorQuotaCallback(CustomLogger):
             prompt_source = data.get("input")
         prompt_est = _estimate_tokens(_messages_text(prompt_source))
 
-        async with httpx.AsyncClient(timeout=5.0) as client:
-            resp = await client.post(
-                f"{BILLING_SERVICE_URL}/internal/check",
-                json={"user_id": user_id, "model": model, "acquire_slot": True, "lease_id": lease_id},
-                headers=_identity_headers(user_id),
-            )
-            if resp.status_code != 200:
-                raise HTTPException(status_code=503, detail="Billing service unavailable")
-            result = resp.json()
-            if not result.get("allowed"):
-                raise HTTPException(status_code=402, detail=result.get("reason", "Quota exceeded"))
+        # 敞口钳制：单请求最大输出上限（缺省注入、超限钳制）
+        try:
+            requested_max = int(data.get("max_tokens") or 0)
+        except (TypeError, ValueError):
+            requested_max = 0
+        if requested_max <= 0 or requested_max > MAX_SINGLE_REQUEST_OUTPUT_TOKENS:
+            data["max_tokens"] = MAX_SINGLE_REQUEST_OUTPUT_TOKENS
+        check_payload = {"user_id": user_id, "model": model,
+                         "acquire_slot": True, "lease_id": lease_id}
+        check_body = _post_body(check_payload)
+        try:
+            async with httpx.AsyncClient(timeout=5.0) as client:
+                resp = await client.post(
+                    f"{BILLING_SERVICE_URL}/internal/check",
+                    content=check_body,
+                    headers=_signed_headers(user_id, "/internal/check", check_body),
+                )
+        except HTTPException:
+            raise
+        except Exception as exc:
+            # fail-closed（批H2）：billing 不可达拒绝新额度消耗调用
+            logger.warning("billing check unreachable, fail-closed: %s", exc)
+            raise HTTPException(status_code=503, detail="Billing service unavailable")
+        if resp.status_code != 200:
+            raise HTTPException(status_code=503, detail="Billing service unavailable")
+        result = resp.json()
+        if not result.get("allowed"):
+            raise HTTPException(status_code=402, detail=result.get("reason", "Quota exceeded"))
 
         granted_lease = str(result.get("lease_id") or lease_id)
         metadata = data.setdefault("metadata", {})
@@ -308,15 +389,79 @@ class DeepTutorQuotaCallback(CustomLogger):
         metadata["dt_lease_id"] = granted_lease
         metadata["dt_deduct_id"] = deduct_id
         metadata["dt_prompt_est"] = prompt_est
+        _sign_metadata(metadata)
+        self._start_lease_refresh(user_id, granted_lease)
         return data
 
     async def _post_deduct(self, user_id: str, payload: dict):
+        body = _post_body(payload)
         async with httpx.AsyncClient(timeout=5.0) as client:
             return await client.post(
                 f"{BILLING_SERVICE_URL}/internal/deduct",
-                json=payload,
-                headers=_identity_headers(user_id),
+                content=body,
+                headers=_signed_headers(user_id, "/internal/deduct", body),
             )
+
+    def _start_lease_refresh(self, user_id: str, lease_id: str) -> None:
+        """长流式租约续期（批H2）：周期 refresh_slot 直到成功/失败事件
+        取消；租约过期释放后 refresh 返回 False 则停并告警。"""
+        if not lease_id or lease_id in self._lease_refresh_tasks:
+            return
+        try:
+            task = asyncio.create_task(self._lease_refresh_loop(user_id, lease_id))
+        except RuntimeError:
+            return
+        self._lease_refresh_tasks[lease_id] = task
+
+    def _stop_lease_refresh(self, lease_id: str) -> None:
+        task = self._lease_refresh_tasks.pop(lease_id, None)
+        if task is not None and not task.done():
+            task.cancel()
+
+    async def _lease_refresh_loop(self, user_id: str, lease_id: str):
+        interval = max(0.05, float(LEASE_REFRESH_INTERVAL_SECONDS))
+        started = time.monotonic()
+        refreshes = 0
+        try:
+            while True:
+                await asyncio.sleep(interval)
+                if (refreshes >= LEASE_MAX_REFRESH_COUNT
+                        or time.monotonic() - started >= LEASE_MAX_LIFETIME_SECONDS):
+                    logger.error(
+                        "lease refresh cap exceeded, stop refreshing user=%s "
+                        "lease=%s refreshes=%s max_lifetime=%ss max_refresh=%s",
+                        user_id, lease_id, refreshes,
+                        LEASE_MAX_LIFETIME_SECONDS, LEASE_MAX_REFRESH_COUNT)
+                    return
+                payload = {"user_id": user_id, "lease_id": lease_id}
+                body = _post_body(payload)
+                try:
+                    async with httpx.AsyncClient(timeout=5.0) as client:
+                        resp = await client.post(
+                            f"{BILLING_SERVICE_URL}/internal/refresh_slot",
+                            content=body,
+                            headers=_signed_headers(user_id, "/internal/refresh_slot", body),
+                        )
+                    if resp.status_code != 200 or not resp.json().get("refreshed"):
+                        logger.error("lease refresh failed user=%s lease=%s status=%s",
+                                     user_id, lease_id, resp.status_code)
+                        return
+                    refreshes += 1
+                    if refreshes >= LEASE_MAX_REFRESH_COUNT:
+                        logger.error(
+                            "lease refresh cap exceeded, stop refreshing "
+                            "user=%s lease=%s refreshes=%s max_refresh=%s",
+                            user_id, lease_id, refreshes, LEASE_MAX_REFRESH_COUNT)
+                        return
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logger.warning("lease refresh error user=%s lease=%s: %s",
+                                   user_id, lease_id, exc)
+        except asyncio.CancelledError:
+            pass
+        finally:
+            self._lease_refresh_tasks.pop(lease_id, None)
 
     def _dead_letter(self, user_id: str, payload: dict, error) -> None:
         record = {
@@ -377,6 +522,7 @@ class DeepTutorQuotaCallback(CustomLogger):
 
     async def async_log_success_event(self, kwargs, response_obj, start_time, end_time):
         user_id, lease_id, prompt_est, deduct_id = self._resolve_event_context(kwargs)
+        self._stop_lease_refresh(lease_id)
         if not user_id:
             logger.warning("LiteLLM success event missing verified user identity; skip deduct")
             return
@@ -423,16 +569,19 @@ class DeepTutorQuotaCallback(CustomLogger):
 
     async def async_log_failure_event(self, kwargs, response_obj, start_time, end_time):
         user_id, lease_id, _prompt_est, _deduct_id = self._resolve_event_context(kwargs)
+        self._stop_lease_refresh(lease_id)
         if not user_id:
             logger.warning("LiteLLM failure event missing verified user identity; skip release")
             return
 
         try:
             async with httpx.AsyncClient(timeout=5.0) as client:
+                release_payload = {"user_id": user_id, "lease_id": lease_id or None}
+                release_body = _post_body(release_payload)
                 await client.post(
                     f"{BILLING_SERVICE_URL}/internal/release_slot",
-                    json={"user_id": user_id, "lease_id": lease_id or None},
-                    headers=_identity_headers(user_id),
+                    content=release_body,
+                    headers=_signed_headers(user_id, "/internal/release_slot", release_body),
                 )
         except Exception as exc:
             logger.error("billing release_slot request failed user=%s error=%s", user_id, exc)

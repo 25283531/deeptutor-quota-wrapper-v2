@@ -94,6 +94,10 @@ def test_provider_rules(monkeypatch):
     with pytest.raises(RuntimeError):
         cfg.validate_runtime_config()
     monkeypatch.setattr(cfg, "PUBLIC_BASE_URL", "https://shop.example.org")
+    # 公网可达必须配置管理员白名单（H-5），配置后才放行
+    with pytest.raises(RuntimeError):
+        cfg.validate_runtime_config()
+    monkeypatch.setattr(cfg, "ADMIN_ALLOWED_CIDRS", "127.0.0.1/32")
     cfg.validate_runtime_config()
 
     monkeypatch.setattr(cfg, "PAYMENT_PROVIDER", "xunhu")
