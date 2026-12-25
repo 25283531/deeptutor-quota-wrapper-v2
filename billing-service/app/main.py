@@ -76,7 +76,12 @@ from .entitlements import (
     has_entitlement_events,
     recompute_entitlements,
 )
-from .payment import create_payment_url, verify_epay_callback, verify_xunhu_callback
+from .payment import (
+    create_payment_url,
+    verify_epay_callback,
+    verify_mock_token,
+    verify_xunhu_callback,
+)
 from .pricing import LEGACY_VERSION, ensure_pricing_version
 from .quota_engine import quota_engine
 from .rate_limit import client_ip_from_headers, rate_limiter
@@ -923,7 +928,7 @@ async def resume_order(req: ResumeOrderRequest, request: Request, db: Session = 
 
 
 @app.get("/api/pay/mock_checkout", response_class=HTMLResponse)
-def mock_checkout_page(order_no: str, db: Session = Depends(get_db)):
+def mock_checkout_page(order_no: str, token: str = "", db: Session = Depends(get_db)):
     _ensure_mock_allowed()
     order = db.query(PaymentOrder).filter(PaymentOrder.order_no == order_no).first()
     if not order:
@@ -936,7 +941,11 @@ def mock_checkout_page(order_no: str, db: Session = Depends(get_db)):
     if order.status != "pending":
         label = ORDER_STATUS_LABELS.get(order.status, order.status)
         raise HTTPException(status_code=400, detail=f"订单状态为「{label}」，无法支付")
+    # 一次性 HMAC token（审计 H-3）：收银台只校验不消费，回调时消费。
+    if not verify_mock_token(order.order_no, order.amount_fen, token):
+        raise HTTPException(status_code=403, detail="Invalid or expired mock token")
     safe_order_no = html_escape(str(order.order_no))
+    safe_token = html_escape(str(token))
     safe_user_id = html_escape(str(order.user_id))
     safe_title = html_escape(str(order.title))
     expire_text = _iso_utc(order.expire_at) or "—"
@@ -974,6 +983,7 @@ def mock_checkout_page(order_no: str, db: Session = Depends(get_db)):
 <div class="price">¥{order.amount_fen/100:.2f}</div>
 <form method="post" action="/api/pay/notify/mock">
   <input type="hidden" name="order_no" value="{safe_order_no}" />
+  <input type="hidden" name="token" value="{safe_token}" />
   <button type="submit">模拟支付成功并返回额度中心</button>
 </form>
 <div class="links">
@@ -990,6 +1000,13 @@ async def mock_notify(request: Request, db: Session = Depends(get_db)):
     form = await request.form()
     order_no = str(form.get("order_no", ""))
     if not validate_callback_order(db, order_no, "mock"):
+        return PlainTextResponse("fail", status_code=400)
+    # 一次性 HMAC token（审计 H-3）：绑定 order_no+amount，用后失效；
+    # 无签名/过期/重放/不匹配一律拒绝，不履约。
+    order = db.query(PaymentOrder).filter(PaymentOrder.order_no == order_no).first()
+    if not order or not verify_mock_token(
+        order.order_no, order.amount_fen, str(form.get("token", "")), consume=True
+    ):
         return PlainTextResponse("fail", status_code=400)
     ok = fulfill_order_idempotent(
         db,
