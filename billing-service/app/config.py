@@ -336,8 +336,9 @@ def public_exposure_reasons() -> List[str]:
 def payments_disabled() -> bool:
     """支付关闭模式（部署第一层）：PAYMENT_PROVIDER=disabled 时不建单、
     不续付；真实渠道回调仍验签，已验签成功回调不自动履约、入迟到
-    队列人工处置（不得一刀切拒绝丢弃已支付事实）；守卫跳过双渠道
-    商户密钥（服务器不放未启用渠道的假密钥），通用密钥与公网
+    队列人工处置（不得一刀切拒绝丢弃已支付事实）；双渠道商户参数
+    可留空（服务器不放未启用渠道的假密钥），但留有占位/弱值时启动
+    拒绝、验签恒 False（公开占位密钥可被伪造回调）；通用密钥与公网
     PUBLIC_BASE_URL 仍强制。写死仅限从未启用真实支付的部署：
     库中已有 epay/xunhu 订单时启动拒绝（main._assert_disabled_
     never_enabled）；真实支付开启后禁止切 disabled 关停，只能走
@@ -405,14 +406,32 @@ def validate_runtime_config() -> None:
         "LITELLM_MASTER_KEY": LITELLM_MASTER_KEY,
         "UPSTREAM_OPENAI_API_KEY": UPSTREAM_OPENAI_API_KEY,
     }
+    channel_secrets = {
+        "EPAY_KEY": EPAY_KEY,
+        "XUNHU_APPID": XUNHU_APPID,
+        "XUNHU_APPSECRET": XUNHU_APPSECRET,
+    }
     if not payments_disabled():
-        # 双渠道密钥全查（与所选渠道无关）；disabled 关闭期跳过，
-        # 启用真实支付改回 epay/xunhu 后自动恢复全查。
-        secrets_to_check.update({
-            "EPAY_KEY": EPAY_KEY,
-            "XUNHU_APPID": XUNHU_APPID,
-            "XUNHU_APPSECRET": XUNHU_APPSECRET,
-        })
+        # 双渠道密钥全查（与所选渠道无关）；启用真实支付改回
+        # epay/xunhu 后自动恢复全查。
+        secrets_to_check.update(channel_secrets)
+    else:
+        # disabled 关闭期双渠道仍查：可留空，但不得留占位/弱值。
+        # .env.example 的 your-* 是公开值，留存即可被任何人用占位
+        # 密钥伪造已验签回调入迟到队列，故启动拒绝（验签亦恒 False）。
+        for name, value in channel_secrets.items():
+            val = (value or "").strip()
+            if val and (is_placeholder_value(val) or len(val) < MIN_SECRET_LENGTH):
+                errors.append(
+                    f"{name} 在 disabled 关闭期仍为占位/弱值：渠道参数可留空，"
+                    "但不得保留公开占位密钥（可被伪造回调验签）；"
+                    "请清空该项或替换为真实强随机值后重启")
+        for name, value in (("EPAY_PID", EPAY_PID),
+                            ("XUNHU_API_URL", XUNHU_API_URL)):
+            if is_placeholder_value(value or ""):
+                errors.append(
+                    f"{name} 在 disabled 关闭期仍为占位/示例值："
+                    "请清空该项或替换为真实值后重启")
     for name, value in secrets_to_check.items():
         val = (value or "").strip()
         if not val:
@@ -424,7 +443,13 @@ def validate_runtime_config() -> None:
 
     epay_url = (EPAY_API_URL or "").strip()
     if payments_disabled():
-        pass  # 关闭期不查 EPAY_API_URL/EPAY_PID，启用时恢复
+        # 关闭期 EPAY_API_URL 可留空，但占位/弱值同样启动拒绝
+        if epay_url and (is_placeholder_value(epay_url)
+                         or not epay_url.startswith(("http://", "https://"))
+                         or len(epay_url) < MIN_SECRET_LENGTH):
+            errors.append(
+                "EPAY_API_URL 在 disabled 关闭期仍为占位/示例值："
+                "请清空该项或替换为真实 http(s) URL 后重启")
     elif not epay_url:
         errors.append("EPAY_API_URL 未配置")
     elif is_placeholder_value(epay_url):

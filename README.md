@@ -13,7 +13,7 @@
    - 使用标准 `nginx:alpine` 的 `sub_filter` 在 HTML 的 `</body>` 前注入极简脚本（无需编译 `xcaddy`），并用 Shadow DOM 彻底隔离样式。
    - 实时显示当前会员等级与剩余 Token，低余额红点提醒，点击一键跳转 `/vip` 充值页。
 3. **可插拔支付回调与幂等发卡 (`payment.py` + `PaymentOrder`)**：
-   - 内置 `mock`（本地一键模拟支付）、`epay`（彩虹易支付）、`xunhu`（虎皮椒）三种收款模式，另有 `disabled` 支付关闭模式（部署第一层：建单/续付 503+审计、真实渠道回调验签后入迟到队列不自动履约、守卫跳双渠道商户密钥，见「支付关闭模式」）。
+   - 内置 `mock`（本地一键模拟支付）、`epay`（彩虹易支付）、`xunhu`（虎皮椒）三种收款模式，另有 `disabled` 支付关闭模式（部署第一层：建单/续付 503+审计、真实渠道回调验签后入迟到队列不自动履约、渠道参数可留空但占位密钥启动拒绝，见「支付关闭模式」）。
    - 订单履约采用幂等校验，已列回调路径（已 paid 重放、迟到队列唯一约束）下同一订单多次回调不重复加额度；并发履约的行锁/CAS 属批H3，未在此宣称；会员状态机按等级比较处理续费/升级/低等级购买（详见下方"商业模型与会员状态机"）。
 
 ## 快速联调与验证
@@ -363,13 +363,13 @@
 
 部署第一层（切流量、不含真实支付）口径，真实支付开启须第二次独立确认（见 [docs/PREDEPLOY.md](docs/PREDEPLOY.md) 第 6 项）：
 
-- **守卫**：`disabled` 时跳过双渠道商户密钥全查（`EPAY_KEY`/`XUNHU_APPID`/`XUNHU_APPSECRET`/`EPAY_API_URL`/`EPAY_PID` 可留空，服务器不放未启用渠道的假密钥；compose 渠道变量亦为可选）；通用密钥（INTERNAL/ADMIN/JWT/LITELLM/UPSTREAM）仍全查。`ALLOW_MOCK_PAYMENTS` 必须 `false`，`PUBLIC_BASE_URL` 必须公网 http(s)（非 localhost），否则启动拒绝。**disabled 写死仅限从未启用真实支付的部署**：启动时查库，已有 `epay`/`xunhu` 真实渠道订单即拒绝启动；真实支付开启后**禁止切 `disabled` 关停**（亦禁止切 `mock`），关停只能二选一——方案 A `PAYMENTS_ENABLED` kill switch（当前代码尚无此开关，须在开启真实支付前实现：create/resume 503+审计、notify 验签照常履约/入迟到队列；未实现不得宣称一键关停）或方案 B Caddy 封 `/api/pay/create`+`/api/pay/resume` 503 保留 `/api/pay/notify/*`，provider 保持 `epay`/`xunhu` 与真实商户参数不变。
+- **守卫**：`disabled` 时双渠道商户参数可留空（服务器不放未启用渠道的假密钥；compose 渠道变量亦为可选），但双渠道仍查占位/弱值：`EPAY_KEY`/`XUNHU_APPID`/`XUNHU_APPSECRET`/`EPAY_API_URL`/`EPAY_PID` 留有 `your-*`/`pay.example.com` 等公开占位值或弱密钥即启动拒绝，验签亦恒 `False`（公开占位密钥可被任何人用来伪造已验签回调）；通用密钥（INTERNAL/ADMIN/JWT/LITELLM/UPSTREAM）仍全查。`ALLOW_MOCK_PAYMENTS` 必须 `false`，`PUBLIC_BASE_URL` 必须公网 http(s)（非 localhost），否则启动拒绝。**disabled 写死仅限从未启用真实支付的部署**：启动时查库，已有 `epay`/`xunhu` 真实渠道订单即拒绝启动；真实支付开启后**禁止切 `disabled` 关停**（亦禁止切 `mock`），关停只能二选一——方案 A `PAYMENTS_ENABLED` kill switch（当前代码尚无此开关，须在开启真实支付前实现：create/resume 503+审计、notify 验签照常履约/入迟到队列；未实现不得宣称一键关停）或方案 B Caddy 封 `/api/pay/create`+`/api/pay/resume` 503 保留 `/api/pay/notify/*`，provider 保持 `epay`/`xunhu` 与真实商户参数不变。
 - **接口**：`POST /api/pay/create`、`/api/pay/resume` 一律 503「充值暂未开放」+ 审计 `pay.disabled_rejected`，不建单、不生成支付链接。真实渠道回调 `/api/pay/notify/{epay,xunhu}` **不得一刀切拒绝**：验签/时间窗/商户号/金额校验照常，伪造或无密钥无法验签的回调 400 `fail`+审计 `pay.callback_rejected reason=bad_signature`；已验签成功回调不自动履约，关闭订单后入迟到付款队列（审计 `pay.late_payment_queued reason=payments_disabled`）并回 `success` 止网关重试，人工对账处置（24h 目标），重放幂等不双入队。notify 防刷：body/query 上限 `PAYMENT_CALLBACK_MAX_BODY_BYTES`（默认 16384，超限 413）、应用层限流 notify 组 300 次/60 秒/IP（隧道后源 IP 恒定时为全局额度，真实网关重试量须预留）、未验签拒绝审计（`bad_signature`/时间窗/`body_too_large`）按 (provider, reason) 采样落库（每 60 秒最多 10 条，超出计数、下一条带 `suppressed=N`），防伪造回调刷爆 `audit_logs`；已验签路径审计不采样。mock 非真实渠道，收银台与回调均 404。`/api/vip/me` 等非支付接口不受影响。Caddy 封下单片段（回滚方案 B）可叠加保留，双保险，但**不得封 notify**。
 - **阶段 B 访问形态（明文禁登录/管理）**：无备案非标明文端口（如服务器 8080 已占用改 `HTTP_PORT=18080`）只作容器映射/健康与隧道落点，**禁止经明文 HTTP 登录或管理**（口令/JWT/Admin Key 明文传输），安全组不得把 18080 对公网开放。登录/管理二选一：① SSH 隧道 `ssh -L 18080:127.0.0.1:18080 <server>` 后浏览器开 `http://localhost:18080`（仅管理员/有 SSH 账号的白名单）；② 8443 TLS（`HTTPS_PORT=8443`，证书须 DNS-01 签发或外部签发挂载，现 `caddy:2-alpine` 无 DNS 插件、HTTP-01/TLS-ALPN 在无备案 80/443 不通时走不通，不得宣称改端口即有 HTTPS），白名单用户经 `https://域名:8443` 登录。管理接口/页仍仅内网/隧道来源。
 - **启用真实支付四步缺一不可**：①第二次独立确认；②`PAYMENT_PROVIDER` 改 `epay`/`xunhu` 并填真实商户参数（守卫恢复双渠道全查）；③摘除 Caddy 封下单片段（如有）；④沙箱全链+小流量观察。禁止切回 `mock` 关停（守卫拒绝）。
 
 - **disabled exit criteria**：
-  - [x] 守卫：disabled 无渠道密钥放行、mock 开关/本机 URL 拒绝、epay/xunhu 双渠道全查不回退
+  - [x] 守卫：disabled 无渠道密钥放行、双渠道占位/弱密钥启动拒绝且验签恒 False、mock 开关/本机 URL 拒绝、epay/xunhu 双渠道全查不回退
   - [x] disabled 仅从未启用真实支付可用：库中已有 epay/xunhu 订单启动拒绝（开启后只能 A/B 关停）
   - [x] notify body 上限 413 + 未验签拒绝审计采样（suppressed 汇总）防刷爆
   - [x] create/resume 503+审计、不建单（ASGI）

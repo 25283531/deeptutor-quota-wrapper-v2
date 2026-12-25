@@ -1,4 +1,4 @@
-"""PAYMENT_PROVIDER=disabled（部署第一层支付关闭）：守卫跳双渠道、
+"""PAYMENT_PROVIDER=disabled（部署第一层支付关闭）：渠道可留空但占位启动拒绝/验签恒 False、
 create/resume 503+审计不建单、notify 验签后入迟到队列不履约
 （伪造验签失败拒绝）、注册赠送可关、me 正常。"""
 
@@ -42,10 +42,45 @@ def test_guard_disabled_skips_channel_secrets(disabled_cfg, monkeypatch):
     cfg.validate_runtime_config()  # 无渠道密钥也放行
     assert cfg.payments_disabled() is True
     assert cfg.mock_payments_allowed() is False
-    # 占位渠道值同样不查（关闭期服务器可不填）
+
+
+@pytest.mark.parametrize("name,value", [
+    ("EPAY_KEY", "your-epay-md5-key"),
+    ("XUNHU_APPID", "your-xunhu-appid"),
+    ("XUNHU_APPSECRET", "your-xunhu-appsecret"),
+    ("EPAY_API_URL", "https://pay.example.com/submit.php"),
+    ("EPAY_PID", "your-epay-pid"),
+    ("EPAY_KEY", "short-key"),
+    ("XUNHU_APPSECRET", "short-secret"),
+])
+def test_guard_disabled_rejects_placeholder_channel_values(
+        disabled_cfg, monkeypatch, name, value):
+    """disabled 双渠道仍查：参数可留空，但占位/弱值启动拒绝。
+    .env.example 的 your-* 为公开值，留存即可伪造已验签回调。"""
+    for field in ("EPAY_KEY", "XUNHU_APPID", "XUNHU_APPSECRET",
+                  "EPAY_API_URL", "EPAY_PID"):
+        monkeypatch.setattr(cfg, field, "")
+    monkeypatch.setattr(cfg, name, value)
+    with pytest.raises(RuntimeError, match=name):
+        cfg.validate_runtime_config()
+
+
+def test_verify_placeholder_merchant_secret_always_false(monkeypatch):
+    """纵深防御：即便绕过启动守卫，占位/弱商户密钥验签恒 False，
+    用公开占位密钥正确签名的伪造回调也不得通过（双渠道）。"""
     monkeypatch.setattr(cfg, "EPAY_KEY", "your-epay-md5-key")
-    monkeypatch.setattr(cfg, "EPAY_API_URL", "https://pay.example.com/submit.php")
-    cfg.validate_runtime_config()
+    forged = signed_epay_params("DT-PLACEHOLDER", money="19.90")
+    assert payment.verify_epay_callback(forged) is False
+    monkeypatch.setattr(cfg, "EPAY_KEY", "short-key")
+    forged = signed_epay_params("DT-PLACEHOLDER", money="19.90")
+    assert payment.verify_epay_callback(forged) is False
+
+    monkeypatch.setattr(cfg, "XUNHU_APPSECRET", "your-xunhu-appsecret")
+    forged = signed_xunhu_params("DT-PLACEHOLDER", total_fee="19.90")
+    assert payment.verify_xunhu_callback(forged) is False
+    monkeypatch.setattr(cfg, "XUNHU_APPSECRET", "short-secret")
+    forged = signed_xunhu_params("DT-PLACEHOLDER", total_fee="19.90")
+    assert payment.verify_xunhu_callback(forged) is False
 
 
 def test_guard_disabled_rejects_mock_switch_and_local_url(disabled_cfg, monkeypatch):

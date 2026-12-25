@@ -40,11 +40,20 @@ def sign_epay(params: dict, key: str) -> str:
     return _md5(query_str + key)
 
 
+def _merchant_secret_usable(secret: str) -> bool:
+    """商户密钥可用性（纵深防御）：空/占位/弱密钥恒不可验签。
+    .env.example 的 your-* 为公开值，disabled 关闭期若误留，任何人
+    都能用占位密钥伪造已验签回调；启动守卫拒绝之外验签亦恒 False。"""
+    val = (secret or "").strip()
+    return bool(val) and not cfg.is_placeholder_value(val) \
+        and len(val) >= cfg.MIN_SECRET_LENGTH
+
+
 def verify_epay_callback(params: dict) -> bool:
     sign = str(params.get("sign", "") or "")
-    if not sign or not EPAY_KEY:
+    if not sign or not _merchant_secret_usable(cfg.EPAY_KEY):
         return False
-    expected = sign_epay(params, EPAY_KEY).lower()
+    expected = sign_epay(params, cfg.EPAY_KEY).lower()
     return hmac.compare_digest(expected, sign.strip().lower())
 
 
@@ -61,9 +70,9 @@ def sign_xunhu(params: dict, appsecret: str) -> str:
 
 def verify_xunhu_callback(params: dict) -> bool:
     received = str(params.get("hash", "") or "")
-    if not received or not XUNHU_APPSECRET:
+    if not received or not _merchant_secret_usable(cfg.XUNHU_APPSECRET):
         return False
-    expected = sign_xunhu(params, XUNHU_APPSECRET).lower()
+    expected = sign_xunhu(params, cfg.XUNHU_APPSECRET).lower()
     return hmac.compare_digest(expected, received.strip().lower())
 
 

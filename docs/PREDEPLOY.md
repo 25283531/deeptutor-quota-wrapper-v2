@@ -52,7 +52,7 @@
 
 - [ ] `TRUSTED_PROXY_CIDRS` 只填 Caddy 容器实际网段（`docker network inspect` 查子网），不填整个 RFC1918，默认仅回环。
 - [ ] `ADMIN_ALLOWED_CIDRS` 填管理来源网段；公网可达且未配置时启动拒绝已验证。
-- [ ] mock 守卫：公网组合（wildcard SITE_ADDRESS/非本地 PUBLIC_BASE_URL + mock）启动拒绝；生产 `ALLOW_MOCK_PAYMENTS=false`。第一层支付关闭用 `PAYMENT_PROVIDER=disabled`（守卫跳双渠道密钥、建单/续付 503+审计），disabled 写死仅限从未启用真实支付（库中已有 epay/xunhu 订单启动拒绝，服务器不放假密钥）；实测 create/resume 503、已验签 notify 入迟到队列不履约回 success、伪造 notify 验签失败拒绝、notify 超 body 上限 413 且拒绝审计采样不刷爆、`/api/vip/me` 正常并留审计证据。
+- [ ] mock 守卫：公网组合（wildcard SITE_ADDRESS/非本地 PUBLIC_BASE_URL + mock）启动拒绝；生产 `ALLOW_MOCK_PAYMENTS=false`。第一层支付关闭用 `PAYMENT_PROVIDER=disabled`（渠道参数可留空但双渠道占位/弱密钥启动拒绝且验签恒 False、建单/续付 503+审计），disabled 写死仅限从未启用真实支付（库中已有 epay/xunhu 订单启动拒绝，服务器不放假密钥，`.env` 渠道项须清空而非保留 `your-*` 占位）；实测 create/resume 503、已验签 notify 入迟到队列不履约回 success、伪造 notify 验签失败拒绝、notify 超 body 上限 413 且拒绝审计采样不刷爆、`/api/vip/me` 正常并留审计证据。
 - [ ] 站点地址与 TLS：有备案/443 可达时 `SITE_ADDRESS`=真实域名、Caddy 证书签发成功、`curl -I https://域名` 核 HSTS/安全头；无备案第一层按下方 5.1 阶段 B 形态（隧道或 8443 TLS），不得以明文端口登录/管理冒充已上线。`/admin/usage` 仅内网/隧道。
 - [ ] Caddy 大文件需求核对（先核需求再定上限）：确认 DeepTutor 原生上传（教材/附件/图片等）实际业务最大文件、前端与上游各自限制；若业务需 >10MB，部署前评估并调整 `request_body max_size`（登记新值与理由、同步本清单与 README），不得部署后才发现上传全挂；若确认 ≤10MB，记录依据（产品口径/原生限制）存档。
 - [ ] Caddy 请求体上限 10MB 核对：`caddy/Caddyfile` 全站 `request_body { max_size 10MB }` 在位且 `caddy validate` 通过；注意支付回调另有应用层 `PAYMENT_CALLBACK_MAX_BODY_BYTES`（默认 16384）更严上限，两层不互相替代。
