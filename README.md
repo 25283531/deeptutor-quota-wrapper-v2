@@ -16,11 +16,11 @@
 
 ## 快速联调与验证
 
-1. 复制 `.env.example` 为 `.env`，用 `openssl rand -hex 32` 为 `INTERNAL_API_SECRET`、`ADMIN_API_KEY`、`DEEPTUTOR_JWT_SECRET`、`LITELLM_MASTER_KEY`、`UPSTREAM_OPENAI_API_KEY`、`EPAY_KEY`、`XUNHU_APPID`、`XUNHU_APPSECRET` 生成不少于 24 字符的强随机值（`DEEPTUTOR_JWT_SECRET` 须与 DeepTutor 原生 JWT 签发密钥一致），并将 `EPAY_API_URL` 从示例域名 `pay.example.com` 改为真实网关地址；任何空值或 `change-me-*` / `your-*` / `sk-your-*` / `sk-deeptutor-local-proxy-key` 占位值都会导致 `billing-service` 启动失败。本地联调保持 `PAYMENT_PROVIDER=mock` + `ALLOW_MOCK_PAYMENTS=true` + `PUBLIC_BASE_URL=http://localhost`。
+1. 复制 `.env.example` 为 `.env`，用 `openssl rand -hex 32` 为 `INTERNAL_API_SECRET`、`ADMIN_API_KEY`、`DEEPTUTOR_JWT_SECRET`、`LITELLM_MASTER_KEY`、`UPSTREAM_OPENAI_API_KEY`、`EPAY_KEY`、`XUNHU_APPID`、`XUNHU_APPSECRET` 生成不少于 24 字符的强随机值（`DEEPTUTOR_JWT_SECRET` 须与 DeepTutor 原生 JWT 签发密钥一致），并将 `EPAY_API_URL` 从示例域名 `pay.example.com` 改为真实网关地址；任何空值或 `change-me-*` / `your-*` / `sk-your-*` / `sk-deeptutor-local-proxy-key` 占位值都会导致 `billing-service` 启动失败。本地联调显式设置 `PAYMENT_PROVIDER=mock` + `ALLOW_MOCK_PAYMENTS=true`（`.env.example` 默认 `false`）+ `PUBLIC_BASE_URL=http://localhost` + `SITE_ADDRESS=localhost`；公网可达组合（通配/域名 `SITE_ADDRESS` + mock）会被启动守卫拒绝（审计 H-3）。
 2. 启动服务：`docker compose up -d --build`
 3. 打开 DeepTutor 首页并登录原生账号，确认右下角出现黑色圆角悬浮球并显示当前等级与余额。
 4. 点击悬浮球进入 `/vip`，选择任意套餐点击“立即购买” → 在模拟收银台点击“模拟支付成功”，返回 `/vip` 即可看到余额与会员等级实时到账。
-5. 正式上线收款时，在 `.env` 将 `PAYMENT_PROVIDER` 改为 `epay` 或 `xunhu`（并关闭 `ALLOW_MOCK_PAYMENTS=false`），填入真实商户参数与公网 `PUBLIC_BASE_URL`；此时 mock 收银台/回调接口一律返回 404，`/api/admin/*` 仅允许内网来源访问。
+5. 正式上线收款时，在 `.env` 将 `PAYMENT_PROVIDER` 改为 `epay` 或 `xunhu`（并关闭 `ALLOW_MOCK_PAYMENTS=false`），填入真实商户参数、公网 `PUBLIC_BASE_URL` 与域名 `SITE_ADDRESS`；此时 mock 收银台/回调接口一律返回 404，`/api/admin/*` 仅允许内网来源访问。
 
 ## 部署与数据目录说明
 
@@ -28,7 +28,7 @@
 - `HTTP_PORT` / `HTTPS_PORT`（默认 80 / 443）：Caddy 对外映射端口，便于在 80/443 被路由器管理页（LuCI 等）占用时改用备用端口，如 `HTTP_PORT=18080 HTTPS_PORT=18443`。
 - overlay 的 `sitecustomize.py` 会通过镜像 `site-packages` 中的 `.pth` 注入 `sys.path`，避免 DeepTutor 镜像内 supervisor 为后端进程覆盖 `PYTHONPATH=/app` 时钩子失效（1.7.5 实测）。
 - 路由器/宿主已有 DeepTutor 时，新的测试栈使用独立 compose 项目名（如 `-p deeptutor-quota-test`）与独立数据目录，不影响现有容器。
-- 本地用 `mock` 支付验证时，`PUBLIC_BASE_URL` 需保持 `http://localhost`（启动守卫要求），`mock` 收银台 `pay_url` 为相对路径，从局域网通过 `http://<宿主IP>:<HTTP_PORT>` 访问同样可用。
+- 本地用 `mock` 支付验证时，`PUBLIC_BASE_URL` 需保持 `http://localhost` 且 `SITE_ADDRESS=localhost`（启动守卫要求，审计 H-3），`mock` 收银台 `pay_url` 为相对路径并带服务端签发的一次性 HMAC token（绑定订单+金额，回调消费后失效）；请从本机 `http://localhost:<HTTP_PORT>` 访问，不要把 mock 栈暴露到局域网/公网。
 
 ## 商业模型与会员状态机
 
@@ -156,12 +156,22 @@
 
 ### 备份、恢复与回滚
 
-- 备份脚本：`scripts/backup.sh` 会优先用 SQLite 在线备份 API 生成一致性 `billing.db` 快照，并把 `DATA_ROOT` 下 billing/redis/deeptutor/caddy 数据打包到 `backups/deeptutor-quota-backup-<时间戳>.tar.gz`，默认保留 14 天：
+- 备份脚本：`scripts/backup.sh` 用 SQLite 在线备份 API 生成一致性 `billing.db` 快照（单独 append 进归档，不与 `--exclude` 同一次 tar，避免快照被误杀，审计 C-1），并把 `DATA_ROOT` 下 billing/redis/deeptutor/caddy 数据打包到 `backups/deeptutor-quota-backup-<时间戳>.tar.gz`，默认保留 14 天。`umask 077`，`BACKUP_DIR` 权限 700、归档 600；结尾自检归档内含 `billing/billing.db` 且解出大小 > 0，否则删半成品并失败退出。`billing/billing.db` 缺失时默认失败（防 `DATA_ROOT` 指错产出无账本的“成功备份”）；PostgreSQL 部署确无 SQLite 文件时显式 `BACKUP_ALLOW_MISSING_BILLING_DB=1` 跳过并警告，账本须另行 `pg_dump`：
   ```sh
   DATA_ROOT=/data/deeptutor-quota-test/data BACKUP_DIR=/data/deeptutor-quota-test/backups sh scripts/backup.sh
+  tar -tzf backups/deeptutor-quota-backup-<时间戳>.tar.gz | grep billing/billing.db
   ```
 - 恢复：`docker compose -p <项目名> down` → 将备份包解压覆盖 `DATA_ROOT`（`tar -xzf backups/xxx.tar.gz -C "$DATA_ROOT"`）→ `docker compose -p <项目名> up -d`。
+- 恢复演练（上线前与每次备份策略变更后各做一次）：解归档到临时目录 → `sqlite3 <临时目录>/billing/billing.db "PRAGMA integrity_check;"` 应为 `ok` → 抽查订单/账本行数与线上量级一致 → 记录演练日期与归档名。CI 与 `tests/test_backup_hotfix.py` 已真跑备份+恢复断言（L-14）。
 - 升级回滚：记录当前 `.env` 的镜像 digest 与 `docker-compose.yml` 提交哈希；出问题时切回上一版 digest，`docker compose up -d --build` 即可回滚（数据库 schema 变更从 `create_all` 出发，建议升级前先执行一次 `scripts/backup.sh`）。
+- 审计热修 exit criteria（C-1/H-3/L-14/H-6 骨架）：
+  - [x] `tar -tzf` 归档含 `billing/billing.db`，结尾自检大小 > 0，失败删半成品
+  - [x] 备份权限：`umask 077`、归档 600、`BACKUP_DIR` 700
+  - [x] CI 真跑 backup 断言 + 恢复演练（integrity_check/行数据）
+  - [x] 默认配置无法对外收 mock：`.env.example` 默认 `ALLOW_MOCK_PAYMENTS=false` + `SITE_ADDRESS=localhost`，公网可达+mock 启动拒绝
+  - [x] mock 回调一次性 HMAC token（绑定订单+金额，无签名/重放拒绝）
+  - [x] 支付接口 ASGI 层测试骨架先行（H-6，H2 扩全量）
+- 审计其余分诊备案（只登记，随对应批次关闭）：H-5 归批H2（管理口不对外暴露）；H-6 全量归批H2（本热修仅 ASGI 骨架）；M-4 死信挂卷未做，登记随批H1/H3 关闭（挂卷先于重放）；其余 H1/H2/H3 并入项见 ROADMAP 定版顺序。
 - 密钥轮换：更新 `.env` 中对应密钥后重建 `billing-service` / `deeptutor` / `litellm`；`DEEPTUTOR_JWT_SECRET` 必须始终与 DeepTutor 原生签发密钥一致。
 
 ## 自动化测试与 CI
@@ -191,5 +201,7 @@ pytest -q
 - `test_batch1_pricing_entitlement.py`：建单快照后调价履约仍按快照、账本版本/倍率快照、max 期间买 pro 排队接续、退款冲销等级回落（排队 pro/free/升级还原）、同档续费顺延、老库迁移幂等与 legacy 不伪造
 - `test_security_http.py`：滑动窗口限速与 429/`Retry-After`、安全响应头/CSP/缓存策略中间件、Caddy 安全头与 `/vip` 精确路由、`vip.html`/`vip.js`/`vip.css`/`widget.js` 前端安全与可访问性资产约束、新路由注册与静态资源类型
 - `test_deploy_assets.py`：overlay `.pth`、`DATA_ROOT` 绑定、可配置端口、镜像 digest 锁定、healthcheck 与 `service_healthy` 依赖、依赖锁文件与备份脚本
+- `test_backup_hotfix.py`：backup.sh 真跑断言（归档含 billing.db、权限 600/700、WAL/SHM 不入档）、恢复演练（解归档 + integrity_check + 行数据）、billing 目录无 db 安全侧失败（C-1/L-14）
+- `test_asgi_payment.py`：支付接口经 ASGI 层骨架（H-6 先行）、mock 一次性 HMAC token（无签名/过期/重放/订单金额不匹配拒绝）、公网可达+mock 启动守卫与 `.env.example` 默认安全侧（H-3）
 
-CI：`.github/workflows/ci.yml` 在 push / PR 到 `main` 时使用 Python 3.12 安装依赖、执行编译检查和 `pytest -q`。
+CI：`.github/workflows/ci.yml` 在 push / PR 到 `main` 时使用 Python 3.12 安装依赖、执行编译检查、`pytest -q`，并真跑 `scripts/backup.sh` 断言归档含 `billing.db`、权限 600 与恢复完整性（L-14）。

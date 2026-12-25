@@ -110,6 +110,11 @@ INTERNAL_API_SECRET = os.getenv("INTERNAL_API_SECRET", "")
 ADMIN_API_KEY = os.getenv("ADMIN_API_KEY", "")
 ADMIN_ALLOWED_CIDRS = os.getenv("ADMIN_ALLOWED_CIDRS", "").strip()
 PUBLIC_BASE_URL = os.getenv("PUBLIC_BASE_URL", "http://localhost").rstrip("/")
+# 对外暴露面（审计 H-3）：Caddy 站点地址与宿主机映射端口。compose 会把三者透传给
+# billing-service，仅查 PUBLIC_BASE_URL 不能证明服务未通过容器端口/反代对外可达。
+SITE_ADDRESS = os.getenv("SITE_ADDRESS", "").strip()
+HTTP_PORT = os.getenv("HTTP_PORT", "").strip()
+HTTPS_PORT = os.getenv("HTTPS_PORT", "").strip()
 
 # 身份认证：DeepTutor 原生账号 JWT 验签配置
 DEEPTUTOR_JWT_SECRET = os.getenv("DEEPTUTOR_JWT_SECRET", "").strip()
@@ -164,12 +169,57 @@ def is_localhost_url(url: str) -> bool:
         return False
 
 
+def _site_address_host(site_address: str) -> str:
+    """从 Caddy SITE_ADDRESS 提取 host：':80'/'*' -> ''（通配监听），
+    'localhost'/'example.com:443'/'https://example.com' -> 对应 host。"""
+    value = (site_address or "").strip()
+    if not value:
+        return ""
+    if "://" in value:
+        return (urlparse(value).hostname or "").lower()
+    host = value.split("/")[0].strip()
+    if host.startswith("["):  # [::1]:80
+        end = host.find("]")
+        return host[1:end].lower() if end > 0 else host.lower()
+    if host.count(":") == 1:
+        host = host.split(":")[0]
+    return host.strip().lower()
+
+
+def public_exposure_reasons() -> List[str]:
+    """判断当前配置是否可能对外可达（审计 H-3）。
+
+    - PUBLIC_BASE_URL 非本机 -> 公网；
+    - SITE_ADDRESS 为通配（:80 / *，compose 默认）或真实域名/IP -> 经 Caddy
+      与宿主机端口映射（HTTP_PORT/HTTPS_PORT）对外可达；
+    - SITE_ADDRESS 显式 localhost/127.0.0.1/::1 -> 本地开发，不算公网
+      （此时端口映射只服务本机站点名）；
+    - SITE_ADDRESS 未设置（非 compose 直跑）-> 只看 PUBLIC_BASE_URL。
+    """
+    reasons: List[str] = []
+    if not is_localhost_url(PUBLIC_BASE_URL):
+        reasons.append(f"PUBLIC_BASE_URL={PUBLIC_BASE_URL} 非本机地址")
+    site = (SITE_ADDRESS or "").strip()
+    if site:
+        host = _site_address_host(site)
+        if host in ("", "*"):
+            ports = "/".join(p for p in (HTTP_PORT, HTTPS_PORT) if p) or "80/443"
+            reasons.append(
+                f"SITE_ADDRESS={site} 为通配监听，宿主机端口 {ports} 对外映射"
+            )
+        elif host not in _LOCAL_HOSTS:
+            reasons.append(f"SITE_ADDRESS={site} 为非本机站点地址")
+    return reasons
+
+
 def mock_payments_allowed() -> bool:
-    """mock 支付三重门：provider=mock + 显式开关 + PUBLIC_BASE_URL 指向本机。"""
+    """mock 支付四重门：provider=mock + 显式开关 + PUBLIC_BASE_URL 本机
+    + 无公网暴露面（SITE_ADDRESS/端口映射，审计 H-3）。"""
     return (
         PAYMENT_PROVIDER == "mock"
         and ALLOW_MOCK_PAYMENTS
         and is_localhost_url(PUBLIC_BASE_URL)
+        and not public_exposure_reasons()
     )
 
 
@@ -235,6 +285,11 @@ def validate_runtime_config() -> None:
             errors.append("mock 支付需要显式设置 ALLOW_MOCK_PAYMENTS=true")
         if not is_localhost_url(PUBLIC_BASE_URL):
             errors.append("mock 支付仅允许 PUBLIC_BASE_URL 指向 localhost / 127.0.0.1 / ::1")
+        for reason in public_exposure_reasons():
+            errors.append(
+                f"mock 支付拒绝公网可达组合：{reason}；本地联调请设 SITE_ADDRESS=localhost，"
+                "正式收款请改 PAYMENT_PROVIDER=epay/xunhu 并关闭 ALLOW_MOCK_PAYMENTS"
+            )
     else:
         if not PUBLIC_BASE_URL.startswith(("http://", "https://")) or is_localhost_url(PUBLIC_BASE_URL):
             errors.append("非 mock 支付要求 PUBLIC_BASE_URL 为可公网访问的 http(s) 地址")

@@ -4,11 +4,13 @@
 
 import hashlib
 import hmac
+import threading
 import time
 import uuid
-from urllib.parse import urlencode
+from urllib.parse import quote, urlencode
 import httpx
 
+from . import config as cfg
 from .config import (
     EPAY_API_URL,
     EPAY_KEY,
@@ -65,6 +67,56 @@ def verify_xunhu_callback(params: dict) -> bool:
     return hmac.compare_digest(expected, received.strip().lower())
 
 
+# --- mock 回调一次性 HMAC token（审计 H-3） ---
+# 建单/resume 时服务端签发，绑定 order_no + amount_fen，带过期时间；
+# 收银台校验（不消费），回调消费（用后失效）。无签名/过期/重放/金额或订单
+# 不匹配一律拒绝。密钥复用现有服务端 INTERNAL_API_SECRET，不新增明文默认。
+# 已消费 nonce 为进程内登记：重启后登记清空，但已 paid 订单履约幂等、
+# 收银台拒绝已支付订单，重放不能二次发卡。
+MOCK_TOKEN_TTL_SECONDS = 30 * 60
+_used_mock_nonces: set = set()
+_used_mock_nonces_lock = threading.Lock()
+
+
+def _mock_token_signature(order_no: str, amount_fen: int, exp: int, nonce: str) -> str:
+    secret = (cfg.INTERNAL_API_SECRET or "").strip()
+    if not secret:
+        return ""
+    msg = f"mock:{order_no}:{int(amount_fen)}:{exp}:{nonce}".encode("utf-8")
+    return hmac.new(secret.encode("utf-8"), msg, hashlib.sha256).hexdigest()
+
+
+def make_mock_token(order_no: str, amount_fen: int, ttl_seconds: int = MOCK_TOKEN_TTL_SECONDS) -> str:
+    exp = int(time.time()) + int(ttl_seconds)
+    nonce = uuid.uuid4().hex
+    sig = _mock_token_signature(order_no, amount_fen, exp, nonce)
+    if not sig:
+        raise ValueError("mock token 签发失败：INTERNAL_API_SECRET 未配置")
+    return f"{exp}.{nonce}.{sig}"
+
+
+def verify_mock_token(order_no: str, amount_fen: int, token: str, consume: bool = False) -> bool:
+    parts = (token or "").strip().split(".")
+    if len(parts) != 3:
+        return False
+    exp_raw, nonce, sig = parts
+    try:
+        exp = int(exp_raw)
+    except ValueError:
+        return False
+    if not nonce or exp < int(time.time()):
+        return False
+    expected = _mock_token_signature(order_no, amount_fen, exp, nonce)
+    if not expected or not hmac.compare_digest(expected, sig):
+        return False
+    with _used_mock_nonces_lock:
+        if nonce in _used_mock_nonces:
+            return False
+        if consume:
+            _used_mock_nonces.add(nonce)
+    return True
+
+
 async def create_payment_url(order_no: str, title: str, amount_fen: int,
                              provider: str = None) -> dict:
     """生成收银台跳转链接。provider 缺省用当前配置 PAYMENT_PROVIDER；
@@ -75,9 +127,10 @@ async def create_payment_url(order_no: str, title: str, amount_fen: int,
     if provider == "mock":
         if not mock_payments_allowed():
             raise ValueError("mock 支付未启用：需 ALLOW_MOCK_PAYMENTS=true 且 PUBLIC_BASE_URL 指向本机")
+        token = make_mock_token(order_no, amount_fen)
         return {
             "provider": "mock",
-            "pay_url": f"/api/pay/mock_checkout?order_no={order_no}",
+            "pay_url": f"/api/pay/mock_checkout?order_no={quote(order_no)}&token={quote(token)}",
         }
 
     if provider == "epay":

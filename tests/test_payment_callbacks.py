@@ -7,7 +7,7 @@ import pytest
 from fastapi import HTTPException
 
 from app import config as cfg
-from app import main
+from app import main, payment
 from app.database import PaymentOrder, UserQuota
 from tests.helpers import (
     jwt_headers,
@@ -177,7 +177,11 @@ def test_mock_callback_provider_binding(db_env, monkeypatch):
     session = db_env.session
     add_order(session, "MK-1", "mock", 2990, "u-mk")
     resp = asyncio.run(
-        main.mock_notify(post_form("/api/pay/notify/mock", {"order_no": "MK-1"}), db=session)
+        main.mock_notify(
+            post_form("/api/pay/notify/mock",
+                      {"order_no": "MK-1", "token": payment.make_mock_token("MK-1", 2990)}),
+            db=session,
+        )
     )
     assert resp.status_code == 303
     assert resp.headers["location"] == "/vip?paid=MK-1"

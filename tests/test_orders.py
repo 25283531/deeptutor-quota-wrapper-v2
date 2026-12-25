@@ -171,7 +171,7 @@ def test_resume_order_owner_pending_only(db_env):
             db=session,
         )
     )
-    assert ok["pay_url"] == "/api/pay/mock_checkout?order_no=O-RESUME"
+    assert ok["pay_url"].startswith("/api/pay/mock_checkout?order_no=O-RESUME&token=")
 
     with pytest.raises(HTTPException) as exc:
         asyncio.run(
