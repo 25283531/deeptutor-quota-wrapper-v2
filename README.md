@@ -229,7 +229,7 @@
 - **欠账并发**：debt 抵扣 CAS（期望 debt 值条件更新、冲突重读重试），豁免条件更新防超豁免；并发发放总抵扣不超 debt。
 - **第二次迟到 trade_no**：迟到队列已有首笔流水时，二次回调不同 trade_no 疑似第二笔付款，拒绝+审计 `pay.late_second_trade_no_rejected`，不覆盖首笔、不自动处置，人工核对。
 - **M-3 同步阻塞**：支付回调同步 DB 处理与 litellm 死信文件写经 `asyncio.to_thread` 移出事件循环；nonce DB 校验同样 to_thread。同步端点（def）由框架线程池执行。
-- **M-4 死信重放/终释放**：`GET /api/admin/dead_letters` 列待处理；`POST /api/admin/dead_letters/action`（`action=replay|abandon`）重放按账本幂等键补扣（已入账跳过、不双扣）、终释放标记放弃；sidecar 状态文件记录已处理 request_id，账本+审计同事务。compose billing 与 litellm 共用死信卷。
+- **M-4 死信重放/终释放**：`GET /api/admin/dead_letters` 列待处理；`POST /api/admin/dead_letters/action`（`action=replay|abandon`）重放按账本幂等键补扣（已入账跳过、不双扣）、终释放标记放弃；sidecar 状态文件记录已处理 request_id。毒丸隔离：遍历先过滤已处置、replay 跳过畸形记录（坏 JSON/payload 非 dict/缺 id/token 不可解析）再凑满 limit，畸形记录单列 `malformed_records` 且可 abandon 终释放（合成状态键），单条落账失败只回滚本条不阻塞其余。compose billing 与 litellm 共用死信卷。
 - **M-5 Caddy/HTTPS**：安全头补齐（X-Frame-Options/Permissions-Policy/HSTS）、请求体上限 10MB、管理口仅内网来源。HTTPS 启用口径（不部署）：`SITE_ADDRESS` 填真实域名时 Caddy 自动签发证书；`:80`/localhost 下 HSTS 被浏览器忽略，不宣称已启用 HTTPS。部署核对：域名解析→SITE_ADDRESS=域名→证书签发日志→`curl -I https://域名` 核对 HSTS/安全头→mock 守卫确认公网组合拒绝。
 - **M-8 PG 索引**：订单（用户/创建时间、状态/过期、对账）、账本（用户/创建时间、类型/创建时间）、权益（用户/状态）、审计（actor/创建时间）、nonce（过期）索引补齐，迁移 `CREATE INDEX IF NOT EXISTS` 幂等，embedded PG 实跑。
 - **M-9 过期可见**：`/api/vip/me` 返回权益段列表（tier/status/起止/expired）与订单 expired 标记+迟到付款联系客服文案。
@@ -366,6 +366,7 @@ pytest -q
 - `test_backup_hotfix.py`：backup.sh 真跑断言（归档含 billing.db、权限 600/700、WAL/SHM 不入档）、恢复演练（解归档 + integrity_check + 行数据）、billing 目录无 db 安全侧失败（C-1/L-14）
 - `test_asgi_payment.py`：支付接口经 ASGI 层（H-6 骨架 + H1 核心路径：建单幂等、mock 回调、迟到入队、resume 通道拒绝）、mock 一次性 HMAC token（无签名/过期/重放/订单金额不匹配拒绝）、公网可达+mock 启动守卫与 `.env.example` 默认安全侧（H-3）
 - `test_h2_identity_lease.py`：批H2 fail-closed/metadata 签名/租约续期/H-5 真实 IP/XFF 受信链/JWT exp·iss·aud/内部防重放/非 ASCII 头/金额格式/敞口公式/CSRF/body 上限/create_order 通用文案/ASGI 全权限矩阵（H-6）
+- `test_dead_letter_poison_pill.py`：死信毒丸队首不阻塞、limit 先过滤后截取凑满、畸形 abandon、单条失败隔离
 - `test_h3_concurrency_audit.py`：批H3 并发履约/审计同事务/读路径并发/queued 过期/debt CAS/迟到二次 trade_no/死信重放终释放/metrics/uid 核对/nonce 共享/租约幂等/索引资产
 - `test_postgres_h3.py`：Postgres 真组件（需 DT_PG_TEST_URL）：M-8 索引、并发履约 CAS、nonce 唯一
 - `test_h1_audit_items.py`：TTL 120/L-17、H-2 debt 记账抵扣豁免与迁移、M-6 回调时间窗、M-7 订单号熵、L-3 已退款回调止重试/缺金额流水号拒绝、金额格式、L-7 审计脱敏、L-12 配置报错、M-4 死信挂卷与可写校验
