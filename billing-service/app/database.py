@@ -2,6 +2,7 @@
 
 from datetime import datetime, timezone
 from sqlalchemy import (
+    Boolean,
     Column,
     DateTime,
     Float,
@@ -82,6 +83,10 @@ class TokenLedger(Base):
     # 批1 快照：扣费时价格版本与模型倍率；历史行迁移后 pricing_version='legacy'、倍率 NULL（不伪造）
     pricing_version = Column(String(32), nullable=True, index=True)
     multiplier = Column(Float, nullable=True)
+    # 批2 功能快照：功能标签/功能倍率/最低消费命中；历史行 NULL 不伪造
+    feature = Column(String(32), nullable=True, index=True)
+    feature_multiplier = Column(Float, nullable=True)
+    min_charge_applied = Column(Boolean, nullable=True)
     # usage | refund_reversal | debt_accrual | debt_offset | debt_waive
     entry_type = Column(String(32), default="usage", nullable=True)
     order_no = Column(String(64), nullable=True, index=True)
@@ -241,7 +246,8 @@ _MIGRATION_COLUMNS = {
         "late_payment_status", "refund_amount_fen", "refund_trade_no",
         "idempotency_key",
     ),
-    "token_ledgers": ("pricing_version", "multiplier", "entry_type", "order_no"),
+    "token_ledgers": ("pricing_version", "multiplier", "entry_type", "order_no",
+                       "feature", "feature_multiplier", "min_charge_applied"),
     "user_quotas": ("debt_tokens",),
 }
 _MODELS_BY_TABLE = {

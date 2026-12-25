@@ -23,6 +23,7 @@ from urllib.parse import parse_qs, unquote
 logger = logging.getLogger("deeptutor.quota_hook")
 
 current_user_id: contextvars.ContextVar[str] = contextvars.ContextVar("dt_user_id", default="")
+current_feature: contextvars.ContextVar[str] = contextvars.ContextVar("dt_feature", default="")
 _bypass_hook: contextvars.ContextVar[bool] = contextvars.ContextVar("dt_bypass_hook", default=False)
 
 QUOTA_ENABLED = os.getenv("DEEPTUTOR_QUOTA_ENABLED", "0") == "1"
@@ -48,6 +49,27 @@ GUARD_PATH_PREFIXES = tuple(
     ).split(",")
     if p.strip()
 )
+# 守卫路径→功能标签映射（批2）：顺序即优先级；/ws 通用通道登记为 chat。
+# 映射表有回归测试，原版改路由先在此暴露。未映射守卫路径功能=unknown，
+# billing 侧 fail-closed 拒绝，不按 1.0 静默通过。
+FEATURE_PATH_MAP = (
+    ("/api/research", "research"),
+    ("/api/question", "question"),
+    ("/api/solve", "solve"),
+    ("/api/v1/chat", "chat"),
+    ("/api/chat", "chat"),
+    ("/api/ws", "chat"),
+    ("/ws", "chat"),
+)
+
+
+def feature_for_path(path: str) -> str:
+    for prefix, feature in FEATURE_PATH_MAP:
+        if path.startswith(prefix):
+            return feature
+    return "unknown"
+
+
 ALLOW_ANONYMOUS = os.getenv("QUOTA_ALLOW_ANONYMOUS", "false").lower() == "true"
 ANONYMOUS_USER_ID = os.getenv("QUOTA_ANONYMOUS_USER_ID", "anonymous")
 
@@ -63,6 +85,7 @@ _UNTRUSTED_HEADERS = {
     b"x-forwarded-user",
     b"x-user-id",
     b"x-dt-internal-identity",
+    b"x-dt-feature",
 }
 
 
@@ -139,28 +162,33 @@ def _uid_from_jwt(token: str) -> str:
     return _pick_uid(payload)
 
 
-def _make_identity_token(user_id: str) -> str:
+def _make_identity_token(user_id: str, feature: str = "") -> str:
     if not INTERNAL_API_SECRET or not user_id:
         return ""
     ts = str(int(time.time()))
     nonce = uuid.uuid4().hex
     uid_b64 = _b64url_encode(user_id.encode("utf-8"))
+    feat = (feature or "").strip().lower()
+    if feat:  # v2：功能标签进签名防伪（批2）
+        msg = f"v2.{uid_b64}.{feat}.{ts}.{nonce}".encode("ascii")
+        sig = hmac.new(INTERNAL_API_SECRET.encode("utf-8"), msg, hashlib.sha256).hexdigest()
+        return f"v2.{uid_b64}.{feat}.{ts}.{nonce}.{sig}"
     msg = f"v1.{uid_b64}.{ts}.{nonce}".encode("ascii")
     sig = hmac.new(INTERNAL_API_SECRET.encode("utf-8"), msg, hashlib.sha256).hexdigest()
     return f"v1.{uid_b64}.{ts}.{nonce}.{sig}"
 
 
-def _internal_headers(user_id: str) -> dict:
+def _internal_headers(user_id: str, feature: str = "") -> dict:
     headers = {"X-Internal-Secret": INTERNAL_API_SECRET}
-    token = _make_identity_token(user_id)
+    token = _make_identity_token(user_id, feature)
     if token:
         headers["X-DT-Internal-Identity"] = token
     return headers
 
 
-def _signed_internal_headers(user_id: str, method: str, path: str, body: bytes) -> dict:
+def _signed_internal_headers(user_id: str, method: str, path: str, body: bytes, feature: str = "") -> dict:
     """内部请求头：密钥+签名身份+防重放签名（批H2，绑定方法/路径/body）。"""
-    headers = _internal_headers(user_id)
+    headers = _internal_headers(user_id, feature)
     ts = str(int(time.time()))
     nonce = uuid.uuid4().hex
     msg = f"{ts}.{nonce}.{method.upper()}.{path}.".encode("ascii") + hashlib.sha256(body or b"").hexdigest().encode("ascii")
@@ -236,17 +264,17 @@ def _extract_user_id_from_scope(scope: dict) -> str:
     return ANONYMOUS_USER_ID if ALLOW_ANONYMOUS else ""
 
 
-async def _check_quota_pre_request(user_id: str) -> tuple[bool, str]:
+async def _check_quota_pre_request(user_id: str, feature: str = "") -> tuple[bool, str]:
     import httpx
 
     token = _bypass_hook.set(True)
     try:
         async with httpx.AsyncClient(timeout=3.0) as client:
-            body = json.dumps({"user_id": user_id}, separators=(",", ":")).encode("utf-8")
+            body = json.dumps({"user_id": user_id, "feature": feature or None}, separators=(",", ":")).encode("utf-8")
             resp = await client.post(
                 f"{BILLING_SERVICE_URL}/internal/check",
                 content=body,
-                headers={**_signed_internal_headers(user_id, "POST", "/internal/check", body),
+                headers={**_signed_internal_headers(user_id, "POST", "/internal/check", body, feature),
                          "Content-Type": "application/json"},
             )
             if resp.status_code == 200:
@@ -276,11 +304,13 @@ class QuotaContextASGIMiddleware:
         path = scope.get("path", "")
         user_id = _extract_user_id_from_scope(scope)
 
-        if any(path.startswith(prefix) for prefix in GUARD_PATH_PREFIXES):
+        feature = feature_for_path(path) if any(
+            path.startswith(prefix) for prefix in GUARD_PATH_PREFIXES) else ""
+        if feature:
             if not user_id:
                 await self._reject(scope_type, send, 401, "请先登录 DeepTutor 账号后再使用")
                 return
-            allowed, reason = await _check_quota_pre_request(user_id)
+            allowed, reason = await _check_quota_pre_request(user_id, feature)
             if not allowed:
                 await self._reject(
                     scope_type,
@@ -291,9 +321,11 @@ class QuotaContextASGIMiddleware:
                 return
 
         ctx_token = current_user_id.set(user_id)
+        feat_token = current_feature.set(feature)
         try:
             await self.app(scope, receive, send)
         finally:
+            current_feature.reset(feat_token)
             current_user_id.reset(ctx_token)
 
     @staticmethod
@@ -337,7 +369,7 @@ def _patch_httpx():
         if host in LLM_PROXY_HOSTS:
             uid = current_user_id.get()
             if uid:
-                token = _make_identity_token(uid)
+                token = _make_identity_token(uid, current_feature.get())
                 if token:
                     request.headers["X-DT-Internal-Identity"] = token
 
