@@ -1,5 +1,6 @@
 """会员等级策略、商品 SKU 目录、模型权限与支付配置。"""
 
+import math
 import os
 from dataclasses import dataclass
 from decimal import Decimal
@@ -123,10 +124,19 @@ def _feature_overrides(name, defaults, cast, minimum):
     for key, val in data.items():
         if key not in defaults:
             raise RuntimeError(f"启动配置校验失败:\n - {name} 含未登记功能 {key!r}（仅 {sorted(defaults)}）")
+        # bool 是 int 子类，须先拒；min_tokens 只接受 JSON 整数（拒 float，
+        # 含 100.0）；倍率拒 NaN/±Inf（Python json 默认会解析这些字面量，
+        # 且 NaN 与 minimum 比较恒 False 会绕过下限校验）。
+        if isinstance(val, bool):
+            raise RuntimeError(f"启动配置校验失败:\n - {name}.{key}={val!r} 不是数值")
+        if cast is int and not isinstance(val, int):
+            raise RuntimeError(f"启动配置校验失败:\n - {name}.{key}={val!r} 须为整数")
         try:
             num = cast(val)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             raise RuntimeError(f"启动配置校验失败:\n - {name}.{key}={val!r} 不是数值")
+        if cast is float and not math.isfinite(num):
+            raise RuntimeError(f"启动配置校验失败:\n - {name}.{key}={val!r} 不是有限数值")
         if num < minimum:
             raise RuntimeError(f"启动配置校验失败:\n - {name}.{key}={num} 不得小于 {minimum}")
         out[key] = num

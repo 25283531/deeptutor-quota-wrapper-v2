@@ -115,7 +115,7 @@ def _make_identity_token(user_id: str, feature: str = "") -> str:
 def _verify_identity_claims(token: str):
     """返回 (user_id, feature)；v2 功能标签进签名（批2），v1 feature=""。"""
     if not INTERNAL_API_SECRET or not token:
-        return "", "", ""
+        return "", ""
     try:
         parts = token.strip().split(".")
         if parts[0] == "v2" and len(parts) == 6:
@@ -126,18 +126,18 @@ def _verify_identity_claims(token: str):
             feat = ""
             msg = f"v1.{uid_b64}.{ts_str}.{nonce}".encode("ascii")
         else:
-            return "", "", "", ""
+            return "", ""
         ts = int(ts_str)
         if abs(time.time() - ts) > max(1, IDENTITY_TTL_SECONDS):
-            return "", "", ""
+            return "", ""
         if not nonce or len(nonce) > 64:
-            return "", "", ""
+            return "", ""
         expected = hmac.new(INTERNAL_API_SECRET.encode("utf-8"), msg, hashlib.sha256).hexdigest()
         if not hmac.compare_digest(expected, sig):
-            return "", "", ""
+            return "", ""
         uid = _b64url_decode(uid_b64).decode("utf-8").strip()
         if not uid or len(uid) > 128:
-            return "", "", ""
+            return "", ""
         return uid, feat
     except Exception:
         return "", ""
