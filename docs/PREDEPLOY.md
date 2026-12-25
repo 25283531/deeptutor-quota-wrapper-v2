@@ -11,7 +11,8 @@
 - [ ] billing 不可达 fail-closed 实测：沙箱内停 billing-service 后发起新的模型调用（chat/WS），须被拒绝（不放行、不扣费）；已开始的流式可完成，非模型页面不受影响；恢复 billing 后新调用恢复正常且账本无幽灵扣费。证据留存拒绝响应与账本查询。
 - [ ] 原生登录：真实账号登录 DeepTutor，抓 JWT 解 payload，记录 claim 集合（uid claim 名、exp、iss、aud）与 Cookie 名（预期 `pb_auth`）。
 - [ ] 守卫路径身份透传：`/api/chat`、`/api/solve`、`/api/research`、`/api/question`、WS 均带签名身份，未登录/伪造头被拒（fail-closed）。
-- [ ] WS 功能路由核对：Caddy `handle /ws*` 直连 deeptutor:8001（不经注入层）；overlay `FEATURE_PATH_MAP` 中 `/ws` 与 `/api/ws` 均登记功能 `chat`（倍率 1.0），实测 WS 一轮后账本 usage 行 `feature=chat`，不得落 legacy/未知功能；WS token 仅 websocket scope 可用、过期 token 被拒。
+- [ ] WS 功能路由核对：Caddy `handle /ws*` 直连 deeptutor:8001（不经注入层）；overlay `FEATURE_PATH_MAP` 中 `/ws` 与 `/api/ws` 均登记功能 `chat`（倍率 1.0）；WS token 仅 websocket scope 可用、过期 token 被拒。
+- [ ] 逐功能实测账本标签（chat/solve/research/question 缺一不可）：在真实镜像里逐个功能各跑一轮（走各自真实入口：HTTP 守卫路径或 WS 内触发，以原生实际路由为准），每轮后查账本最新 usage 行，`feature` 须与该功能一致、`feature_multiplier`/`min_charge_applied` 快照正确（research 最低 100、question 最低 50 命中口径），不得落 `legacy`/`unknown`、不得串功能。**特别核对**：若 solve/research/question 实际经 WS 通用通道承载，标签将恒为 `chat`、其倍率与最低消费不生效——出现此情况须登记并部署前处置（改功能识别方式，或书面接受按 chat 计费），不得宣称已逐功能计费。证据：四功能各一轮的账本行（脱敏）与入口路径记录。
 - [ ] 悬浮球注入：页面含 `/vip/widget.js`，点击打开会员页，`/api/vip/me` 返回正确 tier/余额。
 - [ ] WS 连接：建立 WS 对话一轮，租约 acquire/refresh/release 正常，断开后槽位释放。
 - [ ] 模型别名：`tutor-fast`/`tutor-pro` 经 LiteLLM 各调一次，账本落 usage 行（feature/model/multiplier 快照齐）。
@@ -53,7 +54,9 @@
 - [ ] `ADMIN_ALLOWED_CIDRS` 填管理来源网段；公网可达且未配置时启动拒绝已验证。
 - [ ] mock 守卫：公网组合（wildcard SITE_ADDRESS/非本地 PUBLIC_BASE_URL + mock）启动拒绝；生产 `ALLOW_MOCK_PAYMENTS=false`。
 - [ ] `SITE_ADDRESS`=真实域名，Caddy 证书签发成功，`curl -I https://域名` 核 HSTS/安全头；`/admin/usage` 仅内网。
-- [ ] Caddy 请求体上限 10MB 核对：`caddy/Caddyfile` 全站 `request_body { max_size 10MB }` 在位且 `caddy validate` 通过；实测 >10MB 请求体被拒（413/连接拒绝）、正常大小请求不受影响；注意支付回调另有应用层 `PAYMENT_CALLBACK_MAX_BODY_BYTES`（默认 16384）更严上限，两层不互相替代。
+- [ ] Caddy 大文件需求核对（先核需求再定上限）：确认 DeepTutor 原生上传（教材/附件/图片等）实际业务最大文件、前端与上游各自限制；若业务需 >10MB，部署前评估并调整 `request_body max_size`（登记新值与理由、同步本清单与 README），不得部署后才发现上传全挂；若确认 ≤10MB，记录依据（产品口径/原生限制）存档。
+- [ ] Caddy 请求体上限 10MB 核对：`caddy/Caddyfile` 全站 `request_body { max_size 10MB }` 在位且 `caddy validate` 通过；注意支付回调另有应用层 `PAYMENT_CALLBACK_MAX_BODY_BYTES`（默认 16384）更严上限，两层不互相替代。
+- [ ] 接近上限上传冒烟（真实镜像+Caddy 全链）：用接近上限的文件（如 9MB 左右、或调整后上限的 90%）经真实上传入口上传，须成功落盘并可被后续流程读取/解析；略超上限（如 11MB）须被拒（413/连接拒绝）且前端报错可理解、不挂死不白屏；正常小文件与普通请求不受影响。证据：文件大小、状态码、耗时与前端表现记录。
 - [ ] `/admin/usage` 双向实测（缺一不可）：内网来源 `GET /admin/usage` 与 `/admin/usage.js` 均 200、页面可加载四维表（填 Admin Key 后）；公网来源（非 private_ranges，如外部网络/手机流量）同两路径均 **403**，且 `/api/admin/*` 公网同样 403；`/admin/usagefoo` 不被通配吞掉。证据留存两边 curl 状态码与来源说明。
 - [ ] 备份恢复演练：`scripts/backup.sh` 真跑，归档含 `billing/billing.db`，解包 `PRAGMA integrity_check=ok` 且行数据可读；PG 部署另做 pg_dump 演练。
 - [ ] 死信卷：billing 与 litellm 共用持久卷且可写，启动无告警；死信 list/action 内网可达。
@@ -78,7 +81,7 @@
 门槛分两层，**两次独立确认**，前一层确认不自动授权后一层：
 
 ### 第一层：部署/切流量门槛（不含真实支付）
-- [ ] 第 1–5 项全过且证据存档（真实镜像冒烟、PG 死锁 20 轮全绿、iss/aud、uid、配置/密钥/Caddy/双向实测）。
+- [ ] 第 1–5 项全过且证据存档（真实镜像冒烟含逐功能账本标签、PG 死锁 20 轮全绿、iss/aud、uid、配置/密钥/Caddy 大文件与双向实测），且第 7 项回滚演练（选定关停方案）已必做通过。
 - [ ] 小江复核、小光验收。
 - [ ] **张晓辉第一次独立确认**：仅确认部署/切流量（此时 `ALLOW_MOCK_PAYMENTS=false` 且真实渠道未启用或下单入口关闭），记录确认时间与范围。
 
@@ -91,13 +94,18 @@
 ## 7. 回滚（实际关停步骤 + 沙箱演练 DB 约束）
 
 实际关停（按序执行，先止血后恢复）：
-- [ ] 1. 关真实支付：`PAYMENT_PROVIDER` 切回 mock 且 `ALLOW_MOCK_PAYMENTS=false`（或关闭下单入口），重启 billing-service；验证新建单被拒、已支付订单履约与回调处理不受影响、迟到队列只入队不自动履约。
+- [ ] 1. 关真实支付（二选一，部署前选定并写死在本清单，演练按选定方案执行）：
+  - **禁止**把 `PAYMENT_PROVIDER` 切回 mock 关停：`mock`+`ALLOW_MOCK_PAYMENTS=false` 会被启动守卫拒绝（billing 起不来），`mock`+`true` 公网组合同样被拒；关停期间保持 `PAYMENT_PROVIDER=epay/xunhu`、`ALLOW_MOCK_PAYMENTS=false` 不变。
+  - 方案 A（kill switch）：新增 `PAYMENTS_ENABLED` 开关（**当前代码尚无此开关，选 A 须部署前先实现**：配置项+`/api/pay/create` 与 `/api/pay/resume` 关闭时拒绝建单/续付并审计+测试，回调 `/api/pay/notify/*` 不受开关影响）；关停=置 `PAYMENTS_ENABLED=false` 重启 billing。未实现前不得选 A 或宣称可一键关停。
+  - 方案 B（Caddy 封下单，现可执行）：Caddy 对 `/api/pay/create` 与 `/api/pay/resume` 加 `handle` 直接 `respond 503`（维护文案），`caddy validate` 后 reload；`/api/pay/notify/*` 保持反代可达，渠道重试正常履约/入迟到队列；会员页公告暂停充值。恢复=摘除 503 handle 并 reload，小额建单验证。
+  - 验证（两方案同）：新建单与续付被拒、已支付订单履约与回调处理不受影响、迟到队列只入队不自动履约；证据留存拒绝响应与回调入账/入队记录。
 - [ ] 2. 止流量：Caddy 切回维护页/上一版本配置或摘除域名解析，切流量前先公告；保留 `/api/pay/*` 回调可达以便渠道重试落迟到队列，不直接断回调。
 - [ ] 3. 停写：停 billing-service 与 litellm 扣费路径（或置只读），确认无在途履约/扣费事务后再动 DB。
 - [ ] 4. 代码/配置回滚到上一 main 与上一版 `.env`（脱敏 diff 存档），重启后复验登录、`/api/vip/me`、账本只读查询、悬浮球。
-- [ ] 5. DB 恢复（仅确需时）：用部署前备份恢复，恢复前先对现状再做一次备份留证；恢复后核对订单/账本/权益行数与关键余额抽查，对账差异登记人工处置，不静默覆盖已支付订单。
+- [ ] 5. DB 恢复（仅确需时，约束写死）：用部署前备份恢复，恢复前先对现状再做一次备份留证；恢复后核对订单/账本/权益行数与关键余额抽查，对账差异登记人工处置，不静默覆盖已支付订单。**硬约束**：①恢复前必须已停写（第 3 步完成）且关停方案已生效；②恢复目标路径/连接串打印核对无误才执行，目标不明确立即中止；③只恢复到部署前备份点，备份点之后的已支付订单靠回调重放/迟到队列/人工对账补齐，禁止为赶进度跳过对账直接开流量；④恢复后先只读验证（登录、`/api/vip/me`、账本查询）再逐步恢复流量与支付，支付恢复须重新走第 6 项第二层确认口径同步小光。
 
-沙箱演练 DB 约束（演练不得触碰生产数据）：
-- [ ] 恢复演练只在沙箱/临时实例与沙箱 DB 上做，`DATABASE_URL`/`DATA_ROOT` 指向沙箱目录，演练前打印并核对目标路径，禁止对生产 DB 执行恢复/覆盖类命令。
+回滚演练（必做，部署前完成，未演练不得部署）：
+- [ ] 在沙箱按选定关停方案（A 或 B）完整演练一遍关停→验证（建单拒、回调通）→恢复→小额建单验证，记录每步耗时与命令，演练脚本/命令存档可复用。
+- [ ] 沙箱演练 DB 约束（演练不得触碰生产数据）：恢复演练只在沙箱/临时实例与沙箱 DB 上做，`DATABASE_URL`/`DATA_ROOT` 指向沙箱目录，演练前打印并核对目标路径，禁止对生产 DB 执行恢复/覆盖类命令。
 - [ ] 演练备份用脱敏或沙箱生成数据；如用生产备份副本演练，须加密存放、演练后销毁，`.env` 与密钥不随备份副本扩散。
-- [ ] 演练结论（恢复时长、integrity_check、行数核对）存档后，才算第 5 项备份演练通过；未演练不得宣称可回滚。
+- [ ] 演练结论（关停/恢复时长、integrity_check、行数核对）存档后，才算第 5 项备份演练与本项回滚演练通过；未演练不得宣称可回滚、不得部署。
