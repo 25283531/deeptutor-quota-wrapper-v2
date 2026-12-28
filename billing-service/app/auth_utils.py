@@ -35,7 +35,7 @@ _JWT_DIGESTS = {
     "HS512": hashlib.sha512,
 }
 _JWT_LEEWAY_SECONDS = 30
-_COOKIE_NAMES = ("pb_auth", "deeptutor_token", "access_token", "auth_token", "token", "session")
+_COOKIE_NAMES = ("dt_token", "pb_auth", "deeptutor_token", "access_token", "auth_token", "token", "session")
 
 
 def _b64url_decode(segment: str) -> bytes:

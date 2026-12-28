@@ -2,14 +2,14 @@
 
 > 适用：`25283531/deeptutor-quota-wrapper-v2` 首次部署 / 切流量 / 开真实支付前。
 > 原则：逐项打勾、证据留存（命令输出/截图/日志存档到运维记录）、任一门槛未过不部署不开真实支付。
-> 基线：main `8ab59d9`（批0→1→H1→H2→H3→2→3 + 两次热修全合并）。
+> 基线：main `35a76ba`（批0→1→H1→H2→H3→2→3 + 两次热修 + PR #13 disabled 全合并）；批N0 临时修复入仓后以 N0 合并点为准。
 
 ## 1. 真实镜像冒烟（锁定 digest）
 
 - [ ] 拉取锁定镜像并核对 digest（目标服务器 GHCR 已实测可达，仍须预拉全量并核 digest，拉取失败才走 CCR 中转/离线包备选）：`docker pull ghcr.io/hkuds/deeptutor:1.7.7@sha256:288c5a731cfbeed951a5676101372ef076db789cd1858e1ced6e9b84086af594`，`docker images --digests` 与 compose/.env 一致。
 - [ ] 沙箱起全栈（mock 支付 + mock 上游或沙箱 key，**不用假 key 冒充真实上游**：上游指向本地 mock 服务或渠道沙箱，`UPSTREAM_OPENAI_API_KEY` 只填沙箱 key）：`docker compose up -d`，各服务 healthcheck 全绿。
 - [ ] billing 不可达 fail-closed 实测：沙箱内停 billing-service 后发起新的模型调用（chat/WS），须被拒绝（不放行、不扣费）；已开始的流式可完成，非模型页面不受影响；恢复 billing 后新调用恢复正常且账本无幽灵扣费。证据留存拒绝响应与账本查询。
-- [ ] 原生登录：真实账号登录 DeepTutor，抓 JWT 解 payload，记录 claim 集合（uid claim 名、exp、iss、aud）与 Cookie 名（预期 `pb_auth`）。
+- [ ] 原生登录：真实账号登录 DeepTutor，抓 JWT 解 payload，记录 claim 集合与 Cookie 名（批N0 机构版实测：Cookie `dt_token`、uid claim=`uid`、无 iss/aud；`DEEPTUTOR_JWT_SECRET` 与 `data/system/auth/auth_secret` 同步核对，`auth.json enabled=true`）。
 - [ ] 守卫路径身份透传：`/api/chat`、`/api/solve`、`/api/research`、`/api/question`、WS 均带签名身份，未登录/伪造头被拒（fail-closed）。
 - [ ] WS 功能路由核对：Caddy `handle /ws*` 直连 deeptutor:8001（不经注入层）；overlay `FEATURE_PATH_MAP` 中 `/ws` 与 `/api/ws` 均登记功能 `chat`（倍率 1.0）；WS token 仅 websocket scope 可用、过期 token 被拒。
 - [ ] 逐功能实测账本标签（chat/solve/research/question 缺一不可）：在真实镜像里逐个功能各跑一轮（走各自真实入口：HTTP 守卫路径或 WS 内触发，以原生实际路由为准），每轮后查账本最新 usage 行，`feature` 须与该功能一致、`feature_multiplier`/`min_charge_applied` 快照正确（research 最低 100、question 最低 50 命中口径），不得落 `legacy`/`unknown`、不得串功能。**特别核对**：若 solve/research/question 实际经 WS 通用通道承载，标签将恒为 `chat`、其倍率与最低消费不生效——出现此情况须登记并部署前处置（改功能识别方式，或书面接受按 chat 计费），不得宣称已逐功能计费。证据：四功能各一轮的账本行（脱敏）与入口路径记录。
@@ -33,8 +33,8 @@
 
 ## 3. iss/aud 填值
 
-- [ ] 按第 1 项抓到的真实 JWT，填 `DEEPTUTOR_JWT_ISSUER` / `DEEPTUTOR_JWT_AUDIENCE` / `DEEPTUTOR_JWT_UID_CLAIM`（实际值，不编造；为空=不校验，不得宣称已校验）。
-- [ ] 重启 billing+overlay，真实登录验 `/api/vip/me` 正常；伪造 iss/aud 的 token 被拒。
+- [ ] 批N0 机构版实测：JWT 无 iss/aud，`DEEPTUTOR_JWT_ISSUER/AUDIENCE` 保持为空=不校验（不得宣称已校验），`DEEPTUTOR_JWT_UID_CLAIM=uid` 两侧一致；将来上游签发带 iss/aud 时再按真实 JWT 填值（不编造）。
+- [ ] 重启 billing+overlay，真实登录验 `/api/vip/me` 正常；填值启用后伪造 iss/aud 的 token 须被拒。
 - [ ] 旧 token 过期后复验一次。
 - 通过标准：真实登录通、伪造拒、日志无误拒。
 - 证据：配置 diff（脱敏）、验证日志。
@@ -85,6 +85,17 @@
 - [ ] 注册赠送实测可关闭：`SIGNUP_BONUS_TOKENS=0` 起栈后新注册/首次建档用户余额为 0（`/api/vip/me` 留证），已建档用户余额不变；恢复赠送须改值重启且只影响之后新建档。
 - [ ] 内存限额按可用 2.3G 收紧（服务器本地 override，不改仓库 compose；限额为上限非预留）：deeptutor 1024m、litellm 576m、billing-service 320m、redis 160m、caddy 64m、frontend-injector 32m（合计约 2.18G），日志 json-file 10m×3，2G swap 仅缓冲；上线巡检 `docker stats`/OOM，触顶先限并发/白名单再谈升配。
 - [ ] 镜像预拉：GHCR 可达口径下窗口前预拉全部锁定 digest 并构建 overlay/billing，`docker images --digests` 逐一核对；失败才走 CCR 私有仓/离线包，改引用须审核且 digest 一致；禁 prune 回滚版。
+
+### 5.2 真实 IP 信任链核查（批N0，先测后定、不放宽）
+
+背景：公网 Caddy（18080）只信 `127.0.0.1/32,::1/128` 的 `CF-Connecting-IP`（`client_ip_headers` 只此一项，不加 XFF）；cloudflared 经宿主机已发布端口入容器时，Caddy 看到的源 IP 可能是 Docker 网桥网关而非回环，真实 IP 可能未被采信，审计/限流/管理员白名单随之失真。**实测回报前，审计/限流真实 IP 正确性视为未验证。**
+
+- [ ] 实测：在服务器看公网 Caddy access log 一次经隧道真实请求的 `remote_ip` 与 `client_ip`（脱敏留证），并核 billing 审计日志同请求 IP。
+- [ ] 判定：`remote_ip=127.0.0.1` 且 `client_ip=`真实公网 IP → 信任链完整，只做下方伪造头实测；两者均为 Docker 网关 IP → 信任链断，按下一项处置，不得先放宽凑合上线。
+- [ ] 处置二选一（经小江审后执行）：① 只信该网关 `/32`（`trusted_proxies static <网关>/32`，`client_ip_headers` 仍只 `CF-Connecting-IP`）；② cloudflared 加入 dtnet 直连公网 Caddy 容器（信任面更小，批N0 倾向此项）。**禁止**放宽到 `private_ranges`、RFC1918 或网关所在 `/24`。
+- [ ] 伪造头实测 5 项（处置后逐项留证）：① 经隧道正常请求，审计 IP=真实公网 IP；② 经隧道伪造 `CF-Connecting-IP`，审计 IP 不变（以 Cloudflare 注入值为准）；③ 经隧道伪造 `X-Forwarded-For`，审计 IP 不变；④ 绕隧道直连公网 18080（应不通/被安全组拦）伪造两头，不产生可信审计 IP；⑤ 管理面 18081 经 SSH 隧道请求，管理员白名单判定与审计 IP 符合预期（公网来源仍 403）。
+- 通过标准：判定结论+处置选择+5 项实测结果齐全存档；未过则登记未验证，限流/审计 IP 口径不得对外宣称。
+- 回滚：恢复处置前 Caddyfile 并 reload，复验隧道正常请求。
 
 ## 6. 两层门槛与两次独立确认
 

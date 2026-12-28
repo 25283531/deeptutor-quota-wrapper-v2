@@ -211,7 +211,7 @@ def test_vip_frontend_static_assets_hardening():
     # widget.js：真实 button、aria-label、safe-area、z-index、暗色/移动端、轻量接口与退避
     assert '<button type="button"' in widget
     assert "aria-label" in widget and "focus-visible" in widget
-    assert "safe-area-inset-right" in widget and "safe-area-inset-bottom" in widget
+    assert "safe-area-inset-right" in widget and "top:76px" in widget  # 批N0 右上定位
     assert "z-index:9999" in widget
     assert "prefers-color-scheme: dark" in widget and "prefers-reduced-motion" in widget
     assert "/api/vip/summary" in widget and "/api/vip/me" not in widget

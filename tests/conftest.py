@@ -31,6 +31,7 @@ BASE_ENV = {
     "PUBLIC_BASE_URL": "http://localhost",
     "DATABASE_URL": "sqlite:///:memory:",
     "DEEPTUTOR_JWT_ALG": "HS256",
+    "DEEPTUTOR_JWT_UID_CLAIM": "sub",
     "IDENTITY_TOKEN_TTL": "60",
     "LEASE_TTL_SECONDS": "300",
     "DEDUCT_MAX_RETRIES": "2",

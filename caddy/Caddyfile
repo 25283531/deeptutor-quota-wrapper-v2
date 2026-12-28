@@ -63,7 +63,7 @@
         reverse_proxy deeptutor:8001
     }
 
-    # DeepTutor 原生前端页面（经由轻量 Nginx 注入右下角额度悬浮球）
+    # DeepTutor 原生前端页面（经由轻量 Nginx 注入右上额度悬浮球）
     handle {
         reverse_proxy frontend-injector:80
     }

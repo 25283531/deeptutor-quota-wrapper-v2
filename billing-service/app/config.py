@@ -178,7 +178,7 @@ DEEPTUTOR_JWT_ALG = os.getenv("DEEPTUTOR_JWT_ALG", "HS256").strip().upper()
 # 存量迁移提醒：切换前须核对原生签发实际 claim；若存量用户 uid 由其他
 # claim 派生，先做 user_id 映射迁移或将本项设为实际 claim 名再上线，
 # 否则同一用户会被拆成新计费主体（余额/订单查不到）。
-DEEPTUTOR_JWT_UID_CLAIM = os.getenv("DEEPTUTOR_JWT_UID_CLAIM", "sub").strip() or "sub"
+DEEPTUTOR_JWT_UID_CLAIM = os.getenv("DEEPTUTOR_JWT_UID_CLAIM", "uid").strip() or "uid"
 # iss/aud 配置化校验（批H2）：配置后必须精确匹配；为空表示不校验
 # iss/aud（原生签发未确认前不误 claim 已校验，见 README 登记口径）。
 DEEPTUTOR_JWT_ISSUER = os.getenv("DEEPTUTOR_JWT_ISSUER", "").strip()
@@ -205,6 +205,9 @@ def _env_int(name: str, default: int) -> int:
 # 白名单内测建议设 0，防任何能访问入口者注册即刷额度；改值只影响
 # 之后新建档用户，不追溯已建档余额。负数/过大由启动守卫拒绝。
 SIGNUP_BONUS_TOKENS = _env_int("SIGNUP_BONUS_TOKENS", 50_000)
+# N1 自助注册开关（批N0 登记）：默认关；N1 实现并过审前设 true
+# 由启动守卫拒绝（fail-closed），防误开半成品注册入口。
+REGISTRATION_ENABLED = os.getenv("REGISTRATION_ENABLED", "false").strip().lower() == "true"
 # 待支付订单有效期（分钟，审计 TTL 放宽：默认 30→120），超时自动关闭，
 # 关闭后不可续付；关闭后到达的成功回调进迟到付款异常队列人工处置
 ORDER_TTL_MINUTES = _env_int("ORDER_TTL_MINUTES", 120)
@@ -504,6 +507,8 @@ def validate_runtime_config() -> None:
             f"SIGNUP_BONUS_TOKENS={SIGNUP_BONUS_TOKENS} 必须在 0~10000000 之间"
             "（0=关闭注册赠送）：请在 .env 中修正后重启"
         )
+    if REGISTRATION_ENABLED:
+        errors.append("REGISTRATION_ENABLED=true 但自助注册（批N1）尚未实现/过审：请保持 false，N1 合并后再开启")
     if not (1 <= ORDER_TTL_MINUTES <= 1440):
         errors.append(f"ORDER_TTL_MINUTES={ORDER_TTL_MINUTES} 必须在 1~1440 分钟之间：请在 .env 中修正（如 120）后重启")
 
