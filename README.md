@@ -365,8 +365,27 @@
 - **身份契约**：登录 Cookie 为 `dt_token`（billing 与 overlay 名单首位，旧 `pb_auth` 等兼容保留）；canonical uid claim 为 `uid`（`DEEPTUTOR_JWT_UID_CLAIM` 默认 `uid`，两侧一致）；机构版 JWT 无 `iss`/`aud`，`DEEPTUTOR_JWT_ISSUER/AUDIENCE` 保持为空=不校验，**不宣称已校验 iss/aud**，将来上游签发带 iss/aud 再填值启用精确匹配。
 - **悬浮球**：右上定位 `top:76px`（避开原生顶栏），右下旧定位废止。
 - **compose/Dockerfile**：修复 environment 列表内注释行 bug（`- # ...` 会生成空环境项）；billing Dockerfile 支持可选 `PIP_INDEX_URL` build-arg（国内 PyPI 镜像，默认官方源）。
-- **N1 开关默认关**：`REGISTRATION_ENABLED=false`（compose/.env.example 默认），N1 自助注册实现过审前设 `true` 启动拒绝（fail-closed）；真实支付保持 `PAYMENT_PROVIDER=disabled` 不变。
-- **真实 IP 信任链（先测后定、不放宽）**：公网 Caddy 只信回环的 `CF-Connecting-IP`，cloudflared 经宿主机端口入容器时源 IP 可能为 Docker 网桥网关，真实 IP 可能未被采信、审计/限流失真——**核查结论未回前不宣称真实 IP 已通**。判定与处置见 [docs/PREDEPLOY.md](docs/PREDEPLOY.md) 5.2：先看 Caddy access log `remote_ip`/`client_ip` 实测，修复二选一（只信网关 /32，或 cloudflared 入 dtnet 直连公网 Caddy）经小江审，禁止放宽到 `private_ranges`/RFC1918/`/24`。
+- **N1 开关默认关**：`REGISTRATION_ENABLED=false`（compose/.env.example 默认）；真实支付保持 `PAYMENT_PROVIDER=disabled` 不变。
+
+### 自助注册 + 注册赠送（批N1，邀请制）
+
+- **口径**：D1 保留 Access 邀请制先行，本层再叠邀请码（`REGISTRATION_INVITE_CODES`，只存服务器 `.env`）；D2 赠送 `SIGNUP_BONUS_TOKENS`（默认 50,000）+ `SIGNUP_BONUS_EXPIRE_DAYS=30` 天过期 + 邮箱验证后发放；D3 自建图形验证码（点阵像素 SVG、无明文字符，一次性、5 分钟）+ IP/邮箱限流（`POST /api/register` 与 captcha/verify 同属 register 限流组 10 次/60 秒/IP）。
+- **开关默认关、开启 fail-closed + 真实 IP 硬门槛**：`REGISTRATION_ENABLED=true` 须同时配齐邀请码、`DEEPTUTOR_INTERNAL_URL`+`DEEPTUTOR_ADMIN_TOKEN`（上游建号管理员服务账号，只存服务器 `.env` 600）、`SMTP_HOST`/`SMTP_FROM`（邮箱验证），且真实 IP 信任链已按 PREDEPLOY 5.2 判定+伪造头 5 项实测全过存档后设 `REGISTRATION_REAL_IP_VERIFIED=true`；缺任一启动拒绝，**真实 IP 未闭环不得以降级口径开启注册**。上游建号/查号契约（`POST/GET /api/auth/users`，Bearer 管理员令牌）**开启前须在服务器实测核对**，未核对不得开启。
+- **流程**：验证码+邀请码+限流 → 预登记 `creating` 记录 → 上游建号（密码不落库不记审计；首次上游已存在 409 标 `failed` 不发赠送防冒领；建号结果不明保持 `creating` 可重试续跑绑定，查不到 uid 置 `orphan` 人工对账，不留无主孤儿）→ 验证邮件（24h 链接、token 只存哈希）→ 验证后赠送走 entitlement 事件（`signup_bonus`，带过期）+ token ledger 入账；注册开启时建档不预发赠送防双发。邮箱幂等：重复注册 409、未验证重发验证邮件。Caddy 显式路由 `/api/register`+`/api/register/*` 到 billing（排在 `/api/*` 上游通配之前）。
+- **赠送池与 kill switch**：`SIGNUP_BONUS_DAILY_CAP_TOKENS`（默认 250 万/日）+ `SIGNUP_BONUS_TOTAL_CAP_TOKENS`（默认/硬上限 500 万，配置超过或设 0 启动拒绝），池子校验与入账在控制行锁内原子完成（防并发超发/双发，锁竞争 503 可重试）；超限 `bonus_pending`，管理员 `POST /api/admin/registration/bonus/retry` 补发。kill switch 三路：`REGISTRATION_KILL_SWITCH=true`、管理员 `POST /api/admin/registration/kill`、`REGISTRATION_MAX_PER_HOUR`（默认 100）单小时超量自动触发（审计留痕，人工解除）；**kill switch/注册关闭期间 verify 停发且不消费 token、bonus_pending 补偿同步禁用（503）**，解除后原链接/补发恢复。
+- **过期回收（分账）**：赠送到期 lazy 回收，usage 按 FIFO 先扣最早到期赠送桶，只扣赠送桶到期剩余且不超过余额——已消耗不追扣、付费买入额度不误扣，ledger `signup_bonus_expire` 留痕。
+- **真实 IP 未闭环=注册硬门槛未过**：2026-12-28 实测全 `172.22.0.1` 未修复（见 PREDEPLOY 5.2），`REGISTRATION_REAL_IP_VERIFIED` 保持 `false`，注册不得开启；修复+伪造头实测存档后才可设 `true`。不放宽信任凑合。
+- **N1 exit criteria**：
+  - [x] 开关默认关 503；开启配置不全启动拒绝（邀请码/上游/SMTP）
+  - [x] 邀请码/验证码/邮箱限流/邮箱幂等/上游已存在不发赠送
+  - [x] 邮箱验证后赠送走 entitlement+ledger 带 30 天过期、过期回收未用
+  - [x] 赠送池原子发放+总盘 500 万硬上限；kill switch env/管理员/自动三路，verify 不消费 token、pending 补偿同步禁用
+  - [x] POST /api/register 限流、验证码点阵非明文、Caddy /api/register* 路由 billing、过期 FIFO 分账
+  - [x] 真实 IP 硬门槛：未验证开启注册启动拒绝（实测全 172.22.0.1 未闭环，PREDEPLOY 5.2）
+  - [x] 全量测试通过
+  - [ ] CI 以最新 head 绿
+  - [ ] 小江审核通过后由小光验收合并；开启注册前上游建号契约服务器实测
+- **真实 IP 信任链（先测后定、不放宽）**：公网 Caddy 只信回环的 `CF-Connecting-IP`，cloudflared 经宿主机端口入容器时源 IP 可能为 Docker 网桥网关，2026-12-28 服务器实测 `remote_ip`/`client_ip` 全为 `172.22.0.1`（Docker 网桥网关），真实 IP 未被采信、审计/限流失真，**未修复、未闭环，不宣称真实 IP 已通**。判定与处置见 [docs/PREDEPLOY.md](docs/PREDEPLOY.md) 5.2：先看 Caddy access log `remote_ip`/`client_ip` 实测，修复二选一（只信网关 /32，或 cloudflared 入 dtnet 直连公网 Caddy）经小江审，禁止放宽到 `private_ranges`/RFC1918/`/24`。
 
 ## 支付关闭模式（PAYMENT_PROVIDER=disabled）
 

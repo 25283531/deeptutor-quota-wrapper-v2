@@ -242,6 +242,43 @@ class AuditLog(Base):
     created_at = Column(DateTime(timezone=True), default=utcnow, nullable=False, index=True)
 
 
+class RegistrationRecord(Base):
+    """批N1 注册记录：邮箱幂等、验证状态、赠送发放/过期。密码不落库。"""
+
+    __tablename__ = "registration_records"
+    __table_args__ = (
+        Index("uq_registration_email", "email", unique=True),
+        Index("ix_registration_status_created", "status", "created_at"),
+        Index("ix_registration_bonus_granted", "bonus_granted_at"),
+    )
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    email = Column(String(254), nullable=False, index=True)
+    user_id = Column(String(128), nullable=True, index=True)
+    # creating | pending_verification | active | bonus_pending | orphan | failed
+    status = Column(String(32), default="pending_verification", nullable=False)
+    verification_token_hash = Column(String(64), nullable=True)
+    verification_expires_at = Column(DateTime(timezone=True), nullable=True)
+    email_verified_at = Column(DateTime(timezone=True), nullable=True)
+    bonus_tokens = Column(Integer, default=0, nullable=False)
+    bonus_granted_at = Column(DateTime(timezone=True), nullable=True)
+    bonus_expires_at = Column(DateTime(timezone=True), nullable=True)
+    ip = Column(String(64), nullable=True)
+    created_at = Column(DateTime(timezone=True), default=utcnow, nullable=False)
+    updated_at = Column(DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False)
+
+
+class RegistrationControl(Base):
+    """批N1 注册 kill switch 单行控制表（管理员/异常自动触发）。"""
+
+    __tablename__ = "registration_control"
+
+    id = Column(Integer, primary_key=True)
+    killed = Column(Boolean, default=False, nullable=False)
+    reason = Column(String(255), nullable=True)
+    updated_at = Column(DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False)
+
+
 # 批1（与 H1 订单字段一次设计）新增列：表 -> 列名，迁移时逐列幂等补齐
 _MIGRATION_COLUMNS = {
     "payment_orders": (
@@ -272,6 +309,16 @@ def migrate_db(bind_engine=None):
     """
     eng = bind_engine or engine
     Base.metadata.create_all(bind=eng)
+    # 批N1：播种注册控制单行（kill switch + 赠送池原子锁行），幂等
+    with eng.begin() as _conn:
+        _exists = _conn.execute(
+            text("SELECT id FROM registration_control WHERE id = 1")
+        ).first()
+        if _exists is None:
+            _conn.execute(text(
+                "INSERT INTO registration_control (id, killed, updated_at) "
+                "VALUES (1, false, CURRENT_TIMESTAMP)"
+            ))
     insp = sa_inspect(eng)
     tables = set(insp.get_table_names())
     with eng.begin() as conn:

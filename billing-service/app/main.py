@@ -33,7 +33,7 @@ from fastapi.responses import (
 )
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import case, text, update
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 
 from .auth_utils import (
@@ -69,12 +69,14 @@ from .database import (
     InternalNonce,
     LatePaymentCase,
     PaymentOrder,
+    RegistrationRecord,
     SessionLocal,
     TokenLedger,
     UserQuota,
     engine,
     init_db,
 )
+from . import registration as reg
 from .membership import (
     apply_tier_entitlement,
     describe_tier_status,
@@ -639,7 +641,8 @@ def get_or_create_user(db: Session, user_id: str) -> UserQuota:
             tier="free",
             # 注册赠送 env 可关（SIGNUP_BONUS_TOKENS=0，读 cfg 现值）；
             # TierPolicy.signup_bonus_tokens 仅为目录口径默认值说明
-            token_balance=cfg.SIGNUP_BONUS_TOKENS,
+            # 批N1：注册开启时赠送只走邮箱验证后 ledger 入账，建档不预发防双发
+            token_balance=0 if cfg.REGISTRATION_ENABLED else cfg.SIGNUP_BONUS_TOKENS,
             total_used_tokens=0,
         )
         db.add(user)
@@ -666,7 +669,14 @@ def get_or_create_user(db: Session, user_id: str) -> UserQuota:
                 except IntegrityError:
                     db.rollback()
                     user = _lock_user_row(db, user_id) or user
+            # 批N1：赠送过期分账回收（lazy）；回收 0 时事件状态亦变更，须提交
+            reg.expire_signup_bonuses(db, user)
+            if db.dirty or db.new:
+                db.commit()
         else:
+            reg.expire_signup_bonuses(db, user)
+            if db.dirty or db.new:
+                db.commit()
             # 到期/缺到期时间的付费等级统一归一为 free（查询/读写路径一致投影）
             normalized_tier, normalized_exp = normalize_tier(user.tier, user.tier_expires_at)
             if tier_changed(user.tier, user.tier_expires_at, normalized_tier, normalized_exp):
@@ -1361,6 +1371,221 @@ def internal_refresh_slot(req: ReleaseSlotRequest, request: Request):
 
 
 # -------------------- 静态页面与悬浮球脚本 --------------------
+
+
+# -------------------- 批N1 自助注册（邀请制，开关默认关） --------------------
+
+class RegisterRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    email: str
+    password: str = Field(min_length=8, max_length=128)
+    invite_code: str
+    captcha_id: str
+    captcha_answer: str
+
+
+class RegistrationKillRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    killed: bool
+    reason: str = ""
+
+
+class RegistrationBonusRetryRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    email: str
+
+
+def _registration_unavailable(db: Session) -> Optional[str]:
+    if not cfg.REGISTRATION_ENABLED:
+        return "registration disabled"
+    if reg.kill_switch_active(db):
+        return "registration temporarily closed"
+    return None
+
+
+@app.get("/api/register/captcha")
+def register_captcha(db: Session = Depends(get_db)):
+    if _registration_unavailable(db):
+        raise HTTPException(status_code=503, detail="注册暂未开放")
+    cid, svg = reg.new_captcha()
+    return {"captcha_id": cid, "captcha_svg": svg}
+
+
+@app.post("/api/register")
+def register(req: RegisterRequest, request: Request, db: Session = Depends(get_db)):
+    _require_csrf(request)
+    if _registration_unavailable(db):
+        raise HTTPException(status_code=503, detail="注册暂未开放")
+    email = reg.normalize_email(req.email)
+    if not reg.valid_email(email):
+        raise HTTPException(status_code=400, detail="邮箱格式不正确")
+    if not reg.captcha_ok(req.captcha_id, req.captcha_answer):
+        raise HTTPException(status_code=400, detail="验证码不正确或已过期")
+    if not reg.invite_code_ok(req.invite_code):
+        record_audit(db, request, "register", "register.rejected", email, "bad invite code")
+        db.commit()
+        raise HTTPException(status_code=403, detail="邀请码不正确")
+    # 同邮箱限流（IP 限流由中间件 register 组承担）
+    allowed, _retry = rate_limiter.hit(f"register-email:{email}", 3, 3600)
+    if not allowed:
+        raise HTTPException(status_code=429, detail="该邮箱注册尝试过多，请稍后再试")
+    existing = db.query(RegistrationRecord).filter(RegistrationRecord.email == email).first()
+    if existing is not None:
+        # 邮箱幂等：不重复建号、不重复发赠送；未验证可重发验证邮件
+        if existing.status == "pending_verification":
+            _send_verification(db, request, existing)
+            return {"status": "pending_verification", "detail": "验证邮件已重发"}
+        if existing.status in ("creating", "orphan"):
+            # 上游孤儿恢复：预登记记录证明此前建号尝试，续跑绑定/重建
+            return _complete_registration(db, request, existing, req.password,
+                                          allow_exists_bind=True)
+        raise HTTPException(status_code=409, detail="该邮箱已注册，请直接登录")
+    # 异常量自动 kill switch（防刷爆赠送池/上游）
+    if reg.recent_registration_count(db, hours=1) >= cfg.REGISTRATION_MAX_PER_HOUR:
+        reg.set_kill_switch(db, True, "auto: hourly registration cap")
+        record_audit(db, request, "register", "register.auto_killed", email,
+                     f"hourly cap {cfg.REGISTRATION_MAX_PER_HOUR}")
+        db.commit()
+        raise HTTPException(status_code=503, detail="注册暂时关闭，请稍后再试")
+    # 预登记（防上游孤儿）：先落 creating 记录再调上游建号；进程崩溃/
+    # 响应丢失/落库失败时记录可追溯，凭同邮箱重试续跑绑定，不留无主账号
+    record = RegistrationRecord(
+        email=email, user_id=None, status="creating",
+        bonus_tokens=cfg.SIGNUP_BONUS_TOKENS, ip=_client_ip(request),
+    )
+    db.add(record)
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="该邮箱已注册，请直接登录")
+    db.refresh(record)
+    return _complete_registration(db, request, record, req.password,
+                                  allow_exists_bind=False)
+
+
+def _complete_registration(db: Session, request: Request,
+                           record: RegistrationRecord, password: str,
+                           allow_exists_bind: bool):
+    """上游建号并绑定 uid 到预登记记录，成功转 pending_verification。
+
+    allow_exists_bind=False（首次）：上游已存在=存量账号，记录标 failed、
+    409 不发赠送防冒领。True（creating/orphan 续跑）：上游已存在视为
+    此前建号成功未落 uid，按邮箱查 uid 绑定；查不到置 orphan 人工对账。
+    上游不可达/5xx 结果不明：保持 creating 可重试，不标 failed。
+    """
+    email = record.email
+    try:
+        uid = reg.create_upstream_user(email, password)
+    except reg.UpstreamExists:
+        if not allow_exists_bind:
+            record.status = "failed"
+            record_audit(db, request, "register", "register.rejected", email,
+                         "upstream exists")
+            db.commit()
+            raise HTTPException(status_code=409, detail="该邮箱已注册，请直接登录")
+        try:
+            uid = reg.lookup_upstream_user(email)
+        except RuntimeError:
+            record.status = "orphan"
+            record_audit(db, request, "register", "register.upstream_orphan",
+                         email, "exists but uid lookup failed")
+            db.commit()
+            raise HTTPException(status_code=502,
+                                detail="注册服务暂不可用，请稍后再试")
+    except RuntimeError:
+        record.status = "creating"
+        record_audit(db, request, "register", "register.upstream_failed", email, "")
+        db.commit()
+        raise HTTPException(status_code=502, detail="注册服务暂不可用，请稍后再试")
+    record.user_id = uid
+    record.status = "pending_verification"
+    record_audit(db, request, "register", "register.created", email, f"uid={uid}")
+    db.commit()
+    _send_verification(db, request, record)
+    return {"status": "pending_verification", "detail": "请查收验证邮件，验证后赠送入账"}
+
+def _send_verification(db: Session, request: Request, record: RegistrationRecord) -> None:
+    token = secrets.token_urlsafe(32)
+    record.verification_token_hash = reg._hash(token)
+    record.verification_expires_at = datetime.now(timezone.utc) + timedelta(hours=24)
+    db.commit()
+    try:
+        reg.send_verification_email(record.email, token)
+    except Exception:
+        record_audit(db, request, "register", "register.verify_mail_failed", record.email, "")
+        db.commit()
+
+
+@app.get("/api/register/verify")
+def register_verify(token: str, request: Request, db: Session = Depends(get_db)):
+    # kill switch/注册关闭时 verify 同步停发（限流走 register 组，见
+    # rate_limit）：503 且不消费 token，解除后原链接仍可验证
+    if _registration_unavailable(db):
+        raise HTTPException(status_code=503, detail="注册暂未开放，请稍后再试")
+    record = (
+        db.query(RegistrationRecord)
+        .filter(RegistrationRecord.verification_token_hash == reg._hash(token or ""))
+        .first()
+    )
+    now = datetime.now(timezone.utc)
+    if record is None or record.verification_expires_at is None or \
+            ensure_utc(record.verification_expires_at) < now:
+        raise HTTPException(status_code=400, detail="验证链接无效或已过期，请重新注册获取")
+    if record.email_verified_at is None:
+        record.email_verified_at = now
+    record.verification_token_hash = None
+    record.verification_expires_at = None
+    try:
+        granted = reg.grant_signup_bonus(db, record)
+    except OperationalError:
+        db.rollback()  # 池子锁竞争：token 未消费，可重试，不超发
+        raise HTTPException(status_code=503, detail="系统繁忙，请稍后重试验证链接")
+    if not granted:
+        record.status = "bonus_pending"
+    record_audit(db, request, "register", "register.verified", record.email,
+                 f"bonus_granted={granted} tokens={record.bonus_tokens}")
+    db.commit()
+    return {
+        "status": record.status,
+        "bonus_tokens": record.bonus_tokens if granted else 0,
+        "detail": "邮箱验证成功，赠送已入账" if granted else "邮箱验证成功，赠送待补发",
+    }
+
+
+@app.post("/api/admin/registration/kill", dependencies=[Depends(verify_admin)])
+def admin_registration_kill(req: RegistrationKillRequest, request: Request,
+                            db: Session = Depends(get_db)):
+    reg.set_kill_switch(db, req.killed, req.reason)
+    record_audit(db, request, "admin", "register.kill_switch", "",
+                 f"killed={req.killed} reason={req.reason}")
+    db.commit()
+    return {"killed": req.killed}
+
+
+@app.post("/api/admin/registration/bonus/retry", dependencies=[Depends(verify_admin)])
+def admin_registration_bonus_retry(req: RegistrationBonusRetryRequest, request: Request,
+                                   db: Session = Depends(get_db)):
+    # pending 补偿禁用：注册关闭/kill switch 期间 bonus_pending 补发同步
+    # 停发（紧急停发须真停），解除后管理员再补发
+    if _registration_unavailable(db):
+        raise HTTPException(status_code=503, detail="注册已关闭/kill switch 期间禁止赠送补发")
+    email = reg.normalize_email(req.email)
+    record = db.query(RegistrationRecord).filter(RegistrationRecord.email == email).first()
+    if record is None or record.email_verified_at is None:
+        raise HTTPException(status_code=404, detail="无已验证的注册记录")
+    try:
+        granted = reg.grant_signup_bonus(db, record)
+    except OperationalError:
+        db.rollback()
+        raise HTTPException(status_code=503, detail="系统繁忙，请稍后重试补发")
+    record_audit(db, request, "admin", "register.bonus_retry", email, f"granted={granted}")
+    db.commit()
+    return {"status": record.status, "granted": granted}
+
 
 @app.get("/vip")
 def vip_portal():
