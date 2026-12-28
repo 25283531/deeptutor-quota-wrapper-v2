@@ -92,6 +92,18 @@ def feature_for_path(path: str) -> str:
     return "unknown"
 
 
+def feature_for_outbound(path: str, current: str = "") -> str:
+    """真向量化打标（小江 N2 必改）：只有实际打到 OpenAI 兼容
+    /embeddings 端点的出站调用才标 embedding；知识库写请求内
+    的 chat 等调用不再被整包误标 embedding（倍率/统计失真），
+    后台异步向量化（无请求上下文）只要走 /embeddings 也能标上。
+    """
+    p = (path or "").rstrip("/").lower()
+    if p.endswith("/embeddings"):
+        return "embedding"
+    return current or ""
+
+
 ALLOW_ANONYMOUS = os.getenv("QUOTA_ALLOW_ANONYMOUS", "false").lower() == "true"
 ANONYMOUS_USER_ID = os.getenv("QUOTA_ANONYMOUS_USER_ID", "anonymous")
 
@@ -312,11 +324,16 @@ async def _check_quota_pre_request(user_id: str, feature: str = "") -> tuple[boo
         _bypass_hook.reset(token)
 
 
-async def _check_storage_pre_write(user_id: str, incoming_bytes: int) -> tuple[bool, str]:
+class StorageReservationExceeded(Exception):
+    """流式写入超过 billing 预留上限，中止本次写入。"""
+
+
+async def _check_storage_pre_write(user_id: str, incoming_bytes: int) -> tuple[bool, str, int]:
     """批N2 存储写前预检：billing 不可达 fail-closed 拒绝新增
-    （存量读/删不经此路径）。incoming_bytes 取 Content-Length，
-    缺失（chunked）按 0 预检当前用量+总闸，单请求上限由 Caddy
-    request_body 10MB 兜底（登记残余）。"""
+    （存量读/删不经此路径）。返回 (allowed, reason, 预留上限)。
+    incoming_bytes 取 Content-Length；缺失（chunked）按 0 预检，
+    但预留上限（配额余量∩embedding 余额）由中间件流式计数
+    强制，超顶中止，不再整包放行（小江 N2 必改）。"""
     import httpx
 
     token = _bypass_hook.set(True)
@@ -335,11 +352,17 @@ async def _check_storage_pre_write(user_id: str, incoming_bytes: int) -> tuple[b
             )
             if resp.status_code == 200:
                 data = resp.json()
-                return bool(data.get("allowed", False)), data.get("reason", "")
-            return False, f"计费服务异常 (HTTP {resp.status_code})"
+                cap = data.get("reservation_bytes")
+                # 旧版 billing 无预留字段时降级：有声明长度按声明
+                # 长度封顶，无声明长度（chunked）拒绝（fail-closed，
+                # 不按无限放行）
+                if not isinstance(cap, int) or isinstance(cap, bool) or cap < 0:
+                    cap = incoming_bytes if incoming_bytes > 0 else -1
+                return bool(data.get("allowed", False)), data.get("reason", ""), cap
+            return False, f"计费服务异常 (HTTP {resp.status_code})", 0
     except Exception as exc:
         logger.warning("存储预检失败，fail-closed 拒绝新增: %s", exc)
-        return False, "计费服务暂不可用，暂停新增上传，请稍后再试"
+        return False, "计费服务暂不可用，暂停新增上传，请稍后再试", 0
     finally:
         _bypass_hook.reset(token)
 
@@ -369,18 +392,51 @@ class QuotaContextASGIMiddleware:
                 incoming = int(headers.get("content-length") or 0)
             except ValueError:
                 incoming = 0
-            allowed, reason = await _check_storage_pre_write(user_id, incoming)
-            if not allowed:
+            allowed, reason, cap = await _check_storage_pre_write(user_id, incoming)
+            if not allowed or cap < 0:
                 await self._reject(scope_type, send, 507,
                                    reason or "存储配额不足，新增已冻结",
                                    code="STORAGE_QUOTA_EXCEEDED")
                 return
-            # 向量化成本计入额度：本请求内 LLM/embedding 调用打
-            # feature=embedding 标签（billing 按倍率 1.0 扣减入账）
+            # 预留流式中止（小江 N2 必改）：按 billing 预留上限
+            # 流式计数请求体，chunked 无 Content-Length 或声明
+            # 长度造假时超顶即中止，不等整包落盘后才发现超限。
+            # 已写入的半成品不自动删（冻结不删口径），下次扫描
+            # 核算计入用量。
+            seen = 0
+            response_started = False
+
+            async def counting_receive():
+                nonlocal seen
+                message = await receive()
+                if message.get("type") == "http.request":
+                    seen += len(message.get("body") or b"")
+                    if seen > cap:
+                        raise StorageReservationExceeded(
+                            f"streamed {seen} > reservation {cap}")
+                return message
+
+            async def tracking_send(message):
+                nonlocal response_started
+                if message.get("type") == "http.response.start":
+                    response_started = True
+                await send(message)
+
+            # 真向量化打标：本请求不再整包标 embedding，出站
+            # /embeddings 调用由 feature_for_outbound 单独打标
             ctx_token = current_user_id.set(user_id)
-            feat_token = current_feature.set("embedding")
+            feat_token = current_feature.set("")
             try:
-                await self.app(scope, receive, send)
+                await self.app(scope, counting_receive, tracking_send)
+            except StorageReservationExceeded:
+                logger.warning(
+                    "存储预留流式中止 user=%s seen=%s cap=%s", user_id, seen, cap)
+                if response_started:
+                    raise  # 响应已开始，只能断流
+                await self._reject(scope_type, send, 507,
+                                   "本次上传超过存储配额预留上限，已中止"
+                                   "（存量不受影响）",
+                                   code="STORAGE_QUOTA_EXCEEDED")
             finally:
                 current_feature.reset(feat_token)
                 current_user_id.reset(ctx_token)
@@ -451,7 +507,9 @@ def _patch_httpx():
         if host in LLM_PROXY_HOSTS:
             uid = current_user_id.get()
             if uid:
-                token = _make_identity_token(uid, current_feature.get())
+                token = _make_identity_token(
+                    uid, feature_for_outbound(
+                        request.url.path, current_feature.get()))
                 if token:
                     request.headers["X-DT-Internal-Identity"] = token
 

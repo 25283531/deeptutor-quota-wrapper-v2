@@ -45,7 +45,10 @@ def scan_user_usage(root: str, user_id: str) -> Optional[Tuple[int, int]]:
     """扫描用户目录实际占用（字节, 文件数），含索引文件。
 
     root 不存在/为空返回 None（未核算，不伪造 0）；用户目录不存在
-    返回 (0, 0)。符号链接不跟随（防链出扫描根重复计数/穿越）。
+    同样返回 None（小江 N2 必改：核算零值不覆盖——目录缺失多为
+    挂载未就绪/uid 口径不符，伪造 0 会抹掉已记录用量解冻超限
+    用户）；目录存在但为空才是确认的 (0, 0)。符号链接不跟随
+    （防链出扫描根重复计数/穿越）。
     """
     if not root or not os.path.isdir(root):
         return None
@@ -53,7 +56,7 @@ def scan_user_usage(root: str, user_id: str) -> Optional[Tuple[int, int]]:
     if target is None:
         return None
     if not target.is_dir():
-        return (0, 0)
+        return None
     total = 0
     count = 0
     for dirpath, dirnames, filenames in os.walk(target, followlinks=False):
@@ -100,10 +103,19 @@ def refresh_usage(db, user_id: str, tier: str,
         db.flush()
     scanned = scan_user_usage(cfg.STORAGE_SCAN_ROOT, user_id)
     if scanned is not None:
-        # 扫描为文件系统真相（含删除后释放）；管理员上报仅在无扫描根时用
-        row.used_bytes, row.file_count = scanned
-        row.source = "scan"
-        row.scanned_at = now
+        if scanned == (0, 0) and (int(row.used_bytes or 0) > 0
+                                  or int(row.file_count or 0) > 0) \
+                and row.source == "report":
+            # 核算零值不覆盖（小江 N2 必改）：管理员上报的正用量
+            # 不被一次扫到空目录抹掉（挂载口径/目录迁移期间防误
+            # 解冻）；确已清空由管理员显式上报 0 清除（审计留痕）。
+            # 上次来源为 scan 的零值是文件系统确认的清空，照常覆盖。
+            pass
+        else:
+            # 扫描为文件系统真相（含删除后释放）
+            row.used_bytes, row.file_count = scanned
+            row.source = "scan"
+            row.scanned_at = now
     quota = cfg.storage_quota_bytes(tier)
     if int(row.used_bytes or 0) > quota:
         if row.over_since is None:
@@ -143,27 +155,35 @@ def evaluate(db, user, incoming_bytes: int = 0, incoming_files: int = 1,
         "grace_until": grace_until.isoformat() if grace_until else None,
         "grace_days": cfg.STORAGE_GRACE_DAYS,
         "disk": disk,
+        # 本次写入预留上限（小江 N2 必改）：overlay 流式计数中止
+        # 的硬顶，取配额余量与 embedding 余额可覆盖字节数之小；
+        # chunked 无 Content-Length / 声明长度造假时超顶即中止，
+        # 不再按 incoming=0 放行整包。拒绝时为 0。
+        "reservation_bytes": max(0, min(
+            quota - used,
+            int(user.token_balance or 0)
+            * max(1, cfg.STORAGE_EMBEDDING_BYTES_PER_TOKEN))),
     }
     if disk["triggered"]:
-        result.update(allowed=False, code="DISK_GATE",
+        result.update(allowed=False, reservation_bytes=0, code="DISK_GATE",
                       reason="全站存储已达磁盘总闸阈值，暂停新增上传（存量可读可删）")
         return result
     if used > quota:
-        result.update(allowed=False, code="STORAGE_FROZEN",
+        result.update(allowed=False, reservation_bytes=0, code="STORAGE_FROZEN",
                       reason=(f"存储已超 {user.tier} 档配额，新增已冻结"
                               f"（存量保留不删，宽限 {cfg.STORAGE_GRACE_DAYS} 天；"
                               "删除存量或升级后恢复）"))
         return result
     if used + incoming_bytes > quota:
-        result.update(allowed=False, code="STORAGE_QUOTA_EXCEEDED",
+        result.update(allowed=False, reservation_bytes=0, code="STORAGE_QUOTA_EXCEEDED",
                       reason="本次上传将超过存储配额，已拒绝（存量不受影响）")
         return result
     if files + incoming_files > max_files:
-        result.update(allowed=False, code="STORAGE_FILE_LIMIT",
+        result.update(allowed=False, reservation_bytes=0, code="STORAGE_FILE_LIMIT",
                       reason="文件数将超过档位上限，已拒绝")
         return result
     if embedding_estimate > int(user.token_balance or 0):
-        result.update(allowed=False, code="EMBEDDING_BALANCE",
+        result.update(allowed=False, reservation_bytes=0, code="EMBEDDING_BALANCE",
                       reason="余额不足以覆盖本次向量化（embedding）预估消耗")
         return result
     return result
