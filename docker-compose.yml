@@ -66,6 +66,8 @@ services:
       - LLM_HOST=http://litellm:4000/v1
       - LLM_API_KEY=${LITELLM_MASTER_KEY:?LITELLM_MASTER_KEY required}
       - LLM_MODEL=tutor-fast
+      # N2 存储守卫路径（上游知识库路由服务器实测后按需调整）
+      - STORAGE_GUARD_PATHS=${STORAGE_GUARD_PATHS:-/api/knowledge,/api/kb,/api/v1/knowledge,/api/v1/kb}
     volumes:
       - ${DATA_ROOT:-./data}/deeptutor:/app/data
     healthcheck:
@@ -122,6 +124,17 @@ services:
       - REGISTRATION_KILL_SWITCH=${REGISTRATION_KILL_SWITCH:-false}
       - REGISTRATION_REAL_IP_VERIFIED=${REGISTRATION_REAL_IP_VERIFIED:-false}
       - REGISTRATION_MAX_PER_HOUR=${REGISTRATION_MAX_PER_HOUR:-100}
+      # N2 存储分档：free100MB/pro1GB/max5GB、宽限30天、磁盘80%总闸
+      - STORAGE_QUOTA_FREE_MB=${STORAGE_QUOTA_FREE_MB:-100}
+      - STORAGE_QUOTA_PRO_MB=${STORAGE_QUOTA_PRO_MB:-1024}
+      - STORAGE_QUOTA_MAX_MB=${STORAGE_QUOTA_MAX_MB:-5120}
+      - STORAGE_MAX_FILES_FREE=${STORAGE_MAX_FILES_FREE:-200}
+      - STORAGE_MAX_FILES_PRO=${STORAGE_MAX_FILES_PRO:-2000}
+      - STORAGE_MAX_FILES_MAX=${STORAGE_MAX_FILES_MAX:-10000}
+      - STORAGE_GRACE_DAYS=${STORAGE_GRACE_DAYS:-30}
+      - STORAGE_DISK_GATE_PERCENT=${STORAGE_DISK_GATE_PERCENT:-80}
+      - STORAGE_SCAN_ROOT=${STORAGE_SCAN_ROOT:-/deeptutor-data}
+      - STORAGE_EMBEDDING_BYTES_PER_TOKEN=${STORAGE_EMBEDDING_BYTES_PER_TOKEN:-4}
       - SIGNUP_BONUS_EXPIRE_DAYS=${SIGNUP_BONUS_EXPIRE_DAYS:-30}
       - SIGNUP_BONUS_DAILY_CAP_TOKENS=${SIGNUP_BONUS_DAILY_CAP_TOKENS:-2500000}
       - SIGNUP_BONUS_TOTAL_CAP_TOKENS=${SIGNUP_BONUS_TOTAL_CAP_TOKENS:-5000000}
@@ -157,6 +170,8 @@ services:
       - ${DATA_ROOT:-./data}/billing:/data
       # M-4：与 litellm 共用死信卷，billing 侧重放/终释放接口读写
       - ${DATA_ROOT:-./data}/litellm:/data/litellm
+      # N2：deeptutor 数据只读挂载供存储用量扫描核算（不写上游数据）
+      - ${DATA_ROOT:-./data}/deeptutor:/deeptutor-data:ro
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8090/health', timeout=3)"]
       interval: 15s

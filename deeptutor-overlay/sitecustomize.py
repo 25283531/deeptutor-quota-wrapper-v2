@@ -52,6 +52,28 @@ GUARD_PATH_PREFIXES = tuple(
 # 守卫路径→功能标签映射（批2）：顺序即优先级；/ws 通用通道登记为 chat。
 # 映射表有回归测试，原版改路由先在此暴露。未映射守卫路径功能=unknown，
 # billing 侧 fail-closed 拒绝，不按 1.0 静默通过。
+# 存储守卫路径（批N2）：知识库写路径（POST/PUT/PATCH）写前经 billing
+# /internal/storage/check 服务端预检（配额/冻结/磁盘总闸/embedding
+# 预估），billing 不可达 fail-closed 拒绝新增；GET/DELETE 不经守卫
+# （存量可读可删）。上游实际知识库路由须在服务器实测核对后按需
+# 调整 STORAGE_GUARD_PATHS（逗号分隔前缀），未核对不得宣称全覆盖。
+STORAGE_GUARD_PATHS = tuple(
+    p.strip()
+    for p in os.getenv(
+        "STORAGE_GUARD_PATHS",
+        "/api/knowledge,/api/kb,/api/v1/knowledge,/api/v1/kb",
+    ).split(",")
+    if p.strip()
+)
+_STORAGE_WRITE_METHODS = {"POST", "PUT", "PATCH"}
+
+
+def is_storage_write(path: str, method: str) -> bool:
+    if (method or "").upper() not in _STORAGE_WRITE_METHODS:
+        return False
+    return any(path.startswith(prefix) for prefix in STORAGE_GUARD_PATHS)
+
+
 FEATURE_PATH_MAP = (
     ("/api/research", "research"),
     ("/api/question", "question"),
@@ -290,6 +312,38 @@ async def _check_quota_pre_request(user_id: str, feature: str = "") -> tuple[boo
         _bypass_hook.reset(token)
 
 
+async def _check_storage_pre_write(user_id: str, incoming_bytes: int) -> tuple[bool, str]:
+    """批N2 存储写前预检：billing 不可达 fail-closed 拒绝新增
+    （存量读/删不经此路径）。incoming_bytes 取 Content-Length，
+    缺失（chunked）按 0 预检当前用量+总闸，单请求上限由 Caddy
+    request_body 10MB 兜底（登记残余）。"""
+    import httpx
+
+    token = _bypass_hook.set(True)
+    try:
+        async with httpx.AsyncClient(timeout=3.0) as client:
+            body = json.dumps(
+                {"user_id": user_id, "incoming_bytes": max(0, incoming_bytes),
+                 "incoming_files": 1},
+                separators=(",", ":")).encode("utf-8")
+            resp = await client.post(
+                f"{BILLING_SERVICE_URL}/internal/storage/check",
+                content=body,
+                headers={**_signed_internal_headers(
+                    user_id, "POST", "/internal/storage/check", body),
+                    "Content-Type": "application/json"},
+            )
+            if resp.status_code == 200:
+                data = resp.json()
+                return bool(data.get("allowed", False)), data.get("reason", "")
+            return False, f"计费服务异常 (HTTP {resp.status_code})"
+    except Exception as exc:
+        logger.warning("存储预检失败，fail-closed 拒绝新增: %s", exc)
+        return False, "计费服务暂不可用，暂停新增上传，请稍后再试"
+    finally:
+        _bypass_hook.reset(token)
+
+
 class QuotaContextASGIMiddleware:
     def __init__(self, app):
         self.app = app
@@ -303,6 +357,34 @@ class QuotaContextASGIMiddleware:
         scope = _strip_untrusted_headers(scope)
         path = scope.get("path", "")
         user_id = _extract_user_id_from_scope(scope)
+
+        method = scope.get("method", "")
+        if scope_type == "http" and is_storage_write(path, method):
+            if not user_id:
+                await self._reject(scope_type, send, 401, "请先登录 DeepTutor 账号后再使用")
+                return
+            headers = {k.decode("latin-1").lower(): v.decode("latin-1")
+                       for k, v in scope.get("headers", [])}
+            try:
+                incoming = int(headers.get("content-length") or 0)
+            except ValueError:
+                incoming = 0
+            allowed, reason = await _check_storage_pre_write(user_id, incoming)
+            if not allowed:
+                await self._reject(scope_type, send, 507,
+                                   reason or "存储配额不足，新增已冻结",
+                                   code="STORAGE_QUOTA_EXCEEDED")
+                return
+            # 向量化成本计入额度：本请求内 LLM/embedding 调用打
+            # feature=embedding 标签（billing 按倍率 1.0 扣减入账）
+            ctx_token = current_user_id.set(user_id)
+            feat_token = current_feature.set("embedding")
+            try:
+                await self.app(scope, receive, send)
+            finally:
+                current_feature.reset(feat_token)
+                current_user_id.reset(ctx_token)
+            return
 
         feature = feature_for_path(path) if any(
             path.startswith(prefix) for prefix in GUARD_PATH_PREFIXES) else ""
@@ -329,10 +411,10 @@ class QuotaContextASGIMiddleware:
             current_user_id.reset(ctx_token)
 
     @staticmethod
-    async def _reject(scope_type: str, send, status_code: int, message: str):
+    async def _reject(scope_type: str, send, status_code: int, message: str, code: str = "QUOTA_EXCEEDED"):
         if scope_type == "http":
             body = json.dumps(
-                {"detail": message, "code": "QUOTA_EXCEEDED", "upgrade_url": "/vip"},
+                {"detail": message, "code": code, "upgrade_url": "/vip"},
                 ensure_ascii=False,
             ).encode("utf-8")
             await send(
