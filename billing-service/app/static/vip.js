@@ -84,7 +84,7 @@
   }
 
   function findNativeJwt() {
-    var keys = ["deeptutor_token", "access_token", "auth_token", "token", "pocketbase_auth", "pb_auth"];
+    var keys = ["dt_token", "deeptutor_token", "access_token", "auth_token", "token", "pocketbase_auth", "pb_auth"];
     for (var i = 0; i < keys.length; i++) {
       var raw = null;
       try {

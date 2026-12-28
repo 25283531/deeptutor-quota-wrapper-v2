@@ -33,7 +33,7 @@ DEEPTUTOR_JWT_SECRET = os.getenv("DEEPTUTOR_JWT_SECRET", "").strip()
 DEEPTUTOR_JWT_ALG = os.getenv("DEEPTUTOR_JWT_ALG", "HS256").strip().upper()
 # canonical uid 单 claim（批H2，与 billing 一致）。存量迁移提醒：切换前
 # 核对原生签发 claim，存量 uid 由其他 claim 派生时先映射迁移或改本项。
-DEEPTUTOR_JWT_UID_CLAIM = os.getenv("DEEPTUTOR_JWT_UID_CLAIM", "sub").strip() or "sub"
+DEEPTUTOR_JWT_UID_CLAIM = os.getenv("DEEPTUTOR_JWT_UID_CLAIM", "uid").strip() or "uid"
 DEEPTUTOR_JWT_ISSUER = os.getenv("DEEPTUTOR_JWT_ISSUER", "").strip()
 DEEPTUTOR_JWT_AUDIENCE = os.getenv("DEEPTUTOR_JWT_AUDIENCE", "").strip()
 LLM_PROXY_HOSTS = {
@@ -79,7 +79,7 @@ _JWT_DIGESTS = {
     "HS512": hashlib.sha512,
 }
 _JWT_LEEWAY_SECONDS = 30
-_COOKIE_NAMES = ("pb_auth", "deeptutor_token", "access_token", "auth_token", "token", "session")
+_COOKIE_NAMES = ("dt_token", "pb_auth", "deeptutor_token", "access_token", "auth_token", "token", "session")
 _UNTRUSTED_HEADERS = {
     b"x-deeptutor-user",
     b"x-forwarded-user",

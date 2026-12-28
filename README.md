@@ -2,14 +2,14 @@
 
 
 > 部署/切流量/开真实支付前逐项执行 [docs/PREDEPLOY.md](docs/PREDEPLOY.md) 部署前清单。
-本版本在 v1 基础上新增了对 **DeepTutor 原生账号** 的全自动识别，补齐了 **右下角额度悬浮球** 与 **支付下单/幂等回调模块（支持 Mock 联调、易支付 Epay、虎皮椒 XunhuPay）**，全程不修改 DeepTutor 任何一行前后端源码。
+本版本在 v1 基础上新增了对 **DeepTutor 原生账号** 的全自动识别，补齐了 **右上额度悬浮球** 与 **支付下单/幂等回调模块（支持 Mock 联调、易支付 Epay、虎皮椒 XunhuPay）**，全程不修改 DeepTutor 任何一行前后端源码。
 
 ## v2 新增核心能力
 
 1. **原生账号验签识别 (`auth_utils.py` + `widget.js` + `sitecustomize.py`)**：
-   - `DEEPTUTOR_JWT_SECRET` 验签 DeepTutor 原生 JWT（HS256/384/512，校验签名与 exp/nbf），浏览器透传的同域 Cookie（兼容 PocketBase `pb_auth` / JWT Cookie）及 `localStorage` 中的 JWT 经校验后才被采信。
+   - `DEEPTUTOR_JWT_SECRET` 验签 DeepTutor 原生 JWT（HS256/384/512，校验签名与 exp/nbf），浏览器透传的同域 Cookie（机构版 Cookie `dt_token` 优先，兼容 PocketBase `pb_auth` / JWT Cookie）及 `localStorage` 中的 JWT 经校验后才被采信。
    - 服务间使用 `INTERNAL_API_SECRET` 签名的短时身份头 `X-DT-Internal-Identity`（含时间戳与 nonce）透传 user_id；不再信任任何客户端自报 Header、`?user_id=` 查询参数或请求体 `user_id`，用户在 DeepTutor 首页登录后，悬浮球和 `/vip` 页面自动识别当前账号。
-2. **零侵入右下角额度悬浮球 (`frontend-injector` + `/vip/widget.js`)**：
+2. **零侵入右上额度悬浮球 (`frontend-injector` + `/vip/widget.js`)**：
    - 使用标准 `nginx:alpine` 的 `sub_filter` 在 HTML 的 `</body>` 前注入极简脚本（无需编译 `xcaddy`），并用 Shadow DOM 彻底隔离样式。
    - 实时显示当前会员等级与剩余 Token，低余额红点提醒，点击一键跳转 `/vip` 充值页。
 3. **可插拔支付回调与幂等发卡 (`payment.py` + `PaymentOrder`)**：
@@ -20,7 +20,7 @@
 
 1. 复制 `.env.example` 为 `.env`，用 `openssl rand -hex 32` 为 `INTERNAL_API_SECRET`、`ADMIN_API_KEY`、`DEEPTUTOR_JWT_SECRET`、`LITELLM_MASTER_KEY`、`UPSTREAM_OPENAI_API_KEY`、`EPAY_KEY`、`XUNHU_APPID`、`XUNHU_APPSECRET` 生成不少于 24 字符的强随机值（`DEEPTUTOR_JWT_SECRET` 须与 DeepTutor 原生 JWT 签发密钥一致），并将 `EPAY_API_URL` 从示例域名 `pay.example.com` 改为真实网关地址；任何空值或 `change-me-*` / `your-*` / `sk-your-*` / `sk-deeptutor-local-proxy-key` 占位值都会导致 `billing-service` 启动失败。本地联调显式设置 `PAYMENT_PROVIDER=mock` + `ALLOW_MOCK_PAYMENTS=true`（`.env.example` 默认 `false`）+ `PUBLIC_BASE_URL=http://localhost` + `SITE_ADDRESS=localhost`；公网可达组合（通配/域名 `SITE_ADDRESS` + mock）会被启动守卫拒绝（审计 H-3）。
 2. 启动服务：`docker compose up -d --build`
-3. 打开 DeepTutor 首页并登录原生账号，确认右下角出现黑色圆角悬浮球并显示当前等级与余额。
+3. 打开 DeepTutor 首页并登录原生账号，确认右上出现黑色圆角悬浮球并显示当前等级与余额。
 4. 点击悬浮球进入 `/vip`，选择任意套餐点击“立即购买” → 在模拟收银台点击“模拟支付成功”，返回 `/vip` 即可看到余额与会员等级实时到账。
 5. 部署第一层（不含真实支付）用 `PAYMENT_PROVIDER=disabled` + `ALLOW_MOCK_PAYMENTS=false` + 公网 `PUBLIC_BASE_URL` 上线，渠道参数可留空；正式上线收款时，在 `.env` 将 `PAYMENT_PROVIDER` 改为 `epay` 或 `xunhu`（并关闭 `ALLOW_MOCK_PAYMENTS=false`），填入真实商户参数、公网 `PUBLIC_BASE_URL` 与域名 `SITE_ADDRESS`；此时 mock 收银台/回调接口按配置返回 404（以 `ALLOW_MOCK_PAYMENTS=false` 且 provider 非 mock 为前提）；`/api/admin/*` 的内网来源限制依赖 Caddy 部署配置与 `ADMIN_ALLOWED_CIDRS`，管理口 IP 限制已随批H2 硬化（真实 IP 白名单+拒绝审计，见「身份/租约硬化（批H2）」）；公网可达部署必须配置 `ADMIN_ALLOWED_CIDRS`，否则启动拒绝。
 
@@ -176,7 +176,7 @@
 - **fail-closed**：billing 不可达时 overlay 守卫路径与 LiteLLM pre_call 均拒绝新的额度消耗调用（503/402），不再降级放行；已开始流式不经事前检查可完成，非守卫（非模型）页面不受影响。守卫路径身份校验失败拒绝不放行。metadata 不可信字段不作计费依据：`dt_user_id/dt_lease_id/dt_deduct_id/dt_prompt_est` 须带 HMAC 签名（`dt_meta_sig`，pre_call 签发）才采信，metadata 内 headers 一律忽略，身份只认签名头。
 - **租约续期**：LiteLLM pre_call 占槽后启动续期任务，每 `LEASE_REFRESH_INTERVAL_SECONDS`（默认 60）调用 `/internal/refresh_slot`，成功/失败事件取消；续期间隔必须小于 `LEASE_TTL_SECONDS`，billing 与 LiteLLM 两侧启动校验、不满足拒绝启动。单租约最大总时长 `LEASE_MAX_LIFETIME_SECONDS`（默认 3600）与最大续期次数 `LEASE_MAX_REFRESH_COUNT`（默认 60）任一超限：服务端拒绝续期并释放槽位、客户端停续期任务并 error 告警，防僵尸长流式永久占槽。租约过期释放后 refresh 返回 False 停任务并告警；过期租约在下次 acquire 时清理释放。
 - **管理员真实 IP（H-5）+ XFF 受信代理**：真实 IP 仅当直连来源在 `TRUSTED_PROXY_CIDRS` 内才解析 X-Forwarded-For，从链尾剥离受信代理取首个非受信地址，伪造链首不生效；审计/限速/管理口共用同一真实 IP。`TRUSTED_PROXY_CIDRS` 默认仅回环（`127.0.0.0/8,::1/128`，compose 同默认）；部署时必须显式填 Caddy 容器所在网段（`docker network inspect` 查实际子网），切勿填整个 RFC1918，否则同私网任意来源可伪造 XFF。`ADMIN_ALLOWED_CIDRS` 配置时必须命中；未配置仅回环/RFC1918/ULA 放行；公网可达部署未配置白名单启动拒绝。非白名单/密钥错误拒绝并审计 `admin.rejected`。
-- **JWT exp/iss/aud + canonical uid 单 claim**：`exp` 必填且须数值型，无 exp/过期拒绝；`DEEPTUTOR_JWT_ISSUER`/`DEEPTUTOR_JWT_AUDIENCE` 配置后必须精确匹配（aud 支持数组），**为空表示不校验 iss/aud，不宣称已校验**（原生签发未确认前登记口径，部署确认后应填）。uid 只认 `DEEPTUTOR_JWT_UID_CLAIM`（默认 `sub`）单 claim，不再多 claim 兜底；**存量迁移提醒**：切换前核对原生签发实际 claim，存量 uid 由其他 claim 派生时先做 user_id 映射迁移或将配置改为实际 claim 名，否则用户被拆成新计费主体。billing 与 overlay 两侧一致。
+- **JWT exp/iss/aud + canonical uid 单 claim**：`exp` 必填且须数值型，无 exp/过期拒绝；`DEEPTUTOR_JWT_ISSUER`/`DEEPTUTOR_JWT_AUDIENCE` 配置后必须精确匹配（aud 支持数组），**为空表示不校验 iss/aud，不宣称已校验**（原生签发未确认前登记口径，部署确认后应填）。uid 只认 `DEEPTUTOR_JWT_UID_CLAIM`（批N0 机构版实测默认 `uid`）单 claim，不再多 claim 兜底；**存量迁移提醒**：切换前核对原生签发实际 claim，存量 uid 由其他 claim 派生时先做 user_id 映射迁移或将配置改为实际 claim 名，否则用户被拆成新计费主体。billing 与 overlay 两侧一致。
 - **内部接口防重放**：`/internal/check|deduct|release_slot|refresh_slot` 须带 `X-DT-Timestamp`+`X-DT-Nonce`+`X-DT-Signature`（HMAC 绑定方法/路径/body 哈希），时间窗 `INTERNAL_REPLAY_WINDOW_SECONDS`（默认 300），nonce 缓存过期取 `max(now, ts)+window`（+1 秒边界余量），未来时间戳签名在全部有效期内 nonce 不提前失效、窗内重放拒绝；nonce 单进程缓存（单 worker 口径，多副本共享存储登记 H3）；仅密钥无签名一律拒绝。overlay/LiteLLM 客户端已同步签名。
 - **非 ASCII 头**：身份/Authorization 头含非 ASCII 安全拒绝不崩不绕过；非 ASCII uid 经 b64url 签名令牌承载。
 - **金额字段强制**：回调金额仅接受 ASCII 十进制字符串（无符号/指数/千分位/前导零，小数至多 2 位）或 int 元，float/bool/非 ASCII 数字拒绝（缺失拒绝为 H1 已有）。
@@ -358,6 +358,15 @@
   - [x] 全量测试通过
   - [ ] CI 以最新 head 绿
   - [ ] 小江审核通过后由小光验收合并
+
+### 服务器临时修复入仓（批N0）
+
+- **机构版口径（服务器实测）**：DeepTutor 机构/多用户版已开启（`data/system/auth/auth.json` 中 `enabled=true`，中文 UI 默认），原生 JWT 由机构版签发；`DEEPTUTOR_JWT_SECRET` 必须与 DeepTutor `data/system/auth/auth_secret` 同步（只存服务器 `.env` 600，不进仓不经聊天，轮换须两侧同改并重启 billing+overlay）。
+- **身份契约**：登录 Cookie 为 `dt_token`（billing 与 overlay 名单首位，旧 `pb_auth` 等兼容保留）；canonical uid claim 为 `uid`（`DEEPTUTOR_JWT_UID_CLAIM` 默认 `uid`，两侧一致）；机构版 JWT 无 `iss`/`aud`，`DEEPTUTOR_JWT_ISSUER/AUDIENCE` 保持为空=不校验，**不宣称已校验 iss/aud**，将来上游签发带 iss/aud 再填值启用精确匹配。
+- **悬浮球**：右上定位 `top:76px`（避开原生顶栏），右下旧定位废止。
+- **compose/Dockerfile**：修复 environment 列表内注释行 bug（`- # ...` 会生成空环境项）；billing Dockerfile 支持可选 `PIP_INDEX_URL` build-arg（国内 PyPI 镜像，默认官方源）。
+- **N1 开关默认关**：`REGISTRATION_ENABLED=false`（compose/.env.example 默认），N1 自助注册实现过审前设 `true` 启动拒绝（fail-closed）；真实支付保持 `PAYMENT_PROVIDER=disabled` 不变。
+- **真实 IP 信任链（先测后定、不放宽）**：公网 Caddy 只信回环的 `CF-Connecting-IP`，cloudflared 经宿主机端口入容器时源 IP 可能为 Docker 网桥网关，真实 IP 可能未被采信、审计/限流失真——**核查结论未回前不宣称真实 IP 已通**。判定与处置见 [docs/PREDEPLOY.md](docs/PREDEPLOY.md) 5.2：先看 Caddy access log `remote_ip`/`client_ip` 实测，修复二选一（只信网关 /32，或 cloudflared 入 dtnet 直连公网 Caddy）经小江审，禁止放宽到 `private_ranges`/RFC1918/`/24`。
 
 ## 支付关闭模式（PAYMENT_PROVIDER=disabled）
 

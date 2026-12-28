@@ -3,7 +3,9 @@ FROM python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0
 WORKDIR /app
 COPY requirements.txt requirements.lock ./
 # 使用精确锁定的依赖版本构建，保证可复现（含 psycopg2-binary 以支持 PostgreSQL）
-RUN pip install --no-cache-dir --timeout 120 --retries 10 -r requirements.lock
+# 国内构建可传 --build-arg PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple（可选，默认官方源）
+ARG PIP_INDEX_URL=
+RUN pip install --no-cache-dir --timeout 120 --retries 10 ${PIP_INDEX_URL:+-i "$PIP_INDEX_URL"} -r requirements.lock
 
 COPY app ./app
 RUN mkdir -p /data

@@ -22,7 +22,7 @@
   };
 
   function findNativeJwt() {
-    var keys = ["deeptutor_token", "access_token", "auth_token", "token", "pocketbase_auth", "pb_auth"];
+    var keys = ["dt_token", "deeptutor_token", "access_token", "auth_token", "token", "pocketbase_auth", "pb_auth"];
     for (var i = 0; i < keys.length; i++) {
       var raw = null;
       try {
@@ -56,7 +56,7 @@
   var host = document.createElement("div");
   host.id = "dt-quota-floating-host";
   host.style.cssText =
-    "position:fixed;right:max(20px,env(safe-area-inset-right));bottom:max(20px,env(safe-area-inset-bottom));z-index:9999;";
+    "position:fixed;right:max(20px,env(safe-area-inset-right));top:76px;z-index:9999;";
   if (document.body) {
     document.body.appendChild(host);
   } else {
