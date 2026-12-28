@@ -388,10 +388,10 @@
 ### 存储分档（批N2，知识库配额）
 
 - **配额（D4）**：free 100MB / pro 1GB / max 5GB（MiB，`STORAGE_QUOTA_FREE/PRO/MAX_MB` 可调、须单调递增启动校验），文件数上限 200/2000/10000 并设。核算按知识库目录实际占用（含向量索引），compose 将 deeptutor 数据卷只读挂到 billing `/deeptutor-data`（`STORAGE_SCAN_ROOT`）扫描 `<root>/<user_id>/`；无扫描根时以管理员 `POST /api/admin/storage/report` 上报为准，`POST /api/admin/storage/scan` 触发全量扫描，`GET /api/admin/storage` 看总闸与超限名单，均审计。用户口径 `GET /api/vip/storage`。
-- **服务端强制**：overlay 守卫知识库写路径（`STORAGE_GUARD_PATHS` 默认 `/api/knowledge,/api/kb,/api/v1/knowledge,/api/v1/kb`，POST/PUT/PATCH），写前调 billing `POST /internal/storage/check`（签名身份）预检当前用量+本次 `Content-Length`+文件数+磁盘总闸+embedding 预估，拒绝回 507；billing 不可达 fail-closed 拒绝新增，GET/DELETE 不经守卫（存量可读可删）。**上游实际知识库路由须在服务器实测核对后调整 `STORAGE_GUARD_PATHS`，未核对不宣称全覆盖**；chunked 无 Content-Length 时按当前用量预检，单请求上限由 Caddy `request_body 10MB` 兜底（登记残余）。
+- **服务端强制**：overlay 守卫知识库写路径（`STORAGE_GUARD_PATHS` 默认 `/api/knowledge,/api/kb,/api/v1/knowledge,/api/v1/kb`，POST/PUT/PATCH），写前调 billing `POST /internal/storage/check`（签名身份）预检当前用量+本次 `Content-Length`+文件数+磁盘总闸+embedding 预估，拒绝回 507；billing 不可达 fail-closed 拒绝新增，GET/DELETE 不经守卫（存量可读可删）。**上游实际知识库路由须在服务器实测核对后调整 `STORAGE_GUARD_PATHS`，未核对不宣称全覆盖**；chunked 无 Content-Length / 声明长度造假时按 billing `reservation_bytes` 预留上限（配额余量∩embedding 余额）流式计数、超顶中止（小江 N2 必改）；入口覆盖清单见 [docs/STORAGE-ENTRYPOINTS.md](docs/STORAGE-ENTRYPOINTS.md)，待实测项未核对不宣称覆盖。
 - **超限冻结不删 + 宽限 30 天**：用量超档位配额即冻结新增/扩容，存量保留、**永不自动删数据**；首次检出超限记 `over_since`，宽限 `STORAGE_GRACE_DAYS=30` 天为保留期，宽限后仍不自动删（管理员删除须审计，本批无自动删除路径）；删除存量或升级后自动解冻。降档/到期归一 free 后超限同口径。
 - **磁盘总闸 80%**：扫描根所在盘使用率 >= `STORAGE_DISK_GATE_PERCENT=80` 时暂停一切新增上传与新注册（存量可读可删），防盘满拖垮 SQLite；恢复低于阈值自动放行。
-- **embedding 计入（D5）**：向量索引占用计入存储用量；向量化 token 计入额度扣减（`feature=embedding`，倍率 1.0 起、功能倍率可配，上游向量模型名原样入账，其余功能未登记模型仍 fail-closed）；上传前按 `incoming_bytes/STORAGE_EMBEDDING_BYTES_PER_TOKEN`（默认 /4）预估，余额不足拒绝新增。
+- **embedding 计入（D5）**：向量索引占用计入存储用量；向量化 token 计入额度扣减（真向量化打标：出站 `/embeddings` 端点 / LiteLLM `call_type=embedding` 才标 `feature=embedding`，知识库写请求内 chat 调用不误标；倍率 1.0 起、功能倍率可配，上游向量模型名原样入账，其余功能未登记模型仍 fail-closed）；上传前按 `incoming_bytes/STORAGE_EMBEDDING_BYTES_PER_TOKEN`（默认 /4）预估，余额不足拒绝新增。
 - **N2 exit criteria**：
   - [x] 三档配额/文件数/宽限/总闸配置化+启动校验（单调递增）
   - [x] 目录实际占用扫描核算（含索引、符号链接不跟随、防目录穿越）+ 管理员扫描/上报/总览审计
@@ -399,6 +399,7 @@
   - [x] 超限冻结不删断言、宽限 30 天、删除后解冻
   - [x] 磁盘 80% 总闸暂停新增+新注册
   - [x] embedding 索引占用+token 扣减+预估余额门槛
+  - [x] 小江必改 4 项：预留流式中止、核算零值不覆盖、embedding 真向量化打标、入口覆盖清单入仓（docs/STORAGE-ENTRYPOINTS.md）
   - [x] 全量测试通过
   - [ ] CI 以最新 head 绿
   - [ ] 小江审核通过后由小光验收合并；上游知识库路由服务器实测核对 `STORAGE_GUARD_PATHS`

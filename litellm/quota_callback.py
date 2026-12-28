@@ -207,6 +207,19 @@ def _candidate_headers(data: dict) -> dict:
     return headers if isinstance(headers, dict) else {}
 
 
+def _is_embedding_call(call_type=None, data: dict = None) -> bool:
+    """真向量化判定（小江 N2 必改）：以 LiteLLM call_type 为准
+    （embedding/aembedding），不看请求上下文标签——知识库写
+    请求内的 chat 调用不误标，后台异步向量化不漏标。"""
+    ct = str(call_type or "").strip().lower()
+    if ct in ("embedding", "aembedding"):
+        return True
+    if isinstance(data, dict):
+        ct = str(data.get("call_type") or "").strip().lower()
+        return ct in ("embedding", "aembedding")
+    return False
+
+
 def _extract_identity(data: dict):
     headers = _candidate_headers(data)
     token = ""
@@ -363,6 +376,8 @@ class DeepTutorQuotaCallback(CustomLogger):
             _uid2, _feat2 = _extract_identity(kwargs)
             uid = uid or _uid2
             feature = feature or _feat2
+        if _is_embedding_call(kwargs.get("call_type"), kwargs):
+            feature = "embedding"  # 成功事件同样按真向量化打标
         return (
             str(uid).strip() if uid else "",
             str(lease_id).strip() if lease_id else "",
@@ -375,6 +390,8 @@ class DeepTutorQuotaCallback(CustomLogger):
         if not INTERNAL_API_SECRET:
             raise HTTPException(status_code=503, detail="Internal identity secret is not configured")
         user_id, feature = _extract_identity(data)
+        if _is_embedding_call(call_type, data):
+            feature = "embedding"  # 真向量化打标，覆盖上下文标签
         if not user_id:
             raise HTTPException(status_code=401, detail="Missing or invalid internal identity")
         model = data.get("model", "")
@@ -387,13 +404,15 @@ class DeepTutorQuotaCallback(CustomLogger):
             prompt_source = data.get("input")
         prompt_est = _estimate_tokens(_messages_text(prompt_source))
 
-        # 敞口钳制：单请求最大输出上限（缺省注入、超限钳制）
-        try:
-            requested_max = int(data.get("max_tokens") or 0)
-        except (TypeError, ValueError):
-            requested_max = 0
-        if requested_max <= 0 or requested_max > MAX_SINGLE_REQUEST_OUTPUT_TOKENS:
-            data["max_tokens"] = MAX_SINGLE_REQUEST_OUTPUT_TOKENS
+        # 敞口钳制：单请求最大输出上限（缺省注入、超限钳制）；
+        # embedding 无输出 token，不注入 max_tokens（上游可能拒参）
+        if not _is_embedding_call(call_type, data):
+            try:
+                requested_max = int(data.get("max_tokens") or 0)
+            except (TypeError, ValueError):
+                requested_max = 0
+            if requested_max <= 0 or requested_max > MAX_SINGLE_REQUEST_OUTPUT_TOKENS:
+                data["max_tokens"] = MAX_SINGLE_REQUEST_OUTPUT_TOKENS
         check_payload = {"user_id": user_id, "model": model,
                          "acquire_slot": True, "lease_id": lease_id,
                          "feature": feature or None}
