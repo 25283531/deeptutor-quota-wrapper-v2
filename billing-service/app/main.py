@@ -70,6 +70,7 @@ from .database import (
     LatePaymentCase,
     PaymentOrder,
     RegistrationRecord,
+    StorageUsage,
     SessionLocal,
     TokenLedger,
     UserQuota,
@@ -77,6 +78,7 @@ from .database import (
     init_db,
 )
 from . import registration as reg
+from . import storage as storage_mod
 from .membership import (
     apply_tier_entitlement,
     describe_tier_status,
@@ -1370,6 +1372,117 @@ def internal_refresh_slot(req: ReleaseSlotRequest, request: Request):
     return {"ok": True, "refreshed": refreshed}
 
 
+class StorageCheckRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    user_id: str
+    incoming_bytes: int = Field(default=0, ge=0)
+    incoming_files: int = Field(default=1, ge=0)
+
+
+class StorageReportRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    user_id: str
+    used_bytes: int = Field(ge=0)
+    file_count: int = Field(default=0, ge=0)
+
+
+@app.post("/internal/storage/check", dependencies=[Depends(verify_internal_request)])
+def internal_storage_check(req: StorageCheckRequest, request: Request,
+                           db: Session = Depends(get_db)):
+    """批N2 写前预检（overlay 守卫调用，签名身份）：超限冻结/磁盘
+    总闸/embedding 预估任一不满足即拒绝新增；不删任何存量数据。"""
+    require_signed_identity(request, req.user_id)
+    user = get_or_create_user(db, req.user_id)
+    result = storage_mod.evaluate(db, user, req.incoming_bytes, req.incoming_files)
+    if not result["allowed"]:
+        record_audit(db, request, user.user_id, "storage.rejected", user.user_id,
+                     f"code={result['code']} used={result['used_bytes']} "
+                     f"quota={result['quota_bytes']} incoming={req.incoming_bytes}")
+        db.commit()
+    return result
+
+
+@app.get("/api/vip/storage")
+def get_my_storage(request: Request, db: Session = Depends(get_db)):
+    """本人存储用量/配额/冻结状态（用户可见口径：目录实际占用含索引）。"""
+    resolved_uid = resolve_authenticated_user(request)
+    if not resolved_uid:
+        return {"authenticated": False, "detail": "未检测到有效的 DeepTutor 登录态"}
+    user = get_or_create_user(db, resolved_uid)
+    result = storage_mod.evaluate(db, user, incoming_bytes=0, incoming_files=0)
+    result.pop("allowed", None)
+    result.pop("reason", None)
+    result.pop("code", None)
+    return {"authenticated": True, "user_id": user.user_id, **result}
+
+
+@app.get("/api/admin/storage", dependencies=[Depends(verify_admin)])
+def admin_storage(request: Request, db: Session = Depends(get_db)):
+    """管理员存储总览：磁盘总闸 + 超限用户（冻结中，宽限保留不删）。"""
+    rows = (db.query(StorageUsage)
+            .filter(StorageUsage.over_since.isnot(None))
+            .order_by(StorageUsage.used_bytes.desc()).limit(200).all())
+    return {
+        "disk": storage_mod.disk_gate_state(),
+        "quota_mb": cfg.STORAGE_QUOTA_MB,
+        "grace_days": cfg.STORAGE_GRACE_DAYS,
+        "over_quota_users": [
+            {"user_id": r.user_id, "used_bytes": int(r.used_bytes or 0),
+             "file_count": int(r.file_count or 0), "source": r.source,
+             "over_since": _iso_utc(r.over_since),
+             "grace_until": _iso_utc(
+                 ensure_utc(r.over_since) + timedelta(days=cfg.STORAGE_GRACE_DAYS))
+             if r.over_since else None}
+            for r in rows],
+    }
+
+
+@app.post("/api/admin/storage/scan", dependencies=[Depends(verify_admin)])
+def admin_storage_scan(request: Request, db: Session = Depends(get_db)):
+    """管理员触发全量扫描核算（扫描根下每个用户目录），审计留痕。"""
+    root = cfg.STORAGE_SCAN_ROOT
+    scanned = 0
+    if root and Path(root).is_dir():
+        for entry in sorted(Path(root).iterdir()):
+            if entry.is_dir() and not entry.is_symlink():
+                user = get_or_create_user(db, entry.name)
+                storage_mod.refresh_usage(db, user.user_id, user.tier)
+                scanned += 1
+    record_audit(db, request, "admin", "storage.scan", root or "",
+                 f"users={scanned}")
+    db.commit()
+    return {"ok": True, "scanned_users": scanned,
+            "disk": storage_mod.disk_gate_state()}
+
+
+@app.post("/api/admin/storage/report", dependencies=[Depends(verify_admin)])
+def admin_storage_report(req: StorageReportRequest, request: Request,
+                         db: Session = Depends(get_db)):
+    """管理员上报用量（无扫描根时的核算来源），审计留痕；不删数据。"""
+    user = get_or_create_user(db, req.user_id)
+    row = db.query(StorageUsage).filter(
+        StorageUsage.user_id == req.user_id).first()
+    if row is None:
+        row = StorageUsage(user_id=req.user_id)
+        db.add(row)
+    row.used_bytes = req.used_bytes
+    row.file_count = req.file_count
+    row.source = "report"
+    row.scanned_at = datetime.now(timezone.utc)
+    if req.used_bytes > cfg.storage_quota_bytes(user.tier):
+        if row.over_since is None:
+            row.over_since = datetime.now(timezone.utc)
+    else:
+        row.over_since = None
+    record_audit(db, request, "admin", "storage.report", req.user_id,
+                 f"used={req.used_bytes} files={req.file_count}")
+    db.commit()
+    return {"ok": True, "user_id": req.user_id,
+            "over_quota": row.over_since is not None}
+
+
 # -------------------- 静态页面与悬浮球脚本 --------------------
 
 
@@ -1403,6 +1516,8 @@ def _registration_unavailable(db: Session) -> Optional[str]:
         return "registration disabled"
     if reg.kill_switch_active(db):
         return "registration temporarily closed"
+    if storage_mod.disk_gate_state()["triggered"]:
+        return "disk gate: storage full"  # 批N2 磁盘总闸暂停新注册
     return None
 
 

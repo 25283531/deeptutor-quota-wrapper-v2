@@ -2,6 +2,7 @@
 
 from datetime import datetime, timezone
 from sqlalchemy import (
+    BigInteger,
     Boolean,
     Column,
     DateTime,
@@ -264,6 +265,26 @@ class RegistrationRecord(Base):
     bonus_granted_at = Column(DateTime(timezone=True), nullable=True)
     bonus_expires_at = Column(DateTime(timezone=True), nullable=True)
     ip = Column(String(64), nullable=True)
+    created_at = Column(DateTime(timezone=True), default=utcnow, nullable=False)
+    updated_at = Column(DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False)
+
+
+class StorageUsage(Base):
+    """批N2 存储用量：目录实际占用（含向量索引）核算结果。
+
+    over_since 为首次检出超限时间（宽限保留期起算）；超限只冻结
+    新增、永不自动删数据。source=scan（扫描根实测）/report（管理员
+    上报，无扫描根时）。"""
+
+    __tablename__ = "storage_usage"
+    __table_args__ = (Index("ix_storage_over_since", "over_since"),)
+
+    user_id = Column(String(128), primary_key=True, index=True)
+    used_bytes = Column(BigInteger, default=0, nullable=False)  # 5GB 超 PG int32
+    file_count = Column(Integer, default=0, nullable=False)
+    source = Column(String(16), default="scan", nullable=False)
+    over_since = Column(DateTime(timezone=True), nullable=True)
+    scanned_at = Column(DateTime(timezone=True), nullable=True)
     created_at = Column(DateTime(timezone=True), default=utcnow, nullable=False)
     updated_at = Column(DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False)
 

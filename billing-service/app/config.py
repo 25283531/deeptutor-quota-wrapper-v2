@@ -101,11 +101,12 @@ MODEL_MULTIPLIERS: Dict[str, float] = dict(DELIVERABLE_MODELS)
 # 功能倍率（批2 P0-2）：守卫路径映射功能标签，计费=模型倍率×功能倍率。
 # 起始全 1.0 观察一周再调；env JSON 覆盖（如 FEATURE_MULTIPLIERS_JSON=
 # '{"research":1.5}'），未登记功能 fail-closed，缺失标签按 chat 登记口径。
-FEATURES = ("chat", "solve", "research", "question")
+# embedding（批N2）：知识库向量化成本计入额度扣减，不再免费/漏记
+FEATURES = ("chat", "solve", "research", "question", "embedding")
 _DEFAULT_FEATURE_MULTIPLIERS: Dict[str, float] = {f: 1.0 for f in FEATURES}
 # 最低消费（weighted tokens）：仅 research/question 小额，配置化可调
 _DEFAULT_FEATURE_MIN_TOKENS: Dict[str, int] = {
-    "chat": 0, "solve": 0, "research": 100, "question": 50,
+    "chat": 0, "solve": 0, "research": 100, "question": 50, "embedding": 0,
 }
 
 
@@ -219,6 +220,40 @@ REGISTRATION_KILL_SWITCH = os.getenv("REGISTRATION_KILL_SWITCH", "false").strip(
 # 不得以“IP 限流退化为全局额度”降级开启。
 REGISTRATION_REAL_IP_VERIFIED = os.getenv("REGISTRATION_REAL_IP_VERIFIED", "false").strip().lower() == "true"
 REGISTRATION_MAX_PER_HOUR = _env_int("REGISTRATION_MAX_PER_HOUR", 100)
+# 批N2 存储分档（D4/D5 拍板）：free 100MB / pro 1GB / max 5GB（MiB 口径，
+# env 可调但须单调递增，启动守卫校验）；超限冻结新增不删存量，宽限
+# 30 天保留期（宽限后仍不自动删，管理员删除须审计）；磁盘总闸 80%
+# 暂停新增上传与新注册；embedding 索引占用计入用量、向量化 token
+# 计入额度扣减（feature=embedding）。
+STORAGE_QUOTA_MB = {
+    "free": _env_int("STORAGE_QUOTA_FREE_MB", 100),
+    "pro": _env_int("STORAGE_QUOTA_PRO_MB", 1024),
+    "max": _env_int("STORAGE_QUOTA_MAX_MB", 5120),
+}
+STORAGE_MAX_FILES = {
+    "free": _env_int("STORAGE_MAX_FILES_FREE", 200),
+    "pro": _env_int("STORAGE_MAX_FILES_PRO", 2000),
+    "max": _env_int("STORAGE_MAX_FILES_MAX", 10000),
+}
+STORAGE_GRACE_DAYS = _env_int("STORAGE_GRACE_DAYS", 30)
+STORAGE_DISK_GATE_PERCENT = _env_int("STORAGE_DISK_GATE_PERCENT", 80)
+# 用量核算根：compose 将 deeptutor 数据卷只读挂到 billing 此路径，
+# 按 <root>/<user_id>/... 目录实际占用（含向量索引）扫描；为空=只用
+# 管理员上报/已记录用量（不宣称已核算）。磁盘总闸以此路径所在盘为准，
+# 为空时以 /data 为准。
+STORAGE_SCAN_ROOT = os.getenv("STORAGE_SCAN_ROOT", "/deeptutor-data").strip()
+# embedding 预估：上传前按 incoming_bytes/此值估 token，要求余额覆盖
+STORAGE_EMBEDDING_BYTES_PER_TOKEN = _env_int("STORAGE_EMBEDDING_BYTES_PER_TOKEN", 4)
+
+
+def storage_quota_bytes(tier: str) -> int:
+    return int(STORAGE_QUOTA_MB.get((tier or "free").strip().lower(),
+                                     STORAGE_QUOTA_MB["free"])) * 1024 * 1024
+
+
+def storage_max_files(tier: str) -> int:
+    return int(STORAGE_MAX_FILES.get((tier or "free").strip().lower(),
+                                      STORAGE_MAX_FILES["free"]))
 SIGNUP_BONUS_EXPIRE_DAYS = _env_int("SIGNUP_BONUS_EXPIRE_DAYS", 30)
 SIGNUP_BONUS_DAILY_CAP_TOKENS = _env_int("SIGNUP_BONUS_DAILY_CAP_TOKENS", 2_500_000)
 # 赠送池总盘硬上限 500 万（小江 N1 必改）：默认即上限，配置不得超过/取消
@@ -551,6 +586,18 @@ def validate_runtime_config() -> None:
         errors.append("赠送池上限须为正且总盘不得超过 500 万硬上限（0=不限已废止）：SIGNUP_BONUS_DAILY_CAP_TOKENS/SIGNUP_BONUS_TOTAL_CAP_TOKENS")
     if REGISTRATION_MAX_PER_HOUR < 1:
         errors.append("REGISTRATION_MAX_PER_HOUR 必须 >= 1")
+    _q = [STORAGE_QUOTA_MB[t] for t in ("free", "pro", "max")]
+    if any(v <= 0 for v in _q) or _q != sorted(_q):
+        errors.append("存储配额 STORAGE_QUOTA_FREE/PRO/MAX_MB 必须为正且单调递增（默认 100/1024/5120）")
+    _f = [STORAGE_MAX_FILES[t] for t in ("free", "pro", "max")]
+    if any(v <= 0 for v in _f) or _f != sorted(_f):
+        errors.append("文件数上限 STORAGE_MAX_FILES_FREE/PRO/MAX 必须为正且单调递增")
+    if not (1 <= STORAGE_GRACE_DAYS <= 365):
+        errors.append("STORAGE_GRACE_DAYS 必须在 1~365 之间（默认 30）")
+    if not (50 <= STORAGE_DISK_GATE_PERCENT <= 99):
+        errors.append("STORAGE_DISK_GATE_PERCENT 必须在 50~99 之间（默认 80）")
+    if STORAGE_EMBEDDING_BYTES_PER_TOKEN < 1:
+        errors.append("STORAGE_EMBEDDING_BYTES_PER_TOKEN 必须 >= 1")
     if not (1 <= ORDER_TTL_MINUTES <= 1440):
         errors.append(f"ORDER_TTL_MINUTES={ORDER_TTL_MINUTES} 必须在 1~1440 分钟之间：请在 .env 中修正（如 120）后重启")
 
@@ -639,13 +686,16 @@ def calc_charge(model: str, total_tokens: int, feature: Optional[str] = None):
     未登记模型/功能一律拒绝（fail-closed）；feature 缺失按 chat 登记口径
     （旧调用方/存量死信无标签，倍率 1.0、无最低消费）。最低消费按
     weighted tokens 兜底：max(模型×功能加权, 功能最低消费, 1)。"""
-    if model not in MODEL_MULTIPLIERS:
-        raise ValueError(f"未登记计费倍率的模型: {model}")
     feat = (feature or "chat").strip().lower() or "chat"
+    if model not in MODEL_MULTIPLIERS and feat != "embedding":
+        raise ValueError(f"未登记计费倍率的模型: {model}")
+    # embedding 例外（批N2）：上游向量模型名不在 tutor-* 目录内，
+    # 按倍率 1.0 计入额度（成本可见、防免费滥用），模型名原样入账；
+    # 其余功能未登记模型仍 fail-closed。
     if feat not in FEATURE_MULTIPLIERS:
         raise ValueError(f"未登记功能标签: {feature}")
     fmult = FEATURE_MULTIPLIERS[feat]
-    raw = int(round(total_tokens * MODEL_MULTIPLIERS[model] * fmult))
+    raw = int(round(total_tokens * MODEL_MULTIPLIERS.get(model, 1.0) * fmult))
     minimum = FEATURE_MIN_TOKENS.get(feat, 0)
     weighted = max(1, raw, minimum)
     return weighted, feat, fmult, bool(minimum and raw < minimum)

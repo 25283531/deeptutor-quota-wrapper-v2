@@ -39,7 +39,7 @@ def test_guard_path_feature_mapping_regression(monkeypatch):
     for prefix in sc.GUARD_PATH_PREFIXES:
         assert sc.feature_for_path(prefix) != "unknown", prefix
     assert sc.feature_for_path("/api/unknown-thing") == "unknown"
-    assert set(cfg.FEATURE_MULTIPLIERS) == {"chat", "solve", "research", "question"}
+    assert set(cfg.FEATURE_MULTIPLIERS) == {"chat", "solve", "research", "question", "embedding"}  # embedding 批N2 计入
     assert all(v == 1.0 for v in cfg.FEATURE_MULTIPLIERS.values())  # 起始全 1.0
     assert cfg.FEATURE_MIN_TOKENS["research"] == 100
     assert cfg.FEATURE_MIN_TOKENS["question"] == 50
