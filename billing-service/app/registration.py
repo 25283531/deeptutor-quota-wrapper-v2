@@ -8,8 +8,11 @@
 流程：验证码+邀请码+限流 → 上游建号（密码不落库不记日志）→ 记录
 pending_verification 并发验证邮件 → 验证链接 → 赠送走 entitlement
 事件 + token ledger 入账（可审计、带过期、过期回收未用部分）。
-赠送池：单日/总盘上限，超限进 bonus_pending 人工补发；kill switch：
-env / 管理员开关 / 单小时注册量异常自动触发，三者任一即关注册入口。
+赠送池：单日上限 + 总盘 500 万硬上限，原子发放（控制行锁串行化
+池子校验与入账，防并发超发），超限进 bonus_pending 人工补发；kill
+switch：env / 管理员开关 / 单小时注册量异常自动触发，三者任一即关
+注册入口，且 verify 不消费 token、bonus_pending 补偿同步禁用。
+开启注册另有真实 IP 硬门槛（config REGISTRATION_REAL_IP_VERIFIED）。
 """
 
 import hashlib
@@ -40,6 +43,43 @@ _CAPTCHA_TTL = 300
 _captchas: dict = {}
 _captcha_lock = threading.Lock()
 
+# 5x7 点阵字模（验证码非明文：SVG 只含像素矩形，无 <text>、无答案字符，
+# 爬虫读 DOM 拿不到答案；字母表已剔除易混 I/O/0/1）
+_CAPTCHA_FONT = {
+    "A": ("01110","10001","10001","11111","10001","10001","10001"),
+    "B": ("11110","10001","10001","11110","10001","10001","11110"),
+    "C": ("01110","10001","10000","10000","10000","10001","01110"),
+    "D": ("11100","10010","10001","10001","10001","10010","11100"),
+    "E": ("11111","10000","10000","11110","10000","10000","11111"),
+    "F": ("11111","10000","10000","11110","10000","10000","10000"),
+    "G": ("01110","10001","10000","10111","10001","10001","01111"),
+    "H": ("10001","10001","10001","11111","10001","10001","10001"),
+    "J": ("00111","00010","00010","00010","00010","10010","01100"),
+    "K": ("10001","10010","10100","11000","10100","10010","10001"),
+    "L": ("10000","10000","10000","10000","10000","10000","11111"),
+    "M": ("10001","11011","10101","10101","10001","10001","10001"),
+    "N": ("10001","11001","10101","10011","10001","10001","10001"),
+    "P": ("11110","10001","10001","11110","10000","10000","10000"),
+    "Q": ("01110","10001","10001","10001","10101","10010","01101"),
+    "R": ("11110","10001","10001","11110","10100","10010","10001"),
+    "S": ("01111","10000","10000","01110","00001","00001","11110"),
+    "T": ("11111","00100","00100","00100","00100","00100","00100"),
+    "U": ("10001","10001","10001","10001","10001","10001","01110"),
+    "V": ("10001","10001","10001","10001","10001","01010","00100"),
+    "W": ("10001","10001","10001","10101","10101","10101","01010"),
+    "X": ("10001","01010","00100","00100","00100","01010","10001"),
+    "Y": ("10001","01010","00100","00100","00100","00100","00100"),
+    "Z": ("11111","00001","00010","00100","01000","10000","11111"),
+    "2": ("01110","10001","00001","00110","01000","10000","11111"),
+    "3": ("11111","00010","00100","00010","00001","10001","01110"),
+    "4": ("00010","00110","01010","10010","11111","00010","00010"),
+    "5": ("11111","10000","11110","00001","00001","10001","01110"),
+    "6": ("00110","01000","10000","11110","10001","10001","01110"),
+    "7": ("11111","00001","00010","00100","01000","01000","01000"),
+    "8": ("01110","10001","10001","01110","10001","10001","01110"),
+    "9": ("01110","10001","10001","01111","00001","00010","01100"),
+}
+
 
 def _hash(value: str) -> str:
     return hashlib.sha256(value.encode()).hexdigest()
@@ -63,8 +103,9 @@ def invite_code_ok(code: str) -> bool:
 
 
 def new_captcha() -> Tuple[str, str]:
-    """自建图形验证码：返回 (captcha_id, svg)。答案只存哈希、一次性、5 分钟过期。"""
-    alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+    """自建图形验证码：返回 (captcha_id, svg)。答案只存哈希、一次性、
+    5 分钟过期；SVG 为点阵像素矩形+噪线，不含明文字符。"""
+    alphabet = "".join(sorted(_CAPTCHA_FONT))
     answer = "".join(secrets.choice(alphabet) for _ in range(5))
     cid = secrets.token_urlsafe(16)
     now = time.monotonic()
@@ -72,18 +113,26 @@ def new_captcha() -> Tuple[str, str]:
         for key in [k for k, v in _captchas.items() if v[1] < now]:
             _captchas.pop(key, None)
         _captchas[cid] = (_hash(answer), now + _CAPTCHA_TTL)
-    chars = "".join(
-        f'<text x="{12 + i * 26}" y="{30 + (i % 2) * 6}" font-size="24" '
-        f'font-family="monospace" fill="#334" transform="rotate({-8 + i * 4} '
-        f'{12 + i * 26} 30)">{ch}</text>'
-        for i, ch in enumerate(answer)
-    )
-    svg = (
-        '<svg xmlns="http://www.w3.org/2000/svg" width="150" height="48">'
-        '<rect width="150" height="48" fill="#eef1f4"/>'
-        f"{chars}</svg>"
-    )
-    return cid, svg
+    px = 3
+    parts = ['<svg xmlns="http://www.w3.org/2000/svg" width="170" height="52">',
+             '<rect width="170" height="52" fill="#eef1f4"/>']
+    for i, ch in enumerate(answer):
+        ox = 10 + i * 32 + secrets.randbelow(5) - 2
+        oy = 10 + secrets.randbelow(5) - 2
+        for row, line in enumerate(_CAPTCHA_FONT[ch]):
+            for col, bit in enumerate(line):
+                if bit == "1":
+                    parts.append(
+                        f'<rect x="{ox + col * px}" y="{oy + row * px}" '
+                        f'width="{px}" height="{px}" fill="#334"/>'
+                    )
+    for _ in range(4):  # 噪线
+        x1, y1 = secrets.randbelow(170), secrets.randbelow(52)
+        x2, y2 = secrets.randbelow(170), secrets.randbelow(52)
+        parts.append(f'<line x1="{x1}" y1="{y1}" x2="{x2}" y2="{y2}" '
+                     'stroke="#9aa7b4" stroke-width="1"/>')
+    parts.append("</svg>")
+    return cid, "".join(parts)
 
 
 def captcha_ok(cid: str, answer: str) -> bool:
@@ -121,22 +170,70 @@ def recent_registration_count(db: Session, hours: int = 1) -> int:
 
 
 def bonus_pool_allows(db: Session, amount: int, now: Optional[datetime] = None) -> bool:
-    """赠送池：单日上限 + 总盘上限（0=不限总盘）。已发放量以记录为准。"""
+    """赠送池：单日上限 + 总盘 500 万硬上限。已发放量以记录 SQL 聚合为准。
+    调用方 grant_signup_bonus 先锁控制行再调用本函数（原子性见彼处）。"""
     if amount <= 0:
         return True
+    from sqlalchemy import func
+
     now = ensure_utc(now) or datetime.now(timezone.utc)
-    granted = db.query(RegistrationRecord).filter(
-        RegistrationRecord.bonus_granted_at.isnot(None)
+    total = (
+        db.query(func.coalesce(func.sum(RegistrationRecord.bonus_tokens), 0))
+        .filter(RegistrationRecord.bonus_granted_at.isnot(None))
+        .scalar()
     )
-    total = sum(r.bonus_tokens or 0 for r in granted.all())
-    if cfg.SIGNUP_BONUS_TOTAL_CAP_TOKENS and total + amount > cfg.SIGNUP_BONUS_TOTAL_CAP_TOKENS:
+    if int(total or 0) + amount > cfg.SIGNUP_BONUS_TOTAL_CAP_TOKENS:
         return False
     day_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
-    today = sum(
-        r.bonus_tokens or 0
-        for r in granted.filter(RegistrationRecord.bonus_granted_at >= day_start).all()
+    today = (
+        db.query(func.coalesce(func.sum(RegistrationRecord.bonus_tokens), 0))
+        .filter(
+            RegistrationRecord.bonus_granted_at.isnot(None),
+            RegistrationRecord.bonus_granted_at >= day_start,
+        )
+        .scalar()
     )
-    return today + amount <= cfg.SIGNUP_BONUS_DAILY_CAP_TOKENS
+    return int(today or 0) + amount <= cfg.SIGNUP_BONUS_DAILY_CAP_TOKENS
+
+
+def _lock_bonus_pool(db: Session) -> None:
+    """赠送池原子锁：锁 RegistrationControl 单行至调用方 commit。
+
+    PG 用 SELECT ... FOR UPDATE；SQLite 更新该行取写锁（busy_timeout
+    等待，写锁持有到事务结束）。锁内重查池子+同记录已发放状态，
+    防并发超发与同记录双发。控制行由 migrate_db 播种；缺失时补建。
+    """
+    from sqlalchemy import update as sa_update
+
+    now = datetime.now(timezone.utc)
+    if db.bind is not None and db.bind.dialect.name == "postgresql":
+        row = (
+            db.query(RegistrationControl)
+            .filter(RegistrationControl.id == 1)
+            .with_for_update()
+            .first()
+        )
+        if row is None:
+            db.add(RegistrationControl(id=1, killed=False, updated_at=now))
+            db.flush()
+            row = (
+                db.query(RegistrationControl)
+                .filter(RegistrationControl.id == 1)
+                .with_for_update()
+                .first()
+            )
+        if row is not None:
+            row.updated_at = now
+    else:
+        result = db.execute(
+            sa_update(RegistrationControl)
+            .where(RegistrationControl.id == 1)
+            .values(updated_at=now)
+            .execution_options(synchronize_session=False)
+        )
+        if result.rowcount == 0:
+            db.add(RegistrationControl(id=1, killed=False, updated_at=now))
+            db.flush()
 
 
 def create_upstream_user(email: str, password: str) -> str:
@@ -185,6 +282,45 @@ def create_upstream_user(email: str, password: str) -> str:
     return uid
 
 
+def lookup_upstream_user(email: str) -> str:
+    """按邮箱查上游既有账号 uid（上游孤儿恢复：建号成功但本地未落 uid
+    时凭预登记记录绑定）。契约同建号，开启前须服务器实测核对；
+    查不到/失败抛 RuntimeError，记录置 orphan 人工对账，不猜 uid。"""
+    import httpx
+
+    url = cfg.DEEPTUTOR_INTERNAL_URL.rstrip("/") + "/api/auth/users"
+    headers = {"Authorization": f"Bearer {cfg.DEEPTUTOR_ADMIN_TOKEN}"}
+    try:
+        resp = httpx.get(url, params={"email": email}, headers=headers, timeout=10.0)
+    except Exception as exc:
+        raise RuntimeError("upstream lookup unreachable") from exc
+    if resp.status_code != 200:
+        raise RuntimeError(f"upstream lookup failed: {resp.status_code}")
+    try:
+        data = resp.json()
+    except Exception:
+        data = None
+    candidates = []
+    if isinstance(data, list):
+        candidates = data
+    elif isinstance(data, dict):
+        for key in ("users", "items", "data"):
+            if isinstance(data.get(key), list):
+                candidates = data[key]
+                break
+        else:
+            candidates = [data.get("user") or data]
+    for item in candidates:
+        if not isinstance(item, dict):
+            continue
+        if normalize_email(str(item.get("email") or item.get("username") or "")) != email:
+            continue
+        for key in ("uid", "id", "user_id"):
+            if item.get(key):
+                return str(item[key])
+    raise RuntimeError("upstream lookup found no matching user")
+
+
 class UpstreamExists(Exception):
     pass
 
@@ -212,12 +348,25 @@ def grant_signup_bonus(db: Session, record: RegistrationRecord) -> bool:
     """赠送入账：entitlement 事件（带过期）+ ledger + 余额。不提交事务。
 
     幂等：bonus_granted_at 已有值直接返回 True；池子超限返回 False
-    （调用方置 bonus_pending）。source_key 唯一防并发双发。
+    （调用方置 bonus_pending）。池子校验与入账在控制行锁内原子完成，
+    source_key/ledger 唯一约束为第二道防线。
     """
     if record.bonus_granted_at is not None:
         return True
     amount = int(record.bonus_tokens or 0)
     now = datetime.now(timezone.utc)
+    # 原子性：先锁池子控制行（持有到调用方 commit），锁内重查同记录
+    # 已发放（并发 verify/retry 双发防线）与池子余量（并发超发防线）
+    _lock_bonus_pool(db)
+    granted_at = (
+        db.query(RegistrationRecord.bonus_granted_at)
+        .filter(RegistrationRecord.id == record.id)
+        .scalar()
+    )
+    if granted_at is not None:
+        record.bonus_granted_at = granted_at
+        record.status = "active"
+        return True
     if amount > 0 and not bonus_pool_allows(db, amount, now):
         return False
     user = db.query(UserQuota).filter(UserQuota.user_id == record.user_id).first()
@@ -263,12 +412,64 @@ def grant_signup_bonus(db: Session, record: RegistrationRecord) -> bool:
     return True
 
 
-def expire_signup_bonuses(db: Session, user: UserQuota) -> int:
-    """过期回收未用赠送：扣 min(余额, 赠送额) 不为负，写 ledger 留痕。
+def _bonus_remaining_at_expiry(db: Session, user_id: str, target) -> int:
+    """过期分账：按时间线模拟赠送桶，usage 先扣最早到期的赠送桶（FIFO），
+    付费/其他入账不进赠送桶。返回 target 桶在到期时点的剩余量——
+    已消耗的赠送不追扣，之后买入的付费额度不被误扣。"""
+    grants = (
+        db.query(EntitlementEvent)
+        .filter(
+            EntitlementEvent.user_id == user_id,
+            EntitlementEvent.event_type == "signup_bonus",
+        )
+        .order_by(EntitlementEvent.starts_at, EntitlementEvent.id)
+        .all()
+    )
+    usages = (
+        db.query(TokenLedger)
+        .filter(
+            TokenLedger.user_id == user_id,
+            TokenLedger.entry_type == "usage",
+            TokenLedger.weighted_tokens > 0,
+        )
+        .order_by(TokenLedger.created_at, TokenLedger.id)
+        .all()
+    )
+    target_expiry = ensure_utc(target.expires_at)
+    buckets = []  # [expires_at, remaining, event_id]
+    timeline = []
+    for g in grants:
+        timeline.append((ensure_utc(g.starts_at) or ensure_utc(g.created_at), 0, g))
+    for u in usages:
+        timeline.append((ensure_utc(u.created_at), 1, u))
+    timeline.sort(key=lambda item: (item[0] or target_expiry, item[1]))
+    for when, kind, obj in timeline:
+        if when is not None and target_expiry is not None and when > target_expiry:
+            break  # 到期时点之后的使用不消耗已到期桶
+        if kind == 0:
+            buckets.append([ensure_utc(obj.expires_at), int(obj.grant_tokens or 0), obj.id])
+            buckets.sort(key=lambda b: (b[0] is None, b[0]))
+        else:
+            left = int(obj.weighted_tokens or 0)
+            for bucket in buckets:
+                if left <= 0:
+                    break
+                if bucket[0] is not None and when is not None and bucket[0] < when:
+                    continue  # 已到期桶不再被后续使用消耗
+                take = min(bucket[1], left)
+                bucket[1] -= take
+                left -= take
+    for _exp, remaining, event_id in buckets:
+        if event_id == target.id:
+            return max(0, remaining)
+    return max(0, int(target.grant_tokens or 0))
 
-    已消耗部分不追扣（余额已低则少扣）；事件标 expired 防重复回收。
-    不提交事务，返回回收量。
-    """
+
+def expire_signup_bonuses(db: Session, user: UserQuota) -> int:
+    """过期回收未用赠送（分账）：只扣赠送桶到期剩余（FIFO 扣减 usage
+    后），且不超过当前余额、不为负；付费额度不误扣。事件标 expired
+    防重复回收。不提交事务，返回回收量；回收 0 时事件状态仍变更，
+    调用方须按 db.dirty 提交。"""
     now = datetime.now(timezone.utc)
     events = (
         db.query(EntitlementEvent)
@@ -279,11 +480,13 @@ def expire_signup_bonuses(db: Session, user: UserQuota) -> int:
             EntitlementEvent.expires_at.isnot(None),
             EntitlementEvent.expires_at <= now,
         )
+        .order_by(EntitlementEvent.expires_at, EntitlementEvent.id)
         .all()
     )
     clawed_total = 0
     for event in events:
-        claw = min(max(0, int(user.token_balance or 0)), int(event.grant_tokens or 0))
+        remaining = _bonus_remaining_at_expiry(db, user.user_id, event)
+        claw = min(max(0, int(user.token_balance or 0)), remaining)
         user.token_balance = max(0, int(user.token_balance or 0)) - claw
         event.status = "expired"
         clawed_total += claw

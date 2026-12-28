@@ -369,18 +369,19 @@
 
 ### 自助注册 + 注册赠送（批N1，邀请制）
 
-- **口径**：D1 保留 Access 邀请制先行，本层再叠邀请码（`REGISTRATION_INVITE_CODES`，只存服务器 `.env`）；D2 赠送 `SIGNUP_BONUS_TOKENS`（默认 50,000）+ `SIGNUP_BONUS_EXPIRE_DAYS=30` 天过期 + 邮箱验证后发放；D3 自建图形验证码（一次性、5 分钟）+ IP/邮箱限流。
-- **开关默认关、开启 fail-closed**：`REGISTRATION_ENABLED=true` 须同时配齐邀请码、`DEEPTUTOR_INTERNAL_URL`+`DEEPTUTOR_ADMIN_TOKEN`（上游建号管理员服务账号，只存服务器 `.env` 600）、`SMTP_HOST`/`SMTP_FROM`（邮箱验证），缺任一启动拒绝。上游建号契约 `POST /api/auth/users`（Bearer 管理员令牌）**开启前须在服务器实测核对**，未核对不得开启。
-- **流程**：验证码+邀请码+限流 → 上游建号（密码不落库不记审计；上游已存在 409 不发赠送防冒领）→ 验证邮件（24h 链接、token 只存哈希）→ 验证后赠送走 entitlement 事件（`signup_bonus`，带过期）+ token ledger 入账；注册开启时建档不预发赠送防双发。邮箱幂等：重复注册 409、未验证重发验证邮件。
-- **赠送池与 kill switch**：`SIGNUP_BONUS_DAILY_CAP_TOKENS`（默认 250 万/日）+ `SIGNUP_BONUS_TOTAL_CAP_TOKENS`（0=不限总盘），超限 `bonus_pending`，管理员 `POST /api/admin/registration/bonus/retry` 补发；kill switch 三路：`REGISTRATION_KILL_SWITCH=true`、管理员 `POST /api/admin/registration/kill`、`REGISTRATION_MAX_PER_HOUR`（默认 100）单小时超量自动触发（审计留痕，人工解除）。
-- **过期回收**：赠送到期 lazy 回收未用部分（扣 `min(余额, 赠送额)` 不为负，已消耗不追扣），ledger `signup_bonus_expire` 留痕。
-- **真实 IP 未闭环降级**：2026-12-28 实测全 `172.22.0.1` 未修复（见 PREDEPLOY 5.2），注册 IP 限流退化为全局额度；邮箱限流/邀请码/验证码/kill switch 不受影响。不放宽信任凑合。
+- **口径**：D1 保留 Access 邀请制先行，本层再叠邀请码（`REGISTRATION_INVITE_CODES`，只存服务器 `.env`）；D2 赠送 `SIGNUP_BONUS_TOKENS`（默认 50,000）+ `SIGNUP_BONUS_EXPIRE_DAYS=30` 天过期 + 邮箱验证后发放；D3 自建图形验证码（点阵像素 SVG、无明文字符，一次性、5 分钟）+ IP/邮箱限流（`POST /api/register` 与 captcha/verify 同属 register 限流组 10 次/60 秒/IP）。
+- **开关默认关、开启 fail-closed + 真实 IP 硬门槛**：`REGISTRATION_ENABLED=true` 须同时配齐邀请码、`DEEPTUTOR_INTERNAL_URL`+`DEEPTUTOR_ADMIN_TOKEN`（上游建号管理员服务账号，只存服务器 `.env` 600）、`SMTP_HOST`/`SMTP_FROM`（邮箱验证），且真实 IP 信任链已按 PREDEPLOY 5.2 判定+伪造头 5 项实测全过存档后设 `REGISTRATION_REAL_IP_VERIFIED=true`；缺任一启动拒绝，**真实 IP 未闭环不得以降级口径开启注册**。上游建号/查号契约（`POST/GET /api/auth/users`，Bearer 管理员令牌）**开启前须在服务器实测核对**，未核对不得开启。
+- **流程**：验证码+邀请码+限流 → 预登记 `creating` 记录 → 上游建号（密码不落库不记审计；首次上游已存在 409 标 `failed` 不发赠送防冒领；建号结果不明保持 `creating` 可重试续跑绑定，查不到 uid 置 `orphan` 人工对账，不留无主孤儿）→ 验证邮件（24h 链接、token 只存哈希）→ 验证后赠送走 entitlement 事件（`signup_bonus`，带过期）+ token ledger 入账；注册开启时建档不预发赠送防双发。邮箱幂等：重复注册 409、未验证重发验证邮件。Caddy 显式路由 `/api/register`+`/api/register/*` 到 billing（排在 `/api/*` 上游通配之前）。
+- **赠送池与 kill switch**：`SIGNUP_BONUS_DAILY_CAP_TOKENS`（默认 250 万/日）+ `SIGNUP_BONUS_TOTAL_CAP_TOKENS`（默认/硬上限 500 万，配置超过或设 0 启动拒绝），池子校验与入账在控制行锁内原子完成（防并发超发/双发，锁竞争 503 可重试）；超限 `bonus_pending`，管理员 `POST /api/admin/registration/bonus/retry` 补发。kill switch 三路：`REGISTRATION_KILL_SWITCH=true`、管理员 `POST /api/admin/registration/kill`、`REGISTRATION_MAX_PER_HOUR`（默认 100）单小时超量自动触发（审计留痕，人工解除）；**kill switch/注册关闭期间 verify 停发且不消费 token、bonus_pending 补偿同步禁用（503）**，解除后原链接/补发恢复。
+- **过期回收（分账）**：赠送到期 lazy 回收，usage 按 FIFO 先扣最早到期赠送桶，只扣赠送桶到期剩余且不超过余额——已消耗不追扣、付费买入额度不误扣，ledger `signup_bonus_expire` 留痕。
+- **真实 IP 未闭环=注册硬门槛未过**：2026-12-28 实测全 `172.22.0.1` 未修复（见 PREDEPLOY 5.2），`REGISTRATION_REAL_IP_VERIFIED` 保持 `false`，注册不得开启；修复+伪造头实测存档后才可设 `true`。不放宽信任凑合。
 - **N1 exit criteria**：
   - [x] 开关默认关 503；开启配置不全启动拒绝（邀请码/上游/SMTP）
   - [x] 邀请码/验证码/邮箱限流/邮箱幂等/上游已存在不发赠送
   - [x] 邮箱验证后赠送走 entitlement+ledger 带 30 天过期、过期回收未用
-  - [x] 赠送池单日上限 bonus_pending+管理员补发；kill switch env/管理员/自动三路
-  - [x] 真实 IP 实测全 172.22.0.1 未闭环已登记（PREDEPLOY 5.2+本节），不放宽信任
+  - [x] 赠送池原子发放+总盘 500 万硬上限；kill switch env/管理员/自动三路，verify 不消费 token、pending 补偿同步禁用
+  - [x] POST /api/register 限流、验证码点阵非明文、Caddy /api/register* 路由 billing、过期 FIFO 分账
+  - [x] 真实 IP 硬门槛：未验证开启注册启动拒绝（实测全 172.22.0.1 未闭环，PREDEPLOY 5.2）
   - [x] 全量测试通过
   - [ ] CI 以最新 head 绿
   - [ ] 小江审核通过后由小光验收合并；开启注册前上游建号契约服务器实测

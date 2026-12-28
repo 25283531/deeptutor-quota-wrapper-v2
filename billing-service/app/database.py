@@ -255,7 +255,7 @@ class RegistrationRecord(Base):
     id = Column(Integer, primary_key=True, autoincrement=True)
     email = Column(String(254), nullable=False, index=True)
     user_id = Column(String(128), nullable=True, index=True)
-    # pending_verification | active | bonus_pending | failed
+    # creating | pending_verification | active | bonus_pending | orphan | failed
     status = Column(String(32), default="pending_verification", nullable=False)
     verification_token_hash = Column(String(64), nullable=True)
     verification_expires_at = Column(DateTime(timezone=True), nullable=True)
@@ -309,6 +309,16 @@ def migrate_db(bind_engine=None):
     """
     eng = bind_engine or engine
     Base.metadata.create_all(bind=eng)
+    # 批N1：播种注册控制单行（kill switch + 赠送池原子锁行），幂等
+    with eng.begin() as _conn:
+        _exists = _conn.execute(
+            text("SELECT id FROM registration_control WHERE id = 1")
+        ).first()
+        if _exists is None:
+            _conn.execute(text(
+                "INSERT INTO registration_control (id, killed, updated_at) "
+                "VALUES (1, false, CURRENT_TIMESTAMP)"
+            ))
     insp = sa_inspect(eng)
     tables = set(insp.get_table_names())
     with eng.begin() as conn:

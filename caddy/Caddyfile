@@ -29,6 +29,14 @@
     handle /api/pay/* {
         reverse_proxy billing-service:8090
     }
+    # 批N1 注册接口在 billing-service：必须显式路由且排在 /api/* 上游
+    # 通配之前，否则 /api/register* 会被转发到 DeepTutor 原生后端
+    handle /api/register {
+        reverse_proxy billing-service:8090
+    }
+    handle /api/register/* {
+        reverse_proxy billing-service:8090
+    }
     handle /api/admin/* {
         # 管理接口仅允许本机/内网来源访问，其余来源直接 403
         @admin_internal remote_ip private_ranges

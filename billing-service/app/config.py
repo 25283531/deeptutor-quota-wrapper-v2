@@ -214,10 +214,15 @@ REGISTRATION_INVITE_CODES = [
     c.strip() for c in os.getenv("REGISTRATION_INVITE_CODES", "").split(",") if c.strip()
 ]
 REGISTRATION_KILL_SWITCH = os.getenv("REGISTRATION_KILL_SWITCH", "false").strip().lower() == "true"
+# 真实 IP 硬门槛（小江 N1 必改）：默认未验证；只有 PREDEPLOY 5.2 判定 +
+# 伪造头 5 项实测全过并存档后，运维才可设 true。未设时开启注册启动拒绝，
+# 不得以“IP 限流退化为全局额度”降级开启。
+REGISTRATION_REAL_IP_VERIFIED = os.getenv("REGISTRATION_REAL_IP_VERIFIED", "false").strip().lower() == "true"
 REGISTRATION_MAX_PER_HOUR = _env_int("REGISTRATION_MAX_PER_HOUR", 100)
 SIGNUP_BONUS_EXPIRE_DAYS = _env_int("SIGNUP_BONUS_EXPIRE_DAYS", 30)
 SIGNUP_BONUS_DAILY_CAP_TOKENS = _env_int("SIGNUP_BONUS_DAILY_CAP_TOKENS", 2_500_000)
-SIGNUP_BONUS_TOTAL_CAP_TOKENS = _env_int("SIGNUP_BONUS_TOTAL_CAP_TOKENS", 0)
+# 赠送池总盘硬上限 500 万（小江 N1 必改）：默认即上限，配置不得超过/取消
+SIGNUP_BONUS_TOTAL_CAP_TOKENS = _env_int("SIGNUP_BONUS_TOTAL_CAP_TOKENS", 5_000_000)
 # 上游建号（管理员服务账号令牌只存服务器 .env 600，不进仓不经聊天）
 DEEPTUTOR_INTERNAL_URL = os.getenv("DEEPTUTOR_INTERNAL_URL", "").strip()
 DEEPTUTOR_ADMIN_TOKEN = os.getenv("DEEPTUTOR_ADMIN_TOKEN", "").strip()
@@ -538,10 +543,12 @@ def validate_runtime_config() -> None:
             errors.append("REGISTRATION_ENABLED=true 须配置 DEEPTUTOR_ADMIN_TOKEN（管理员服务账号令牌，>=16 字符）")
         if not SMTP_HOST or not SMTP_FROM:
             errors.append("REGISTRATION_ENABLED=true 须配置 SMTP_HOST/SMTP_FROM（邮箱验证）")
+        if not REGISTRATION_REAL_IP_VERIFIED:
+            errors.append("REGISTRATION_ENABLED=true 须先完成真实 IP 信任链核查（PREDEPLOY 5.2 判定+伪造头5项存档）并设 REGISTRATION_REAL_IP_VERIFIED=true；真实 IP 未闭环不得开启注册")
     if not (1 <= SIGNUP_BONUS_EXPIRE_DAYS <= 365):
         errors.append("SIGNUP_BONUS_EXPIRE_DAYS 必须在 1~365 之间")
-    if SIGNUP_BONUS_DAILY_CAP_TOKENS <= 0 or SIGNUP_BONUS_TOTAL_CAP_TOKENS < 0:
-        errors.append("赠送池上限须为正（总盘 0=不限）：SIGNUP_BONUS_DAILY_CAP_TOKENS/SIGNUP_BONUS_TOTAL_CAP_TOKENS")
+    if SIGNUP_BONUS_DAILY_CAP_TOKENS <= 0 or not (1 <= SIGNUP_BONUS_TOTAL_CAP_TOKENS <= 5_000_000):
+        errors.append("赠送池上限须为正且总盘不得超过 500 万硬上限（0=不限已废止）：SIGNUP_BONUS_DAILY_CAP_TOKENS/SIGNUP_BONUS_TOTAL_CAP_TOKENS")
     if REGISTRATION_MAX_PER_HOUR < 1:
         errors.append("REGISTRATION_MAX_PER_HOUR 必须 >= 1")
     if not (1 <= ORDER_TTL_MINUTES <= 1440):

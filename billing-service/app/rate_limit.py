@@ -28,7 +28,7 @@ def rule_for_path(path: str) -> Optional[str]:
         return "notify"
     if path in ("/api/pay/create", "/api/pay/resume", "/api/pay/mock_checkout"):
         return "pay"
-    if path.startswith("/api/register/"):
+    if path == "/api/register" or path.startswith("/api/register/"):
         return "register"
     if path.startswith("/api/admin/"):
         return "admin"
