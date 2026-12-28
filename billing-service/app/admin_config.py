@@ -1,0 +1,401 @@
+"""批N3 管理配置页后端：供应商/模型/key、映射生成、倍率、测试连接。
+
+安全口径（小江门槛 + 本批收紧）：
+- key 只写：接口永不回显明文、尾 4 或指纹，只回 key_set 与更新时间；
+  DB 只存密文，主密钥 ADMIN_CONFIG_MASTER_KEY 只经服务器 .env 注入、
+  与 DB 分离（备份/轮换见 docs/ADMIN-CONFIG.md）。
+- 加密：HMAC-SHA256 PRF-CTR + encrypt-then-MAC（随机 nonce、AAD 绑定
+  供应商名），标准库实现，不新增依赖；主密钥经 HKDF 式 HMAC 派生
+  enc/mac 子密钥。密文格式 v1.<nonce_b64>.<ct_b64>.<mac_b64>。
+- 原子替换：生成 LiteLLM config 先写临时文件校验，再 os.replace；
+  reload 端点已配置时失败回滚旧文件且不落库。未配置 reload 端点时
+  如实降级为「已生成、待重启 LiteLLM 生效」，不宣称热重载。
+- 测试连接 SSRF：仅 https（内网 http 须显式 allowlist 主机名），
+  DNS 解析后逐 IP 校验公网，连接钉住已校验 IP（SNI/证书校验仍按
+  原主机名），防 DNS rebinding TOCTOU；不跟随重定向、超时与响应
+  大小上限、不回显 key。
+- 倍率：改模型/功能倍率即时应用到 billing 进程并生成新
+  pricing_version（历史快照不变）；持久化在配置表，重启时回载。
+"""
+
+import base64
+import hashlib
+import hmac
+import ipaddress
+import json
+import math
+import os
+import re
+import secrets
+import socket
+import ssl
+import threading
+import time
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+from urllib.parse import urlparse
+
+from . import config as cfg
+
+# ---------------- 主密钥与加解密 ----------------
+
+_MASTER_MIN_LEN = 32
+
+
+def master_key_configured() -> bool:
+    key = (cfg.ADMIN_CONFIG_MASTER_KEY or "").strip()
+    return bool(key) and len(key) >= _MASTER_MIN_LEN \
+        and not cfg.is_placeholder_value(key)
+
+
+def _derive(label: bytes) -> bytes:
+    master = (cfg.ADMIN_CONFIG_MASTER_KEY or "").strip().encode()
+    return hmac.new(master, b"dt-admin-config-v1:" + label,
+                    hashlib.sha256).digest()
+
+
+def _keystream(enc_key: bytes, nonce: bytes, length: int) -> bytes:
+    out = bytearray()
+    counter = 0
+    while len(out) < length:
+        out += hmac.new(enc_key, nonce + counter.to_bytes(4, "big"),
+                        hashlib.sha256).digest()
+        counter += 1
+    return bytes(out[:length])
+
+
+def encrypt_secret(plaintext: str, aad: str) -> str:
+    if not master_key_configured():
+        raise RuntimeError("ADMIN_CONFIG_MASTER_KEY 未配置或过弱")
+    nonce = secrets.token_bytes(16)
+    data = plaintext.encode()
+    stream = _keystream(_derive(b"enc"), nonce, len(data))
+    ct = bytes(a ^ b for a, b in zip(data, stream))
+    mac = hmac.new(_derive(b"mac"),
+                   aad.encode() + b"\x00" + nonce + ct,
+                   hashlib.sha256).digest()
+    enc = lambda b: base64.urlsafe_b64encode(b).decode().rstrip("=")
+    return f"v1.{enc(nonce)}.{enc(ct)}.{enc(mac)}"
+
+
+def decrypt_secret(token: str, aad: str) -> str:
+    if not master_key_configured():
+        raise RuntimeError("ADMIN_CONFIG_MASTER_KEY 未配置或过弱")
+    parts = (token or "").split(".")
+    if len(parts) != 4 or parts[0] != "v1":
+        raise ValueError("密文格式不支持")
+    dec = lambda s: base64.urlsafe_b64decode(s + "=" * (-len(s) % 4))
+    nonce, ct, mac = dec(parts[1]), dec(parts[2]), dec(parts[3])
+    expect = hmac.new(_derive(b"mac"),
+                      aad.encode() + b"\x00" + nonce + ct,
+                      hashlib.sha256).digest()
+    if not hmac.compare_digest(mac, expect):
+        raise ValueError("密文校验失败（主密钥不符或数据损坏）")
+    stream = _keystream(_derive(b"enc"), nonce, len(ct))
+    return bytes(a ^ b for a, b in zip(ct, stream)).decode()
+
+
+# ---------------- 配置结构与校验 ----------------
+
+_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+_MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:/-]{0,127}$")
+DELIVERABLE = tuple(cfg.DELIVERABLE_MODELS.keys())  # tutor-fast/tutor-pro
+
+
+class ConfigError(ValueError):
+    pass
+
+
+def default_state() -> dict:
+    return {
+        "providers": [],
+        "active_provider": "",
+        "model_multipliers": dict(cfg.MODEL_MULTIPLIERS),
+        "feature_multipliers": dict(cfg.FEATURE_MULTIPLIERS),
+        "feature_min_tokens": dict(cfg.FEATURE_MIN_TOKENS),
+    }
+
+
+def _check_multiplier(value, label: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ConfigError(f"{label} 须为数值")
+    num = float(value)
+    if not math.isfinite(num) or num < 0.0001 or num > 100:
+        raise ConfigError(f"{label} 须在 0.0001..100 之间")
+    return num
+
+
+def validate_state(raw) -> dict:
+    """校验并归一化非密钥配置；不接受未知字段夹带（防注入）。"""
+    if not isinstance(raw, dict):
+        raise ConfigError("配置须为对象")
+    providers_raw = raw.get("providers") or []
+    if not isinstance(providers_raw, list) or len(providers_raw) > 20:
+        raise ConfigError("providers 须为不超过 20 项的列表")
+    providers: List[dict] = []
+    seen = set()
+    for item in providers_raw:
+        if not isinstance(item, dict):
+            raise ConfigError("provider 须为对象")
+        name = str(item.get("name") or "").strip()
+        if not _NAME_RE.match(name) or name in seen:
+            raise ConfigError(f"供应商名非法或重复：{name!r}")
+        seen.add(name)
+        api_base = str(item.get("api_base") or "").strip().rstrip("/")
+        parsed = urlparse(api_base)
+        if parsed.scheme not in ("https", "http") or not parsed.hostname \
+                or parsed.username or parsed.password \
+                or parsed.query or parsed.fragment:
+            raise ConfigError(f"{name} api_base 非法（须 http(s) 且无凭据/查询串）")
+        if parsed.scheme == "http" and parsed.hostname not in \
+                cfg.ADMIN_CONFIG_TEST_ALLOW_HOSTS:
+            raise ConfigError(
+                f"{name} api_base 明文 http 仅允许 allowlist 内网主机")
+        models_raw = item.get("models") or {}
+        if not isinstance(models_raw, dict):
+            raise ConfigError(f"{name} models 须为对象")
+        models = {}
+        for alias in DELIVERABLE:
+            upstream = str(models_raw.get(alias) or "").strip()
+            if not _MODEL_RE.match(upstream):
+                raise ConfigError(f"{name} {alias} 上游模型名非法或缺失")
+            models[alias] = upstream
+        providers.append({"name": name, "api_base": api_base,
+                          "models": models})
+    active = str(raw.get("active_provider") or "").strip()
+    if providers and active not in seen:
+        raise ConfigError("active_provider 须为已登记供应商")
+    if not providers and active:
+        raise ConfigError("无供应商时 active_provider 须为空")
+
+    def _mult_map(key, allowed):
+        vals = raw.get(key) or {}
+        if not isinstance(vals, dict):
+            raise ConfigError(f"{key} 须为对象")
+        out = {}
+        for k in allowed:
+            if k not in vals:
+                raise ConfigError(f"{key} 缺 {k}")
+            out[k] = _check_multiplier(vals[k], f"{key}.{k}")
+        extra = set(vals) - set(allowed)
+        if extra:
+            raise ConfigError(f"{key} 含未登记项 {sorted(extra)}")
+        return out
+
+    model_mult = _mult_map("model_multipliers", DELIVERABLE)
+    feat_mult = _mult_map("feature_multipliers", cfg.FEATURES)
+    min_raw = raw.get("feature_min_tokens") or {}
+    if not isinstance(min_raw, dict):
+        raise ConfigError("feature_min_tokens 须为对象")
+    feat_min = {}
+    for k in cfg.FEATURES:
+        v = min_raw.get(k)
+        if isinstance(v, bool) or not isinstance(v, int) \
+                or v < 0 or v > 1_000_000:
+            raise ConfigError(f"feature_min_tokens.{k} 须为 0..1000000 整数")
+        feat_min[k] = v
+    if set(min_raw) - set(cfg.FEATURES):
+        raise ConfigError("feature_min_tokens 含未登记功能")
+    # 敞口守卫：倍率上调后单用户最坏敞口不得超上限（与启动守卫同口径）
+    max_conc = max(p.max_concurrency for p in cfg.TIER_POLICIES.values())
+    exposure = int(max_conc * cfg.MAX_SINGLE_REQUEST_OUTPUT_TOKENS
+                   * max(model_mult.values()) * max(feat_mult.values()))
+    if exposure > cfg.MAX_EXPOSURE_TOKENS_PER_USER:
+        raise ConfigError(
+            f"倍率组合敞口 {exposure} 超上限 "
+            f"{cfg.MAX_EXPOSURE_TOKENS_PER_USER}，请下调倍率")
+    return {
+        "providers": providers,
+        "active_provider": active,
+        "model_multipliers": model_mult,
+        "feature_multipliers": feat_mult,
+        "feature_min_tokens": feat_min,
+    }
+
+
+def apply_multipliers(state: dict) -> None:
+    """倍率即时应用到 billing 进程（单 worker 写死，重启回载持久化值）。"""
+    cfg.MODEL_MULTIPLIERS.clear()
+    cfg.MODEL_MULTIPLIERS.update(state["model_multipliers"])
+    cfg.FEATURE_MULTIPLIERS.clear()
+    cfg.FEATURE_MULTIPLIERS.update(state["feature_multipliers"])
+    cfg.FEATURE_MIN_TOKENS.clear()
+    cfg.FEATURE_MIN_TOKENS.update(state["feature_min_tokens"])
+
+
+# ---------------- LiteLLM config 生成与原子替换 ----------------
+
+def _yaml_str(value: str) -> str:
+    return json.dumps(value, ensure_ascii=False)
+
+
+def render_litellm_config(state: dict, api_key: str) -> str:
+    """生成 LiteLLM config：仅 active 供应商的 tutor-fast/pro 映射。
+
+    生成文件含明文 key（LiteLLM 需读），落共享卷且权限 0600，
+    不进仓、不经接口回显；无 active 供应商时拒绝生成。
+    """
+    active = next((p for p in state["providers"]
+                   if p["name"] == state["active_provider"]), None)
+    if active is None:
+        raise ConfigError("未设 active 供应商，不生成 LiteLLM config")
+    lines = [
+        "# 由批N3 管理配置页生成，勿手改（下次保存覆盖）；含明文 key，权限 0600",
+        "model_list:",
+    ]
+    for alias in DELIVERABLE:
+        lines += [
+            f"  - model_name: {_yaml_str(alias)}",
+            "    litellm_params:",
+            f"      model: {_yaml_str('openai/' + active['models'][alias])}",
+            f"      api_base: {_yaml_str(active['api_base'])}",
+            f"      api_key: {_yaml_str(api_key)}",
+            "      stream_options:",
+            "        include_usage: true",
+        ]
+    lines += [
+        "",
+        "litellm_settings:",
+        "  callbacks: quota_callback.proxy_handler_instance",
+        "",
+        "general_settings:",
+        "  master_key: os.environ/LITELLM_MASTER_KEY",
+        "",
+    ]
+    return "\n".join(lines)
+
+
+def atomic_write(path: Path, content: str) -> Optional[bytes]:
+    """原子替换并返回旧内容（无旧文件为 None），失败不留半成品。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    old = path.read_bytes() if path.exists() else None
+    tmp = path.with_name(path.name + f".tmp-{secrets.token_hex(4)}")
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+        os.chmod(path, 0o600)
+    finally:
+        if tmp.exists():
+            tmp.unlink()
+    return old
+
+
+def restore_file(path: Path, old: Optional[bytes]) -> None:
+    if old is None:
+        if path.exists():
+            path.unlink()
+    else:
+        atomic_write(path, old.decode())
+
+
+# ---------------- CSRF（写操作须先取 token） ----------------
+
+_csrf_lock = threading.Lock()
+_csrf_tokens: Dict[str, float] = {}
+CSRF_TTL_SECONDS = 1800
+
+
+def issue_csrf_token(now: Optional[float] = None) -> str:
+    token = secrets.token_urlsafe(32)
+    now = time.time() if now is None else now
+    with _csrf_lock:
+        expired = [t for t, exp in _csrf_tokens.items() if exp <= now]
+        for t in expired:
+            del _csrf_tokens[t]
+        _csrf_tokens[token] = now + CSRF_TTL_SECONDS
+    return token
+
+
+def verify_csrf_token(token: Optional[str],
+                      now: Optional[float] = None) -> bool:
+    if not token:
+        return False
+    now = time.time() if now is None else now
+    with _csrf_lock:
+        exp = _csrf_tokens.get(token)
+    return bool(exp and exp > now)
+
+
+# ---------------- 测试连接（SSRF 防护） ----------------
+
+def _resolve_host(host: str, port: int) -> List[str]:
+    infos = socket.getaddrinfo(host, port, proto=socket.IPPROTO_TCP)
+    ips = []
+    for info in infos:
+        ip = info[4][0]
+        if ip not in ips:
+            ips.append(ip)
+    return ips
+
+
+def _ip_is_public(ip_str: str) -> bool:
+    try:
+        ip = ipaddress.ip_address(ip_str)
+    except ValueError:
+        return False
+    return bool(ip.is_global and not ip.is_multicast)
+
+
+def _pinned_get(host: str, ip: str, port: int, use_tls: bool,
+                path: str, api_key: str, timeout: float = 5.0,
+                max_bytes: int = 65536) -> Tuple[int, bytes]:
+    """钉住已校验 IP 发 GET；TLS SNI/证书校验仍按原主机名。"""
+    sock = socket.create_connection((ip, port), timeout=timeout)
+    try:
+        if use_tls:
+            ctx = ssl.create_default_context()
+            sock = ctx.wrap_socket(sock, server_hostname=host)
+        host_header = host if port in (80, 443) else f"{host}:{port}"
+        req = (
+            f"GET {path} HTTP/1.1\r\nHost: {host_header}\r\n"
+            f"Authorization: Bearer {api_key}\r\n"
+            "Accept: application/json\r\nConnection: close\r\n\r\n"
+        )
+        sock.sendall(req.encode())
+        chunks = []
+        total = 0
+        while total <= max_bytes:
+            chunk = sock.recv(8192)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        raw = b"".join(chunks)[:max_bytes]
+    finally:
+        sock.close()
+    head, _, body = raw.partition(b"\r\n\r\n")
+    status_line = head.split(b"\r\n", 1)[0].decode("latin-1", "replace")
+    m = re.match(r"HTTP/\d\.\d (\d{3})", status_line)
+    if not m:
+        raise ConfigError("上游响应非法")
+    return int(m.group(1)), body
+
+
+def test_connection(api_base: str, api_key: str,
+                    resolver=None, getter=None) -> dict:
+    """GET {api_base}/models 验连通与 key；不回显 key/响应正文。"""
+    parsed = urlparse((api_base or "").strip().rstrip("/"))
+    host = parsed.hostname or ""
+    if parsed.scheme not in ("https", "http") or not host \
+            or parsed.username or parsed.password:
+        raise ConfigError("api_base 非法")
+    allowlisted = host in cfg.ADMIN_CONFIG_TEST_ALLOW_HOSTS
+    if parsed.scheme == "http" and not allowlisted:
+        raise ConfigError("测试连接仅允许 https（内网 http 须 allowlist 主机）")
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    ips = (resolver or _resolve_host)(host, port)
+    if not ips:
+        raise ConfigError("域名解析无结果")
+    if not allowlisted:
+        for ip in ips:
+            if not _ip_is_public(ip):
+                raise ConfigError("目标解析到非公网地址，拒绝（SSRF 防护）")
+    path = (parsed.path.rstrip("/") or "") + "/models"
+    status, _body = (getter or _pinned_get)(
+        host, ips[0], port, parsed.scheme == "https", path, api_key)
+    return {"ok": 200 <= status < 300, "status_code": status,
+            "host": host}

@@ -208,16 +208,14 @@ def _candidate_headers(data: dict) -> dict:
 
 
 def _is_embedding_call(call_type=None, data: dict = None) -> bool:
-    """真向量化判定（小江 N2 必改）：以 LiteLLM call_type 为准
-    （embedding/aembedding），不看请求上下文标签——知识库写
-    请求内的 chat 调用不误标，后台异步向量化不漏标。"""
+    """真向量化判定（小江 N2 必改 + N3 call_type 注入修复）：只信
+    LiteLLM 框架传入的 call_type 参数（embedding/aembedding）。
+    请求体 data 里的 call_type 是客户端可控字段，绝不作判定依据
+    ——否则 chat 请求注入 call_type=embedding 即可冒领向量化
+    功能标签（倍率/最低消费口径被绕）。知识库写请求内的 chat
+    调用不误标，后台异步向量化由框架 call_type 打标不漏标。"""
     ct = str(call_type or "").strip().lower()
-    if ct in ("embedding", "aembedding"):
-        return True
-    if isinstance(data, dict):
-        ct = str(data.get("call_type") or "").strip().lower()
-        return ct in ("embedding", "aembedding")
-    return False
+    return ct in ("embedding", "aembedding")
 
 
 def _extract_identity(data: dict):
@@ -389,6 +387,8 @@ class DeepTutorQuotaCallback(CustomLogger):
     async def async_pre_call_hook(self, user_api_key_dict, cache, data, call_type):
         if not INTERNAL_API_SECRET:
             raise HTTPException(status_code=503, detail="Internal identity secret is not configured")
+        if isinstance(data, dict):
+            data.pop("call_type", None)  # 剥除客户端注入，防下游误读
         user_id, feature = _extract_identity(data)
         if _is_embedding_call(call_type, data):
             feature = "embedding"  # 真向量化打标，覆盖上下文标签

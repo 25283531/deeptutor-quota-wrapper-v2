@@ -1,0 +1,37 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>管理配置（批N3）</title>
+<style>
+body{font-family:system-ui,sans-serif;margin:2rem;color:#1a1a1a;max-width:56rem}
+table{border-collapse:collapse;margin:.5rem 0 1rem}
+th,td{border:1px solid #ccc;padding:.3rem .6rem;text-align:left}
+label{display:block;margin:.4rem 0} #err{color:#b00020} #ok{color:#0a6b2d}
+input[type=text],input[type=password],input[type=number]{min-width:16rem}
+textarea{width:100%;min-height:12rem;font-family:monospace}
+</style>
+</head>
+<body>
+<h1>管理配置</h1>
+<p>仅经 18081 管理面（SSH 隧道）访问。供应商 key 只写：页面不回显明文/尾4，
+留空=保留已存 key。密钥只存页面内存，不落 storage。
+未配置 LiteLLM reload 端点时保存只生成配置文件、待重启 LiteLLM 生效，
+不宣称热重载。</p>
+<label>Admin Key <input id="key" type="password" autocomplete="off"></label>
+<button id="load">加载配置</button>
+<p id="err"></p><p id="ok"></p>
+<div id="meta"></div>
+<label>配置 JSON（providers / active_provider / 倍率）
+<textarea id="state" spellcheck="false"></textarea></label>
+<div id="keys"></div>
+<button id="save">保存（新 pricing_version）</button>
+<h2>测试连接</h2>
+<label>api_base <input id="test-base" type="text" placeholder="https://api.example.com/v1"></label>
+<label>key（留空用已存） <input id="test-key" type="password" autocomplete="off"></label>
+<label>供应商名（用已存 key 时填） <input id="test-provider" type="text"></label>
+<button id="test">测试</button>
+<script src="/admin/config.js" defer></script>
+</body>
+</html>

@@ -329,6 +329,26 @@ XUNHU_API_URL = os.getenv("XUNHU_API_URL", "https://api.xunhupay.com/payment/do.
 XUNHU_APPID = os.getenv("XUNHU_APPID", "").strip()
 XUNHU_APPSECRET = os.getenv("XUNHU_APPSECRET", "").strip()
 
+# 批N3 管理配置页（仅 18081 管理面）：主密钥只经服务器 .env 注入、
+# 与 DB 分离，DB 只存供应商 key 密文；未配置时管理配置接口 503
+# fail-closed，配置为占位/弱值启动拒绝。备份/轮换见 docs/ADMIN-CONFIG.md，
+# 主密钥丢失=密文不可恢复、须在管理页重填各供应商 key。
+ADMIN_CONFIG_MASTER_KEY = os.getenv("ADMIN_CONFIG_MASTER_KEY", "").strip()
+# 生成的 LiteLLM config 落点（与 litellm 共用卷，含明文 key、0600）；
+# 为空=不生成文件（倍率仍生效，供应商映射待手改 config.yaml 重启）
+ADMIN_CONFIG_LITELLM_PATH = os.getenv(
+    "ADMIN_CONFIG_LITELLM_PATH", "/data/litellm/config.generated.yaml").strip()
+# LiteLLM 热重载端点（内网，POST 触发重读生成文件）；为空=降级为
+# 「已生成、待重启 LiteLLM 生效」，不宣称热重载（文档降级口径）
+ADMIN_CONFIG_RELOAD_URL = os.getenv("ADMIN_CONFIG_RELOAD_URL", "").strip()
+# 测试连接/api_base 明文 http 与私网目标的显式 allowlist 主机名
+# （逗号分隔，仅内网供应商时填；默认空=仅 https 公网，SSRF 防护）
+ADMIN_CONFIG_TEST_ALLOW_HOSTS = {
+    h.strip().lower()
+    for h in os.getenv("ADMIN_CONFIG_TEST_ALLOW_HOSTS", "").split(",")
+    if h.strip()
+}
+
 MIN_SECRET_LENGTH = 24
 _PLACEHOLDER_MARKERS = (
     "change-me",
@@ -503,6 +523,15 @@ def validate_runtime_config() -> None:
             errors.append(f"{name} 仍为占位/示例值：请替换为真实强随机值（openssl rand -hex 32）后重启")
         elif len(val) < MIN_SECRET_LENGTH:
             errors.append(f"{name} 长度不足 {MIN_SECRET_LENGTH} 个字符（当前 {len(val)}）：请换更长的强随机值后重启")
+
+    _master = (ADMIN_CONFIG_MASTER_KEY or "").strip()
+    if _master and (is_placeholder_value(_master) or len(_master) < 32):
+        errors.append(
+            "ADMIN_CONFIG_MASTER_KEY 为占位/弱值：管理配置主密钥须 >=32 "
+            "字符强随机（openssl rand -hex 32），或留空禁用管理配置页")
+    if ADMIN_CONFIG_RELOAD_URL and not ADMIN_CONFIG_RELOAD_URL.startswith(
+            ("http://", "https://")):
+        errors.append("ADMIN_CONFIG_RELOAD_URL 须为 http(s) URL 或留空")
 
     epay_url = (EPAY_API_URL or "").strip()
     if payments_disabled():

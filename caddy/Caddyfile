@@ -63,6 +63,24 @@
         respond 403
     }
 
+    # 批N3 管理配置页：同管理接口口径，仅本机/内网（18081 管理面
+    # 经 SSH 隧道），公网来源 403；/api/admin/config* 已由上方
+    # /api/admin/* handle 覆盖同口径
+    handle /admin/config {
+        @admin_config_internal remote_ip private_ranges
+        handle @admin_config_internal {
+            reverse_proxy billing-service:8090
+        }
+        respond 403
+    }
+    handle /admin/config.js {
+        @admin_config_js_internal remote_ip private_ranges
+        handle @admin_config_js_internal {
+            reverse_proxy billing-service:8090
+        }
+        respond 403
+    }
+
     # DeepTutor 原生后端 API 与 WebSocket（直连不经 HTML 注入层，零性能损耗）
     handle /api/* {
         reverse_proxy deeptutor:8001
