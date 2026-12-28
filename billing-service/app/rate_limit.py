@@ -17,6 +17,7 @@ RULES = {
     "admin": (60, 60),
     "vip": (120, 60),
     "page": (180, 60),
+    "register": (10, 60),
 }
 
 
@@ -27,6 +28,8 @@ def rule_for_path(path: str) -> Optional[str]:
         return "notify"
     if path in ("/api/pay/create", "/api/pay/resume", "/api/pay/mock_checkout"):
         return "pay"
+    if path.startswith("/api/register/"):
+        return "register"
     if path.startswith("/api/admin/"):
         return "admin"
     if path.startswith("/api/vip/"):

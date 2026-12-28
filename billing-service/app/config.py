@@ -208,6 +208,26 @@ SIGNUP_BONUS_TOKENS = _env_int("SIGNUP_BONUS_TOKENS", 50_000)
 # N1 自助注册开关（批N0 登记）：默认关；N1 实现并过审前设 true
 # 由启动守卫拒绝（fail-closed），防误开半成品注册入口。
 REGISTRATION_ENABLED = os.getenv("REGISTRATION_ENABLED", "false").strip().lower() == "true"
+# 批N1 注册赠送/防刷口径（D1-D3 推荐拍板）：邀请码（逗号分隔，只存服务器
+# .env）、赠送 30 天过期、赠送池单日/总盘上限、单小时异常自动 kill。
+REGISTRATION_INVITE_CODES = [
+    c.strip() for c in os.getenv("REGISTRATION_INVITE_CODES", "").split(",") if c.strip()
+]
+REGISTRATION_KILL_SWITCH = os.getenv("REGISTRATION_KILL_SWITCH", "false").strip().lower() == "true"
+REGISTRATION_MAX_PER_HOUR = _env_int("REGISTRATION_MAX_PER_HOUR", 100)
+SIGNUP_BONUS_EXPIRE_DAYS = _env_int("SIGNUP_BONUS_EXPIRE_DAYS", 30)
+SIGNUP_BONUS_DAILY_CAP_TOKENS = _env_int("SIGNUP_BONUS_DAILY_CAP_TOKENS", 2_500_000)
+SIGNUP_BONUS_TOTAL_CAP_TOKENS = _env_int("SIGNUP_BONUS_TOTAL_CAP_TOKENS", 0)
+# 上游建号（管理员服务账号令牌只存服务器 .env 600，不进仓不经聊天）
+DEEPTUTOR_INTERNAL_URL = os.getenv("DEEPTUTOR_INTERNAL_URL", "").strip()
+DEEPTUTOR_ADMIN_TOKEN = os.getenv("DEEPTUTOR_ADMIN_TOKEN", "").strip()
+# 邮箱验证 SMTP（开启注册必填；凭据只存服务器 .env）
+SMTP_HOST = os.getenv("SMTP_HOST", "").strip()
+SMTP_PORT = _env_int("SMTP_PORT", 587)
+SMTP_USERNAME = os.getenv("SMTP_USERNAME", "").strip()
+SMTP_PASSWORD = os.getenv("SMTP_PASSWORD", "")
+SMTP_FROM = os.getenv("SMTP_FROM", "").strip()
+SMTP_STARTTLS = os.getenv("SMTP_STARTTLS", "true").strip().lower() == "true"
 # 待支付订单有效期（分钟，审计 TTL 放宽：默认 30→120），超时自动关闭，
 # 关闭后不可续付；关闭后到达的成功回调进迟到付款异常队列人工处置
 ORDER_TTL_MINUTES = _env_int("ORDER_TTL_MINUTES", 120)
@@ -508,7 +528,22 @@ def validate_runtime_config() -> None:
             "（0=关闭注册赠送）：请在 .env 中修正后重启"
         )
     if REGISTRATION_ENABLED:
-        errors.append("REGISTRATION_ENABLED=true 但自助注册（批N1）尚未实现/过审：请保持 false，N1 合并后再开启")
+        # 批N1 fail-closed：开启注册须邀请码/上游建号/SMTP 齐全，
+        # 缺任一拒绝启动，防半成品入口或无验证发赠送
+        if not REGISTRATION_INVITE_CODES:
+            errors.append("REGISTRATION_ENABLED=true 须配置 REGISTRATION_INVITE_CODES（邀请制）")
+        if not DEEPTUTOR_INTERNAL_URL.startswith(("http://", "https://")):
+            errors.append("REGISTRATION_ENABLED=true 须配置 DEEPTUTOR_INTERNAL_URL（上游建号地址）")
+        if len(DEEPTUTOR_ADMIN_TOKEN) < 16:
+            errors.append("REGISTRATION_ENABLED=true 须配置 DEEPTUTOR_ADMIN_TOKEN（管理员服务账号令牌，>=16 字符）")
+        if not SMTP_HOST or not SMTP_FROM:
+            errors.append("REGISTRATION_ENABLED=true 须配置 SMTP_HOST/SMTP_FROM（邮箱验证）")
+    if not (1 <= SIGNUP_BONUS_EXPIRE_DAYS <= 365):
+        errors.append("SIGNUP_BONUS_EXPIRE_DAYS 必须在 1~365 之间")
+    if SIGNUP_BONUS_DAILY_CAP_TOKENS <= 0 or SIGNUP_BONUS_TOTAL_CAP_TOKENS < 0:
+        errors.append("赠送池上限须为正（总盘 0=不限）：SIGNUP_BONUS_DAILY_CAP_TOKENS/SIGNUP_BONUS_TOTAL_CAP_TOKENS")
+    if REGISTRATION_MAX_PER_HOUR < 1:
+        errors.append("REGISTRATION_MAX_PER_HOUR 必须 >= 1")
     if not (1 <= ORDER_TTL_MINUTES <= 1440):
         errors.append(f"ORDER_TTL_MINUTES={ORDER_TTL_MINUTES} 必须在 1~1440 分钟之间：请在 .env 中修正（如 120）后重启")
 

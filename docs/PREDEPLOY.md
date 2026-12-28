@@ -88,9 +88,11 @@
 
 ### 5.2 真实 IP 信任链核查（批N0，先测后定、不放宽）
 
-背景：公网 Caddy（18080）只信 `127.0.0.1/32,::1/128` 的 `CF-Connecting-IP`（`client_ip_headers` 只此一项，不加 XFF）；cloudflared 经宿主机已发布端口入容器时，Caddy 看到的源 IP 可能是 Docker 网桥网关而非回环，真实 IP 可能未被采信，审计/限流/管理员白名单随之失真。**实测回报前，审计/限流真实 IP 正确性视为未验证。**
+背景：公网 Caddy（18080）只信 `127.0.0.1/32,::1/128` 的 `CF-Connecting-IP`（`client_ip_headers` 只此一项，不加 XFF）；cloudflared 经宿主机已发布端口入容器时，Caddy 看到的源 IP 可能是 Docker 网桥网关而非回环，真实 IP 可能未被采信，审计/限流/管理员白名单随之失真。
 
-- [ ] 实测：在服务器看公网 Caddy access log 一次经隧道真实请求的 `remote_ip` 与 `client_ip`（脱敏留证），并核 billing 审计日志同请求 IP。
+**实测结论（2026-12-28，未闭环）**：服务器实测 `remote_ip`/`client_ip` 全为 `172.22.0.1`（Docker 网桥网关），真实公网 IP 未被采信，信任链断、**尚未修复**。在此之前审计/限流/管理员白名单的 IP 口径一律视为失真，不得对外宣称真实 IP 已通；修复仍按下方二选一经小江审执行，**不放宽信任**（禁止 `private_ranges`/RFC1918/网关 `/24`，`client_ip_headers` 只 `CF-Connecting-IP`）。N1 注册限流在此状态下 IP 维度退化为全局额度，邮箱维度限流+邀请码+验证码+kill switch 仍生效，开启注册前须知悉此降级。
+
+- [x] 实测：2026-12-28 服务器实测 `remote_ip`/`client_ip` 全 `172.22.0.1`（网关），真实 IP 未采信、未修复（见上）。
 - [ ] 判定：`remote_ip=127.0.0.1` 且 `client_ip=`真实公网 IP → 信任链完整，只做下方伪造头实测；两者均为 Docker 网关 IP → 信任链断，按下一项处置，不得先放宽凑合上线。
 - [ ] 处置二选一（经小江审后执行）：① 只信该网关 `/32`（`trusted_proxies static <网关>/32`，`client_ip_headers` 仍只 `CF-Connecting-IP`）；② cloudflared 加入 dtnet 直连公网 Caddy 容器（信任面更小，批N0 倾向此项）。**禁止**放宽到 `private_ranges`、RFC1918 或网关所在 `/24`。
 - [ ] 伪造头实测 5 项（处置后逐项留证）：① 经隧道正常请求，审计 IP=真实公网 IP；② 经隧道伪造 `CF-Connecting-IP`，审计 IP 不变（以 Cloudflare 注入值为准）；③ 经隧道伪造 `X-Forwarded-For`，审计 IP 不变；④ 绕隧道直连公网 18080（应不通/被安全组拦）伪造两头，不产生可信审计 IP；⑤ 管理面 18081 经 SSH 隧道请求，管理员白名单判定与审计 IP 符合预期（公网来源仍 403）。
