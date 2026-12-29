@@ -203,7 +203,49 @@ def validate_api_base(api_base: str):
     if parsed.scheme == "http" and parsed.hostname not in \
             cfg.ADMIN_CONFIG_TEST_ALLOW_HOSTS:
         raise ConfigError("api_base 明文 http 仅允许 allowlist 内网主机")
+    _reject_private_host(parsed.hostname or "")
     return normalized, parsed, api_base_origin(parsed)
+
+
+# 保存时即拒私网/元数据主机（复审必修）：api_base 落库后由
+# LiteLLM 携 key 调用，指向内网/元数据即 SSRF+key 外带；
+# 测试连接的 DNS 逐 IP 校验是第二层。内网供应商须显式
+# allowlist 主机名才放行。域名解析结果不在保存时校验
+# （DNS 临时故障不应挡保存、且解析可变），靠测试连接钉 IP
+# 与 LiteLLM 侧网络隔离兜底，文档登记残余。
+_PRIVATE_HOST_SUFFIXES = (".localhost", ".local", ".internal",
+                          ".lan", ".home", ".intranet", ".corp")
+_METADATA_HOSTS = {"metadata.google.internal", "metadata.goog",
+                   "instance-data"}
+
+
+def _reject_private_host(host: str) -> None:
+    host_l = host.lower().rstrip(".")
+    if host_l in cfg.ADMIN_CONFIG_TEST_ALLOW_HOSTS:
+        return
+    if host_l in _METADATA_HOSTS or host_l == "localhost" \
+            or host_l.endswith(_PRIVATE_HOST_SUFFIXES):
+        raise ConfigError(
+            f"api_base 主机 {host_l} 为内网/元数据主机，拒绝保存"
+            "（内网供应商须登记 ADMIN_CONFIG_TEST_ALLOW_HOSTS）")
+    # IP 字面量（含 IPv6/转换地址）：非公网单播拒绝
+    try:
+        ip = ipaddress.ip_address(host_l)
+    except ValueError:
+        ip = None
+    if ip is not None:
+        if not _ip_is_public(host_l):
+            raise ConfigError(
+                f"api_base 主机 {host_l} 为非公网地址，拒绝保存"
+                "（内网供应商须登记 ADMIN_CONFIG_TEST_ALLOW_HOSTS）")
+        return
+    # 非规范数字 IP 写法（十进制/十六进制/八进制/短写，如
+    # 2130706433、0x7f000001、0177.0.0.1、127.1）：下游 HTTP
+    # 客户端可能按 IP 解析绕过字面校验，一律拒绝。
+    if re.fullmatch(r"(0[xX][0-9a-fA-F]+|\d+)(\.(0[xX][0-9a-fA-F]+|\d+))*",
+                    host_l):
+        raise ConfigError(
+            f"api_base 主机 {host_l} 为非规范数字 IP 写法，拒绝保存")
 
 
 def validate_state(raw) -> dict:
@@ -290,12 +332,15 @@ def validate_state(raw) -> dict:
 
 
 def apply_multipliers(state: dict) -> None:
-    """倍率即时应用到 billing 进程（单 worker 写死，重启回载持久化值）。"""
-    cfg.MODEL_MULTIPLIERS.clear()
+    """倍率应用到 billing 进程（单 worker，重启回载持久化值）。
+
+    只 update 不 clear（复审必修）：clear+update 之间有空窗，
+    并发计费读到缺键会 KeyError/误判；validate_state 已保证
+    三张表键集完整，update 逐键替换无空窗。调用方须在 DB
+    commit 成功后才调用（管理页保存路径）。
+    """
     cfg.MODEL_MULTIPLIERS.update(state["model_multipliers"])
-    cfg.FEATURE_MULTIPLIERS.clear()
     cfg.FEATURE_MULTIPLIERS.update(state["feature_multipliers"])
-    cfg.FEATURE_MIN_TOKENS.clear()
     cfg.FEATURE_MIN_TOKENS.update(state["feature_min_tokens"])
 
 
@@ -449,12 +494,42 @@ def _resolve_host(host: str, port: int) -> List[str]:
     return ips
 
 
+# NAT64 well-known / local-use 前缀：内嵌 IPv4 决定真实目标，
+# 64:ff9b::a00:1 之类 is_global=True 也须按内嵌私网拒绝。
+_NAT64_NETWORKS = (ipaddress.ip_network("64:ff9b::/96"),
+                   ipaddress.ip_network("64:ff9b:1::/48"))
+
+
+def _embedded_ipv4(ip):
+    """取出 IPv6 转换地址内嵌的 IPv4（mapped/6to4/Teredo/NAT64）。"""
+    if not isinstance(ip, ipaddress.IPv6Address):
+        return None
+    for embedded in (ip.ipv4_mapped, ip.sixtofour, ip.teredo):
+        if embedded is not None:
+            # teredo 返回 (server, client)，真实目标为 client
+            return embedded[1] if isinstance(embedded, tuple) else embedded
+    for network in _NAT64_NETWORKS:
+        if ip in network:
+            return ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF)
+    return None
+
+
 def _ip_is_public(ip_str: str) -> bool:
     try:
         ip = ipaddress.ip_address(ip_str)
     except ValueError:
         return False
-    return bool(ip.is_global and not ip.is_multicast)
+    embedded = _embedded_ipv4(ip)
+    if embedded is not None:
+        return _ip_is_public(str(embedded))
+    # is_global 单独不够：组播/NAT64 等 is_global=True 仍非公网单播；
+    # 私网/回环/链路本地（含云元数据 169.254.169.254）/保留/
+    # 未指定/CGNAT/文档段一律拒绝，只放行公网单播。
+    return bool(ip.is_global and not ip.is_private
+                and not ip.is_multicast and not ip.is_loopback
+                and not ip.is_link_local and not ip.is_reserved
+                and not ip.is_unspecified
+                and not getattr(ip, "is_site_local", False))
 
 
 def _pinned_get(host: str, ip: str, port: int, use_tls: bool,

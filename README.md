@@ -411,8 +411,8 @@
 
 - **范围**：供应商/模型/key、tutor-fast/tutor-pro 映射、价格倍率、测试连接，页面 `/admin/config`、接口 `/api/admin/config*`，详见 [docs/ADMIN-CONFIG.md](docs/ADMIN-CONFIG.md)。仅 18081 管理面（SSH 隧道）访问，公网 Caddy 对 `/admin/config*` 与 `/api/admin/*` 一律 403，接口层再验 Admin Key+来源白名单，写操作须 CSRF token。
 - **key 只写**：永不回显明文/尾 4/指纹，只回 `key_set`/`needs_refill` 与更新时间；DB 只存密文（AAD 绑供应商+api_base origin，**host 变更须重填**、旧 key 不带到新主机），主密钥 `ADMIN_CONFIG_MASTER_KEY`（>=32 字符）只经服务器 `.env` 注入、与 DB 分离并单独备份，丢失/轮换须手工重填各供应商 key（未重填保存被挡）；未配主密钥接口 503、占位/弱值启动拒绝。审计脱敏，不记 key 任何片段。
-- **映射与热重载降级**：保存生成 LiteLLM config 原子替换（文件 0600/目录 0700，含明文 key 供 LiteLLM 读）；清空 key 删除生成明文，无生成标记的在用配置不覆盖不删除；配了 `ADMIN_CONFIG_RELOAD_URL` 且调用成功才算热重载，失败回滚旧文件并校验回滚 reload、不落库；**未配 reload 端点只生成、待重启 LiteLLM 生效，不宣称热重载**。倍率保存即生效并生成新 `pricing_version`（历史快照不变，敞口超限拒绝），版本冲突 CAS rowcount 校验回 409。
-- **测试连接 SSRF**：仅 https（内网 http/私网须 `ADMIN_CONFIG_TEST_ALLOW_HOSTS` allowlist），端口白名单 `ADMIN_CONFIG_ALLOWED_PORTS`（默认仅 443），api_base/key 拒 CRLF/控制字符，DNS 解析逐 IP 验公网、连接钉 IP 防 rebinding，不跟随重定向、超时/响应上限，不回显 key；已存 key 只发往绑定 host。
+- **映射与热重载降级**：保存生成 LiteLLM config 原子替换（文件 0600/目录 0700，含明文 key 供 LiteLLM 读）；清空 key 删除生成明文，无生成标记的在用配置不覆盖不删除；配了 `ADMIN_CONFIG_RELOAD_URL` 且调用成功才算热重载，失败回滚旧文件并校验回滚 reload、不落库；**未配 reload 端点只生成、待重启 LiteLLM 生效，不宣称热重载**。倍率与配置同事务生成新 `pricing_version`、DB commit 后才应用到进程（只 update 无空窗，commit 失败不生效），历史快照不变，敞口超限拒绝；PUT 全程进程锁串行+版本冲突 CAS rowcount 校验回 409，并发一成一 409、文件 DB 一致。reload 只发内网端点且不跟随重定向（master key 不外带）。
+- **测试连接 SSRF**：仅 https（内网 http/私网须 `ADMIN_CONFIG_TEST_ALLOW_HOSTS` allowlist），端口白名单 `ADMIN_CONFIG_ALLOWED_PORTS`（默认仅 443），api_base/key 拒 CRLF/控制字符，保存即拒私网/元数据/非规范数字 IP 主机（allowlist 内网供应商除外），DNS 解析逐 IP 验公网单播（含转换内嵌私网）、连接钉 IP 防 rebinding，不跟随重定向、超时/响应上限，不回显 key；已存 key 只发往绑定 host。启用前 18081 实测与备份口径见 docs/ADMIN-CONFIG.md，未实测不启用。
 - **补项 call_type 注入**：embedding 打标只信 LiteLLM 框架 `call_type` 参数，请求体里的 `call_type` 是客户端可控字段，注入 `call_type=embedding` 不得冒领向量化功能标签，pre-call 钩子剥除该字段。
 - **N3 exit criteria**：
   - [x] 18081 隔离口径+Caddy 公网 403+Admin Key/来源白名单+CSRF 矩阵

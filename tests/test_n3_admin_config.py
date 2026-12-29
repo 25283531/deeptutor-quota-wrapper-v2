@@ -423,3 +423,256 @@ def test_ssrf_port_allowlist_and_crlf(n3_env, monkeypatch):
     with pytest.raises(HTTPException) as exc:
         _put(db, 0, _state(), {"deepseek": SECRET + "\r\nX-Inject: 1"})
     assert exc.value.status_code == 422
+
+
+# ---- 小江复审 3 组专项（PUT 全程锁/倍率 commit 后应用/SSRF+重定向） ----
+
+def test_put_serialized_by_lock(n3_env, monkeypatch):
+    """复审 1：PUT 全程锁——并发保存串行，后到者读到新 version 回 409，
+    文件与 DB 不交错（无锁时两者同读 version=1、文件互相覆盖）。"""
+    import threading
+    import time as _time
+    db, gen = n3_env[0].session, n3_env[1]
+    _put(db, 0, _state(), {"deepseek": SECRET})
+    monkeypatch.setattr(cfg, "ADMIN_CONFIG_RELOAD_URL",
+                        "http://litellm:4000/reload")
+    entered = threading.Event()
+
+    def slow_reload():
+        entered.set()
+        _time.sleep(0.3)
+        return True
+
+    monkeypatch.setattr(main_mod, "_attempt_litellm_reload", slow_reload)
+    results = {}
+
+    def worker(tag, model):
+        session = n3_env[0].Session()
+        try:
+            state = _state()
+            state["providers"][0]["models"]["tutor-fast"] = model
+            results[tag] = ("ok", _put(session, 1, state))
+        except HTTPException as exc:
+            results[tag] = ("err", exc.status_code)
+        finally:
+            session.close()
+
+    t1 = threading.Thread(target=worker, args=("a", "model-a"))
+    t1.start()
+    assert entered.wait(5)  # a 已进临界区（生成文件后 reload 中）
+    t2 = threading.Thread(target=worker, args=("b", "model-b"))
+    t2.start()
+    t1.join(10)
+    t2.join(10)
+    assert results["a"][0] == "ok" and results["a"][1]["version"] == 2
+    assert results["b"] == ("err", 409)
+    assert "model-a" in gen.read_text()
+    assert "model-b" not in gen.read_text()
+    db.expire_all()
+    assert db.get(AdminConfigState, 1).version == 2
+    assert not main_mod._admin_config_put_lock.locked()
+
+
+def test_multipliers_applied_after_commit(n3_env, monkeypatch):
+    """复审 2：倍率 commit 后才应用——生成 pricing_version/审计时
+    进程仍是旧倍率；commit 失败倍率不生效、文件回滚、DB 不落库。"""
+    db, gen = n3_env[0].session, n3_env[1]
+    _put(db, 0, _state(), {"deepseek": SECRET})
+    old_mult = cfg.MODEL_MULTIPLIERS["tutor-pro"]
+    seen = {}
+    orig_ensure = main_mod.ensure_pricing_version
+
+    def spy_ensure(session, *a, **k):
+        seen["at_pricing"] = cfg.MODEL_MULTIPLIERS["tutor-pro"]
+        return orig_ensure(session, *a, **k)
+
+    monkeypatch.setattr(main_mod, "ensure_pricing_version", spy_ensure)
+    state = _state()
+    state["model_multipliers"]["tutor-pro"] = 2.05
+    out = _put(db, 1, state)
+    assert seen["at_pricing"] == old_mult  # commit 前未应用
+    assert cfg.MODEL_MULTIPLIERS["tutor-pro"] == 2.05  # commit 后生效
+    snap = json.loads(db.get(PricingVersion,
+                             out["pricing_version"]).snapshot_json)
+    assert snap["model_multipliers"]["tutor-pro"] == 2.05
+
+    # commit 失败：倍率保持 2.05 不被新值污染，文件/DB 回滚
+    old_content = gen.read_text()
+    state2 = _state()
+    state2["model_multipliers"]["tutor-pro"] = 1.95
+    state2["providers"][0]["models"]["tutor-fast"] = "other-model"
+    real_commit = type(db).commit
+    fail = {"on": True}
+
+    def flaky_commit(self):
+        if fail["on"]:
+            fail["on"] = False
+            raise RuntimeError("commit boom")
+        return real_commit(self)
+
+    monkeypatch.setattr(type(db), "commit", flaky_commit)
+    with pytest.raises(RuntimeError):
+        _put(db, 2, state2)
+    monkeypatch.setattr(type(db), "commit", real_commit)
+    assert cfg.MODEL_MULTIPLIERS["tutor-pro"] == 2.05
+    assert gen.read_text() == old_content
+    db.expire_all()
+    assert db.get(AdminConfigState, 1).version == 2
+
+
+def test_ssrf_private_and_embedded_ips_rejected(n3_env):
+    """复审 3a：私网/保留/转换内嵌私网 IP 一律拒绝，getter 不被调用。"""
+    called = []
+    getter = lambda *a: called.append(a) or (200, b"{}")
+    private_ips = [
+        "127.0.0.1", "10.0.0.1", "172.16.0.1", "192.168.1.1",
+        "169.254.169.254",  # 云元数据
+        "100.64.0.1",  # CGNAT
+        "0.0.0.0", "224.0.0.1", "240.0.0.1", "255.255.255.255",
+        "192.0.2.1", "198.51.100.1", "203.0.113.1",  # 文档段
+        "::1", "fe80::1", "fd00::1", "ff02::1", "::",
+        "::ffff:127.0.0.1", "::ffff:10.0.0.1",  # IPv4-mapped
+        "64:ff9b::a00:1", "64:ff9b:1::7f00:1",  # NAT64 内嵌私网
+        "2002:0a00:0001::1",  # 6to4 内嵌 10.0.0.1
+        "2001:db8::1",
+    ]
+    for ip in private_ips:
+        assert acfg._ip_is_public(ip) is False, ip
+        with pytest.raises(acfg.ConfigError):
+            acfg.test_connection(
+                "https://evil.example.com/v1", SECRET,
+                resolver=lambda h, p, ip=ip: [ip], getter=getter)
+    assert called == []
+    # 公网单播（含 NAT64 内嵌公网）仍放行
+    assert acfg._ip_is_public("93.184.216.34") is True
+    assert acfg._ip_is_public("64:ff9b::5db8:d822") is True
+
+
+def test_reload_does_not_follow_redirect(n3_env, monkeypatch):
+    """复审 3b：reload 3xx 不跟随（master key 不带往重定向目标，
+    含私网目标），直连 2xx 才算成功；凭据/fragment URL 直接拒绝。"""
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    hits = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            hits.append((self.path, self.headers.get("Authorization")))
+            if self.path == "/redir":
+                self.send_response(302)
+                self.send_header(
+                    "Location", "http://169.254.169.254/latest/meta-data/")
+                self.end_headers()
+            elif self.path == "/redir-local":
+                self.send_response(307)
+                self.send_header("Location", "/target")
+                self.end_headers()
+            else:
+                self.send_response(200)
+                self.end_headers()
+
+        def log_message(self, *a):
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base = f"http://127.0.0.1:{server.server_port}"
+        monkeypatch.setattr(cfg, "LITELLM_MASTER_KEY", "master-test-key")
+        for path in ("/redir", "/redir-local"):
+            monkeypatch.setattr(cfg, "ADMIN_CONFIG_RELOAD_URL", base + path)
+            assert main_mod._attempt_litellm_reload() is False
+        assert [h[0] for h in hits] == ["/redir", "/redir-local"]
+        monkeypatch.setattr(cfg, "ADMIN_CONFIG_RELOAD_URL", base + "/ok")
+        assert main_mod._attempt_litellm_reload() is True
+        # 凭据/fragment/控制字符 URL 不发请求直接失败
+        for bad in (f"http://user:pass@127.0.0.1:{server.server_port}/ok",
+                    base + "/ok#frag", base + "/ok\r\nX-Inject: 1",
+                    "ftp://127.0.0.1/ok"):
+            monkeypatch.setattr(cfg, "ADMIN_CONFIG_RELOAD_URL", bad)
+            assert main_mod._attempt_litellm_reload() is False
+        assert [h[0] for h in hits] == ["/redir", "/redir-local", "/ok"]
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_save_rejects_private_metadata_hosts(n3_env, monkeypatch):
+    """复审 5a：保存时拒私网/元数据/非规范数字 IP 主机，
+    allowlist 内网供应商显式登记后才放行。"""
+    db, gen = n3_env[0].session, n3_env[1]
+    bad_bases = [
+        "https://169.254.169.254/v1", "https://10.0.0.1/v1",
+        "https://172.16.0.1/v1", "https://192.168.1.1/v1",
+        "https://127.0.0.1/v1", "https://[::1]/v1",
+        "https://[fd00::1]/v1", "https://[::ffff:127.0.0.1]/v1",
+        "https://[64:ff9b::a9fe:a9fe]/v1",  # NAT64 内嵌元数据 IP
+        "https://localhost/v1", "https://foo.localhost/v1",
+        "https://metadata.google.internal/v1",
+        "https://db.internal/v1", "https://nas.local/v1",
+        "https://2130706433/v1", "https://0x7f000001/v1",
+        "https://0177.0.0.1/v1", "https://127.1/v1",
+    ]
+    for base in bad_bases:
+        state = _state()
+        state["providers"][0]["api_base"] = base
+        with pytest.raises(HTTPException) as exc:
+            _put(db, 0, state, {"deepseek": SECRET})
+        assert exc.value.status_code == 422, base
+    assert not gen.exists()  # 全部未落库未生成
+    assert db.get(AdminConfigState, 1) is None or \
+        db.get(AdminConfigState, 1).version == 0
+    # 公网 IP 字面量与公网域名正常保存
+    state = _state()
+    state["providers"][0]["api_base"] = "https://93.184.216.34/v1"
+    assert _put(db, 0, state, {"deepseek": SECRET})["version"] == 1
+    # allowlist 内网供应商：主机+端口双登记后放行
+    monkeypatch.setattr(cfg, "ADMIN_CONFIG_TEST_ALLOW_HOSTS",
+                        {"litellm-internal"})
+    monkeypatch.setattr(cfg, "ADMIN_CONFIG_ALLOWED_PORTS", {443, 11434})
+    state = _state()
+    state["providers"][0]["api_base"] = "http://litellm-internal:11434/v1"
+    assert acfg.validate_state(state)["providers"][0]["api_base"] == \
+        "http://litellm-internal:11434/v1"
+
+
+def test_reload_host_policy(n3_env, monkeypatch):
+    """复审 5b：reload 只准内网端点，公网/元数据主机不发请求。"""
+    for host in ("litellm", "localhost", "127.0.0.1", "10.0.0.5",
+                 "172.20.0.5", "192.168.1.5", "::1", "fd00::5",
+                 "litellm.internal", "host.local"):
+        assert main_mod._reload_host_allowed(host) is True, host
+    for host in ("api.example.com", "93.184.216.34", "8.8.8.8",
+                 "169.254.169.254", "metadata.google.internal",
+                 "100.64.0.1", "192.0.2.1", "224.0.0.1", "0.0.0.0",
+                 "evil.com", "sub.litellm.example.com"):
+        assert main_mod._reload_host_allowed(host) is False, host
+    # 策略拒绝时不构造 opener、不发任何请求（master key 不外带）
+    def boom():
+        raise AssertionError("opener must not be built")
+
+    monkeypatch.setattr(main_mod, "_no_redirect_opener", boom)
+    for url in ("https://api.example.com/reload",
+                "http://169.254.169.254/latest/meta-data/",
+                "http://metadata.google.internal/computeMetadata/v1/"):
+        monkeypatch.setattr(cfg, "ADMIN_CONFIG_RELOAD_URL", url)
+        assert main_mod._attempt_litellm_reload() is False
+
+
+def test_apply_multipliers_update_only(n3_env):
+    """复审 2b：倍率只 update 不 clear，无空窗（额外键不被清掉，
+    源码无 clear 调用）。"""
+    import inspect
+    src = inspect.getsource(acfg.apply_multipliers)
+    assert ".clear()" not in src
+    cfg.MODEL_MULTIPLIERS["sentinel"] = 9.9
+    try:
+        state = _state()
+        state["model_multipliers"]["tutor-pro"] = 2.05
+        acfg.apply_multipliers(state)
+        assert cfg.MODEL_MULTIPLIERS["tutor-pro"] == 2.05
+        assert cfg.MODEL_MULTIPLIERS["sentinel"] == 9.9
+    finally:
+        cfg.MODEL_MULTIPLIERS.pop("sentinel", None)

@@ -102,7 +102,7 @@ from .payment import (
     verify_mock_token,
     verify_xunhu_callback,
 )
-from .pricing import LEGACY_VERSION, ensure_pricing_version
+from .pricing import LEGACY_VERSION, current_snapshot, ensure_pricing_version
 from .h3_ops import (audit_stored_uids, dead_letter_key,
                      dead_letter_state_key, dead_letter_token_value,
                      dead_letter_user_id, inc_metric,
@@ -144,9 +144,16 @@ def on_startup():
         if row is not None and row.version:
             try:
                 state = acfg.validate_state(json.loads(row.config_json))
-                acfg.apply_multipliers(state)
-                ensure_pricing_version(db)
+                snapshot = current_snapshot()
+                snapshot["model_multipliers"] = dict(
+                    sorted(state["model_multipliers"].items()))
+                snapshot["feature_multipliers"] = dict(
+                    sorted(state["feature_multipliers"].items()))
+                snapshot["feature_min_tokens"] = dict(
+                    sorted(state["feature_min_tokens"].items()))
+                ensure_pricing_version(db, snapshot=snapshot)
                 db.commit()
+                acfg.apply_multipliers(state)  # commit 后才应用
             except Exception:
                 db.rollback()
                 logging.getLogger("billing.main").warning(
@@ -2965,14 +2972,78 @@ def admin_config_csrf():
             "expires_in": acfg.CSRF_TTL_SECONDS}
 
 
-def _attempt_litellm_reload() -> bool:
+def _no_redirect_opener():
+    """reload 不跟随重定向的 opener：3xx 一律判失败。
+
+    urllib 默认跟随 301/302/303/307/308 并把 Authorization
+    （LiteLLM master key）带到重定向目标，目标可被指向私网/
+    外部地址（SSRF + 密钥外带）；reload 端点只认直连 2xx。
+    """
     import urllib.request
+
+    class _Handler(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            return None  # 不跟随：上层收到 HTTPError 判失败
+
+    return urllib.request.build_opener(_Handler())
+
+
+def _reload_host_allowed(host: str) -> bool:
+    """reload 主机策略（复审必修）：只准内网 LiteLLM 端点。
+
+    请求带 LiteLLM master key，只发往回环/私网 IP、单标签
+    Docker 服务名（如 litellm）、.local/.internal 内网名或
+    显式 allowlist 主机；公网域名/IP、云元数据（169.254.169.254
+    等链路本地、metadata.google.internal）一律拒绝，防配置
+    误填/被改后 master key 外带或打内网元数据服务。
+    """
+    import ipaddress
+    host_l = (host or "").lower().rstrip(".")
+    if host_l in cfg.ADMIN_CONFIG_TEST_ALLOW_HOSTS:
+        return True
+    if host_l in ("metadata.google.internal", "metadata.goog",
+                  "instance-data"):
+        return False
+    try:
+        ip = ipaddress.ip_address(host_l)
+    except ValueError:
+        ip = None
+    if ip is not None:
+        # 只认回环/RFC1918/ULA；is_private 还含文档段/CGNAT 等，
+        # 不按它放行，元数据链路本地更不在内。
+        return any(ip in ipaddress.ip_network(net) for net in (
+            "127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12",
+            "192.168.0.0/16", "::1/128", "fc00::/7"))
+    if host_l == "localhost" or host_l.endswith((".localhost", ".local",
+                                                 ".internal")):
+        return True
+    # 单标签主机名=Docker/内网服务名（litellm）；带点公网域名拒绝
+    return bool(re.fullmatch(r"[a-z0-9][a-z0-9_-]*", host_l))
+
+
+def _attempt_litellm_reload() -> bool:
+    import urllib.error
+    import urllib.request
+    url = cfg.ADMIN_CONFIG_RELOAD_URL or ""
+    parsed = urlparse(url)
+    # 端点来自服务器 .env（运营者配置），仍做纵深校验：拒凭据/
+    # fragment/控制字符，防配置误填把 master key 发往异处。
+    if parsed.scheme not in ("http", "https") or not parsed.hostname \
+            or parsed.username or parsed.password or parsed.fragment \
+            or any(ord(ch) <= 0x20 or ord(ch) == 0x7f for ch in url):
+        return False
+    if not _reload_host_allowed(parsed.hostname):
+        return False
     req = urllib.request.Request(
-        cfg.ADMIN_CONFIG_RELOAD_URL, data=b"{}", method="POST",
+        url, data=b"{}", method="POST",
         headers={"Content-Type": "application/json",
                  "Authorization": f"Bearer {cfg.LITELLM_MASTER_KEY}"})
-    with urllib.request.urlopen(req, timeout=5) as resp:
-        return 200 <= resp.status < 300
+    opener = _no_redirect_opener()
+    try:
+        with opener.open(req, timeout=5) as resp:
+            return 200 <= resp.status < 300
+    except (urllib.error.URLError, OSError, ValueError):
+        return False
 
 
 def _cas_update_admin_config(db: Session, expected_version: int,
@@ -3010,12 +3081,26 @@ def _restore_generated_and_verify(path: Path, old_content) -> bool:
         return False
 
 
+# PUT 全程锁（复审必修）：读行→生成文件→reload→CAS→commit
+# 全程串行，防两个并发保存交错写文件/reload 旧新配置、CAS 后
+# 文件与 DB 版本错位。billing 单 worker，进程锁即全程锁。
+_admin_config_put_lock = threading.Lock()
+
+
 @app.put("/api/admin/config", dependencies=[Depends(verify_admin)])
 def admin_config_put(req: AdminConfigPutRequest, request: Request,
                      x_csrf_token: Optional[str] = Header(default=None),
                      db: Session = Depends(get_db)):
+    with _admin_config_put_lock:
+        return _admin_config_put_locked(req, request,
+                                        x_csrf_token=x_csrf_token, db=db)
+
+
+def _admin_config_put_locked(req: AdminConfigPutRequest, request: Request,
+                             x_csrf_token: Optional[str] = None,
+                             db: Session = Depends(get_db)):
     """保存配置：CAS 版本冲突 409；生成文件原子替换，reload 失败
-    回滚并校验 reload、不落库；倍率即时生效并生成新
+    回滚并校验 reload、不落库；倍率 commit 后应用并生成新
     pricing_version；审计脱敏（不记 key 任何片段）。
 
     必修口径：key 绑 host（变更须重填）、主密钥轮换后旧密文须
@@ -3172,9 +3257,6 @@ def admin_config_put(req: AdminConfigPutRequest, request: Request,
         elif cleared_names or not active:
             reload_status = "cleared_pending_restart"
 
-    old_multipliers = (dict(cfg.MODEL_MULTIPLIERS),
-                       dict(cfg.FEATURE_MULTIPLIERS),
-                       dict(cfg.FEATURE_MIN_TOKENS))
     new_version = req.expected_version + 1
     try:
         if not _cas_update_admin_config(
@@ -3193,8 +3275,18 @@ def admin_config_put(req: AdminConfigPutRequest, request: Request,
                         + ("" if verified else
                            "；生成文件已恢复但回滚 reload 校验失败，"
                            "须人工核对 LiteLLM 实际加载配置")))
-        acfg.apply_multipliers(state)
-        pricing_row = ensure_pricing_version(db)
+        # 倍率 commit 后才应用（复审必修）：价格版本行按待保存
+        # 倍率快照与配置同事务生成，commit 前进程仍按旧倍率+
+        # 旧 pricing_version 计费，不出现未落库倍率先行生效、
+        # commit 失败还要回滚进程状态的窗口。
+        snapshot = current_snapshot()
+        snapshot["model_multipliers"] = dict(
+            sorted(state["model_multipliers"].items()))
+        snapshot["feature_multipliers"] = dict(
+            sorted(state["feature_multipliers"].items()))
+        snapshot["feature_min_tokens"] = dict(
+            sorted(state["feature_min_tokens"].items()))
+        pricing_row = ensure_pricing_version(db, snapshot=snapshot)
         record_audit(
             db, request, actor="admin", action="admin.config_update",
             target=active or "-",
@@ -3208,12 +3300,6 @@ def admin_config_put(req: AdminConfigPutRequest, request: Request,
         raise
     except Exception:
         db.rollback()
-        cfg.MODEL_MULTIPLIERS.clear()
-        cfg.MODEL_MULTIPLIERS.update(old_multipliers[0])
-        cfg.FEATURE_MULTIPLIERS.clear()
-        cfg.FEATURE_MULTIPLIERS.update(old_multipliers[1])
-        cfg.FEATURE_MIN_TOKENS.clear()
-        cfg.FEATURE_MIN_TOKENS.update(old_multipliers[2])
         if file_touched:
             if not _restore_generated_and_verify(generated_path,
                                                  old_content):
@@ -3221,6 +3307,8 @@ def admin_config_put(req: AdminConfigPutRequest, request: Request,
                     "admin config rollback reload verification failed; "
                     "manual check of LiteLLM loaded config required")
         raise
+    # commit 成功后才把倍率应用到进程（见上）
+    acfg.apply_multipliers(state)
     return {"version": new_version,
             "pricing_version": pricing_row.version,
             "reload_status": reload_status}

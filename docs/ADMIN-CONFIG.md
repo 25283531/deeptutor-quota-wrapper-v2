@@ -71,11 +71,21 @@
   不宣称热重载**，接口回 `reload_status=generated_pending_restart`。
   首次启用须把 litellm 的 `--config` 切到生成文件路径并重启
   一次核对（在途请求按旧映射完成、新请求走新映射）。
-- 倍率（模型/功能/最低消费）保存即在 billing 进程生效并生成新
-  `pricing_version`，历史订单/账本快照不变；重启时从配置表
-  回载。倍率组合敞口超 `MAX_EXPOSURE_TOKENS_PER_USER` 拒绝保存。
+- 倍率（模型/功能/最低消费）与配置同事务生成新
+  `pricing_version`（按待保存倍率快照），**DB commit 成功后**
+  才应用到 billing 进程（只 `update` 不 `clear`，无空窗）；
+  commit 失败倍率不生效、生成文件回滚、DB 不落库。历史订单/
+  账本快照不变；重启时从配置表回载。倍率组合敞口超
+  `MAX_EXPOSURE_TOKENS_PER_USER` 拒绝保存。
 - 版本冲突：保存须带 `expected_version`，与当前不一致回 409，
-  刷新后重试（防两人/两页互相覆盖）。
+  刷新后重试。PUT 全程进程锁串行（读行→生成文件→reload→
+  CAS→commit→应用倍率），并发保存一成一 409、文件与 DB 一致
+  （billing 单 worker 前提，见部署清单单副本核对）。
+- **reload 主机策略与禁重定向**：reload 请求带 LiteLLM master
+  key，只发往回环/RFC1918/ULA、单标签 Docker 服务名（如
+  `litellm`）、`.local`/`.internal` 或 allowlist 主机；公网
+  域名/IP、云元数据地址一律不发。3xx 重定向不跟随、判失败
+  回滚（防 master key 被带往重定向目标）。
 
 ## 测试连接（SSRF 防护）
 
@@ -87,9 +97,36 @@
   `ADMIN_CONFIG_ALLOWED_PORTS`（默认仅 443；内网非标端口如
   11434 须显式登记，并同步登记 allowlist 主机）。api_base 与
   key 含 CRLF/空白/控制字符一律拒绝（头注入防护）。
-- DNS 解析后逐 IP 校验公网地址，连接钉住已校验 IP（TLS SNI/
-  证书校验仍按原主机名），防 DNS rebinding；不跟随重定向，
-  超时 5 秒、响应上限 64KB。结果与拒绝均审计（脱敏）。
+- **保存拒私网/元数据**：api_base 主机为私网/回环/链路本地
+  （含 169.254.169.254）/保留/转换内嵌私网 IP 字面量、
+  localhost/.local/.internal 等内网名、metadata 主机名或
+  非规范数字 IP 写法（2130706433、0x7f000001 等）时保存即
+  拒绝；内网供应商须登记 allowlist 主机（+端口白名单）才放行。
+- DNS 解析后逐 IP 校验公网单播（私网/保留/组播/CGNAT/文档段/
+  IPv4-mapped/6to4/Teredo/NAT64 内嵌私网均拒），连接钉住已
+  校验 IP（TLS SNI/证书校验仍按原主机名），防 DNS rebinding；
+  不跟随重定向，超时 5 秒、响应上限 64KB。结果与拒绝均审计
+  （脱敏）。残余：域名保存时不解析校验，LiteLLM 调用时解析
+  结果可变，靠测试连接校验 + LiteLLM 网络隔离兜底。
+
+## 启用前实测与备份口径（登记，未实测不启用）
+
+- [ ] **18081 入仓实测**（启用管理页保存功能前，服务器实测
+  留证）：18080 公网面 `/admin/config`、`/api/admin/*` 无条件
+  403；18081 经 SSH 隧道同路径 200、页面加载、填 Admin Key
+  后 GET/PUT/CSRF 全流程通；非管理路径 403；保存生成文件
+  0600/目录 0700、清空删明文、无标记在用配置不覆盖；reload
+  端点契约（直连 2xx、3xx 不跟随判失败回滚）与回滚 reload
+  校验各演练一次。证据：两边 curl 状态码、文件权限、审计行
+  （脱敏）。未实测前只按「生成待重启」口径，不宣称热重载，
+  不切 litellm `--config` 到生成文件。
+- [ ] **备份口径**：主密钥单独备份（密码管理器/离线，与 DB
+  备份分开存放）；DB 备份含 `admin_config_state` 密文行；
+  生成文件含明文 key，按密钥文件对待——备份加密、权限 0600、
+  不进仓、不与主密钥同处。恢复顺序：先恢复 `.env` 主密钥 →
+  恢复 DB → 核对 `needs_refill` 全 false → 再生成/核对生成
+  文件权限；主密钥丢失或不符时逐个手工重填供应商 key，
+  不得拿生成文件明文反推回填（防明文扩散）。
 
 ## 不做 / 残余
 
