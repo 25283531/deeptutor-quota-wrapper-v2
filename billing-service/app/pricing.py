@@ -58,12 +58,16 @@ def latest_pricing_version(db: Session) -> Optional[PricingVersion]:
     )
 
 
-def ensure_pricing_version(db: Session, now: Optional[datetime] = None) -> PricingVersion:
+def ensure_pricing_version(db: Session, now: Optional[datetime] = None,
+                           snapshot: Optional[dict] = None) -> PricingVersion:
     """返回与当前 config 一致的价格版本；不一致则新增版本行（v1、v2、…）。
 
     不提交事务，由调用方决定提交时机。旧版本行永不修改/删除。
+    snapshot 显式传入时按该快照播种（管理页倍率须 commit 后才应用
+    到进程，价格版本行先按待保存倍率生成、与落库配置同事务提交）。
     """
-    snapshot = current_snapshot()
+    if snapshot is None:
+        snapshot = current_snapshot()
     snapshot_json = _snapshot_json(snapshot)
     latest = latest_pricing_version(db)
     if latest is not None and latest.snapshot_json == snapshot_json:
@@ -87,5 +91,5 @@ def ensure_pricing_version(db: Session, now: Optional[datetime] = None) -> Prici
         latest = latest_pricing_version(db)
         if latest is not None and latest.snapshot_json == snapshot_json:
             return latest
-        return ensure_pricing_version(db, now)
+        return ensure_pricing_version(db, now, snapshot=snapshot)
     return row

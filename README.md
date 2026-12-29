@@ -337,8 +337,10 @@
   后请求上述接口渲染四维表，密钥只存页面内存不落 storage。脚本外置
   为 `GET /admin/usage.js` 同源静态路由（页面 CSP `script-src 'self'`
   无 `unsafe-inline`，内联脚本会被拦截，不放宽 CSP）；Caddy 对
-  `/admin/usage` 与 `/admin/usage.js` 均加 `private_ranges` 内网限制
-  （其余 403），与 `/api/admin/*` 同口径。批2 `feature_usage` 观察
+  公网面 Caddy 对 `/admin/usage`、`/admin/usage.js` 与
+  `/api/admin/*` 无条件 403（不按来源 IP 放行，隧道后源 IP
+  可能恒为网桥网关）；管理访问只走 18081 管理面
+  （`caddy/Caddyfile.admin`，SSH 隧道）。批2 `feature_usage` 观察
   接口保留不变。
 
   | 编号 | 项 | 实现 | 状态 |
@@ -404,6 +406,25 @@
   - [ ] CI 以最新 head 绿
   - [ ] 小江审核通过后由小光验收合并；上游知识库路由服务器实测核对 `STORAGE_GUARD_PATHS`
 - **真实 IP 信任链（先测后定、不放宽）**：公网 Caddy 只信回环的 `CF-Connecting-IP`，cloudflared 经宿主机端口入容器时源 IP 可能为 Docker 网桥网关，2026-12-28 服务器实测 `remote_ip`/`client_ip` 全为 `172.22.0.1`（Docker 网桥网关），真实 IP 未被采信、审计/限流失真，**未修复、未闭环，不宣称真实 IP 已通**。判定与处置见 [docs/PREDEPLOY.md](docs/PREDEPLOY.md) 5.2：先看 Caddy access log `remote_ip`/`client_ip` 实测，修复二选一（只信网关 /32，或 cloudflared 入 dtnet 直连公网 Caddy）经小江审，禁止放宽到 `private_ranges`/RFC1918/`/24`。
+
+### 管理配置页（批N3，仅 18081）
+
+- **范围**：供应商/模型/key、tutor-fast/tutor-pro 映射、价格倍率、测试连接，页面 `/admin/config`、接口 `/api/admin/config*`，详见 [docs/ADMIN-CONFIG.md](docs/ADMIN-CONFIG.md)。仅 18081 管理面（SSH 隧道）访问，公网 Caddy 对 `/admin/config*` 与 `/api/admin/*` 一律 403，接口层再验 Admin Key+来源白名单，写操作须 CSRF token。
+- **key 只写**：永不回显明文/尾 4/指纹，只回 `key_set`/`needs_refill` 与更新时间；DB 只存密文（AAD 绑供应商+api_base origin，**host 变更须重填**、旧 key 不带到新主机），主密钥 `ADMIN_CONFIG_MASTER_KEY`（>=32 字符）只经服务器 `.env` 注入、与 DB 分离并单独备份，丢失/轮换须手工重填各供应商 key（未重填保存被挡）；未配主密钥接口 503、占位/弱值启动拒绝。审计脱敏，不记 key 任何片段。
+- **映射与热重载降级**：保存生成 LiteLLM config 原子替换（文件 0600/目录 0700，含明文 key 供 LiteLLM 读）；清空 key 删除生成明文，无生成标记的在用配置不覆盖不删除；配了 `ADMIN_CONFIG_RELOAD_URL` 且调用成功才算热重载，失败回滚旧文件并校验回滚 reload、不落库；**未配 reload 端点只生成、待重启 LiteLLM 生效，不宣称热重载**。倍率与配置同事务生成新 `pricing_version`、DB commit 后才应用到进程（只 update 无空窗，commit 失败不生效），历史快照不变，敞口超限拒绝；PUT 全程进程锁串行+版本冲突 CAS rowcount 校验回 409，并发一成一 409、文件 DB 一致。reload 只发内网端点且不跟随重定向（master key 不外带）。
+- **测试连接 SSRF**：仅 https（内网 http/私网须 `ADMIN_CONFIG_TEST_ALLOW_HOSTS` allowlist），端口白名单 `ADMIN_CONFIG_ALLOWED_PORTS`（默认仅 443），api_base/key 拒 CRLF/控制字符，保存即拒私网/元数据/非规范数字 IP 主机（allowlist 内网供应商除外），DNS 解析逐 IP 验公网单播（含转换内嵌私网）、连接钉 IP 防 rebinding，不跟随重定向、超时/响应上限，不回显 key；已存 key 只发往绑定 host。启用前 18081 实测与备份口径见 docs/ADMIN-CONFIG.md，未实测不启用。
+- **补项 call_type 注入**：embedding 打标只信 LiteLLM 框架 `call_type` 参数，请求体里的 `call_type` 是客户端可控字段，注入 `call_type=embedding` 不得冒领向量化功能标签，pre-call 钩子剥除该字段。
+- **N3 exit criteria**：
+  - [x] 18081 隔离口径+Caddy 公网 403+Admin Key/来源白名单+CSRF 矩阵
+  - [x] key 只写不回显（无尾 4/指纹）、密文落库、主密钥分离/备份/轮换文档
+  - [x] 原子替换+reload 失败回滚不落库；未配 reload 如实降级待重启
+  - [x] 倍率新 pricing_version+敞口守卫+版本冲突 409
+  - [x] 测试连接 SSRF（私网/rebinding/http 拒绝、钉 IP）
+  - [x] call_type 注入修复（只信框架参数、剥除请求体字段）
+  - [x] 小江 7 必修：key 绑 host 变更须重填、CAS rowcount、回滚 reload 校验、清空删明文+目录 0700、SSRF 端口白名单拒 CRLF、公网 18080 无条件拦 admin（18081 管理面单独 Caddyfile）、主密钥轮换手工重填
+  - [x] 全量测试通过
+  - [ ] CI 以最新 head 绿
+  - [ ] 小江审核通过后由小光验收合并；reload 端点契约服务器实测
 
 ## 支付关闭模式（PAYMENT_PROVIDER=disabled）
 

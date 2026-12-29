@@ -300,6 +300,23 @@ class RegistrationControl(Base):
     updated_at = Column(DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False)
 
 
+class AdminConfigState(Base):
+    """批N3 管理配置单行状态：非密钥配置 JSON + 供应商 key 密文 JSON。
+
+    version 乐观锁防并发覆盖（保存须带 expected_version）；secrets_json
+    只存密文（主密钥在服务器 .env，与 DB 分离），接口永不回显明文/尾4。
+    """
+
+    __tablename__ = "admin_config_state"
+
+    id = Column(Integer, primary_key=True)
+    version = Column(Integer, default=0, nullable=False)
+    config_json = Column(Text, default="{}", nullable=False)
+    secrets_json = Column(Text, default="{}", nullable=False)
+    updated_at = Column(DateTime(timezone=True), default=utcnow,
+                        onupdate=utcnow, nullable=False)
+
+
 # 批1（与 H1 订单字段一次设计）新增列：表 -> 列名，迁移时逐列幂等补齐
 _MIGRATION_COLUMNS = {
     "payment_orders": (

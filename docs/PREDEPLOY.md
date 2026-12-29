@@ -57,7 +57,8 @@
 - [ ] Caddy 大文件需求核对（先核需求再定上限）：确认 DeepTutor 原生上传（教材/附件/图片等）实际业务最大文件、前端与上游各自限制；若业务需 >10MB，部署前评估并调整 `request_body max_size`（登记新值与理由、同步本清单与 README），不得部署后才发现上传全挂；若确认 ≤10MB，记录依据（产品口径/原生限制）存档。
 - [ ] Caddy 请求体上限 10MB 核对：`caddy/Caddyfile` 全站 `request_body { max_size 10MB }` 在位且 `caddy validate` 通过；注意支付回调另有应用层 `PAYMENT_CALLBACK_MAX_BODY_BYTES`（默认 16384）更严上限，两层不互相替代。
 - [ ] 接近上限上传冒烟（真实镜像+Caddy 全链）：用接近上限的文件（如 9MB 左右、或调整后上限的 90%）经真实上传入口上传，须成功落盘并可被后续流程读取/解析；略超上限（如 11MB）须被拒（413/连接拒绝）且前端报错可理解、不挂死不白屏；正常小文件与普通请求不受影响。证据：文件大小、状态码、耗时与前端表现记录。
-- [ ] `/admin/usage` 双向实测（缺一不可）：内网来源 `GET /admin/usage` 与 `/admin/usage.js` 均 200、页面可加载四维表（填 Admin Key 后）；公网来源（非 private_ranges，如外部网络/手机流量）同两路径均 **403**，且 `/api/admin/*` 公网同样 403；`/admin/usagefoo` 不被通配吞掉。证据留存两边 curl 状态码与来源说明。
+- [ ] 管理面双向实测（缺一不可，批N3 必修 6）：公网面 18080 对 `/admin/usage`、`/admin/usage.js`、`/admin/config`、`/api/admin/*` **无条件 403**（含隧道/网桥来源，不得按 private_ranges 放行）；18081 管理面（`caddy/Caddyfile.admin`，宿主机只绑 127.0.0.1、SSH 隧道）同路径 200、页面可加载（填 Admin Key 后），非管理路径 403；`/admin/usagefoo` 不被通配吞掉。证据留存两边 curl 状态码与来源说明。
+- [ ] 管理配置页启用前实测+备份口径（批N3 复审登记）：18081 入仓实测按 docs/ADMIN-CONFIG.md「启用前实测与备份口径」逐项留证（双面 403/200、GET/PUT/CSRF、生成文件 0600/目录 0700、清空删明文、在用配置不覆盖、reload 直连 2xx/3xx 不跟随回滚）；备份口径核对：主密钥与 DB 备份分开、生成明文按密钥文件加密备份、恢复顺序（主密钥→DB→needs_refill 核对→生成文件权限）演练一次。未实测不启用管理页保存、不切 litellm `--config`、不宣称热重载。
 - [ ] SQLite 单 worker+WAL+备份演练：核 Dockerfile/compose 均 `--workers 1` 且 billing 单副本（不 `--scale>1`）；`PRAGMA journal_mode` 为 `wal`、`busy_timeout` 为 30000；`scripts/backup.sh` 真跑，归档含 `billing/billing.db`，解包到临时目录 `PRAGMA integrity_check=ok` 且订单/账本行数可读，记录演练日期与归档名；PG 部署另做 pg_dump 演练。
 - [ ] 死信卷：billing 与 litellm 共用持久卷且可写，启动无告警；死信 list/action 内网可达。
 - [ ] 密钥最小注入逐服务清单（对照 `docker-compose.yml` 逐项打勾，`docker compose config` 脱敏核对；多一个少一个都登记）：

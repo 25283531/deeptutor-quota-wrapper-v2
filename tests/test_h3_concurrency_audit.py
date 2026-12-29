@@ -220,7 +220,7 @@ def test_migration_indexes_and_assets(db_env):
         assert idx in names
     caddy = (ROOT / "caddy/Caddyfile").read_text()
     assert "Strict-Transport-Security" in caddy and "max_size" in caddy
-    assert "private_ranges" in caddy
+    assert "remote_ip private_ranges" not in caddy  # 必修 6：公网无条件拦 admin
     compose = (ROOT / "docker-compose.yml").read_text()
     assert compose.count("/data/litellm") >= 2
     main_src = (ROOT / "billing-service/app/main.py").read_text()

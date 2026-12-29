@@ -158,18 +158,25 @@ def test_admin_usage_page_and_script_via_asgi(db_env):
         main.app.dependency_overrides.pop(main.get_db, None)
 
 
-def test_caddy_admin_usage_private_ranges():
-    """Caddy 资产断言：用量页与脚本仅内网来源，不落前端注入层。"""
+def test_caddy_admin_usage_public_unconditional_403():
+    """Caddy 资产断言（批N3 必修 6）：公网面管理路径无条件 403，
+    不按 private_ranges 放行（隧道后源 IP 可能恒为网桥网关）；
+    管理访问只走 18081 管理面 Caddyfile.admin。"""
     caddy = (ROOT / "caddy" / "Caddyfile").read_text(encoding="utf-8")
-    for handle, matcher in (("handle /admin/usage {", "@admin_usage_internal"),
-                            ("handle /admin/usage.js {",
-                             "@admin_usage_js_internal")):
+    for handle in ("handle /api/admin/* {", "handle /admin/usage {",
+                   "handle /admin/usage.js {", "handle /admin/config {",
+                   "handle /admin/config.js {"):
         assert handle in caddy, handle
         block = caddy.split(handle, 1)[1].split("\n    handle ", 1)[0]
-        assert f"{matcher} remote_ip private_ranges" in block
-        assert f"handle {matcher}" in block
-        assert "reverse_proxy billing-service:8090" in block
         assert "respond 403" in block
+        assert "reverse_proxy" not in block
+    assert "remote_ip private_ranges" not in caddy
     # 不用通配吞掉 /admin/usagefoo 等相邻路径
     assert "handle /admin/usage*" not in caddy
     assert "handle /admin/*" not in caddy
+    admin = (ROOT / "caddy" / "Caddyfile.admin").read_text(encoding="utf-8")
+    for handle in ("handle /api/admin/* {", "handle /admin/usage {",
+                   "handle /admin/config {"):
+        block = admin.split(handle, 1)[1].split("\n    handle", 1)[0]
+        assert "reverse_proxy billing-service:8090" in block
+    assert "respond 403" in admin  # 非管理路径一律 403

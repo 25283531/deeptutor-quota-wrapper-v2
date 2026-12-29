@@ -5,6 +5,7 @@
 import asyncio
 import csv
 import hashlib
+import json
 import hmac
 import logging
 import threading
@@ -64,6 +65,7 @@ from .config import (
     validate_runtime_config,
 )
 from .database import (
+    AdminConfigState,
     AuditLog,
     EntitlementEvent,
     InternalNonce,
@@ -78,6 +80,7 @@ from .database import (
     init_db,
 )
 from . import registration as reg
+from . import admin_config as acfg
 from . import storage as storage_mod
 from .membership import (
     apply_tier_entitlement,
@@ -99,7 +102,7 @@ from .payment import (
     verify_mock_token,
     verify_xunhu_callback,
 )
-from .pricing import LEGACY_VERSION, ensure_pricing_version
+from .pricing import LEGACY_VERSION, current_snapshot, ensure_pricing_version
 from .h3_ops import (audit_stored_uids, dead_letter_key,
                      dead_letter_state_key, dead_letter_token_value,
                      dead_letter_user_id, inc_metric,
@@ -135,6 +138,26 @@ def on_startup():
     init_db()
     with SessionLocal() as db:
         _assert_disabled_never_enabled(db)
+        # 批N3：回载管理页持久化的倍率（覆盖 env 起始值）并播种价格版本；
+        # 配置损坏不阻断启动，保留 env 倍率并告警（不静默宣称已生效）
+        row = db.get(AdminConfigState, 1)
+        if row is not None and row.version:
+            try:
+                state = acfg.validate_state(json.loads(row.config_json))
+                snapshot = current_snapshot()
+                snapshot["model_multipliers"] = dict(
+                    sorted(state["model_multipliers"].items()))
+                snapshot["feature_multipliers"] = dict(
+                    sorted(state["feature_multipliers"].items()))
+                snapshot["feature_min_tokens"] = dict(
+                    sorted(state["feature_min_tokens"].items()))
+                ensure_pricing_version(db, snapshot=snapshot)
+                db.commit()
+                acfg.apply_multipliers(state)  # commit 后才应用
+            except Exception:
+                db.rollback()
+                logging.getLogger("billing.main").warning(
+                    "admin config reload failed; keeping env multipliers")
 
 
 @asynccontextmanager
@@ -280,10 +303,10 @@ def apply_security_headers(response: Response, path: str, scheme: str = "http") 
         response.headers.setdefault(
             "Strict-Transport-Security", "max-age=31536000; includeSubDomains"
         )
-    if path.startswith("/api/") or path in ("/vip", "/admin/usage"):
+    if path.startswith("/api/") or path in ("/vip", "/admin/usage", "/admin/config"):
         response.headers.setdefault("Cache-Control", "no-store")
     elif path in ("/vip/widget.js", "/vip/vip.js", "/vip/vip.css",
-                  "/admin/usage.js"):
+                  "/admin/usage.js", "/admin/config.js"):
         response.headers.setdefault("Cache-Control", "no-cache")
     content_type = response.headers.get("content-type", "")
     if content_type.startswith("text/html"):
@@ -2840,6 +2863,528 @@ def admin_usage_js():
         media_type="application/javascript",
         headers={"Cache-Control": "no-cache"},
     )
+
+
+# ---- 批N3 管理配置页（仅 18081 管理面；公网 Caddy 403 + verify_admin）----
+
+class AdminConfigPutRequest(BaseModel):
+    expected_version: int = Field(ge=0)
+    state: dict
+    # 供应商 key 只写：缺席=保留、空串=清除、非空=更换；永不回显
+    provider_keys: dict = Field(default_factory=dict)
+
+
+class AdminConfigTestRequest(BaseModel):
+    api_base: str = Field(max_length=512)
+    api_key: str = Field(default="", max_length=4096)
+    provider_name: str = Field(default="", max_length=64)
+
+
+def _admin_config_row(db: Session) -> AdminConfigState:
+    row = db.get(AdminConfigState, 1)
+    if row is None:
+        row = AdminConfigState(id=1, version=0, config_json="{}",
+                               secrets_json="{}")
+        db.add(row)
+        db.flush()
+    return row
+
+
+def _require_master_key():
+    if not acfg.master_key_configured():
+        raise HTTPException(
+            status_code=503,
+            detail="管理配置未启用：服务器 .env 未配置 ADMIN_CONFIG_MASTER_KEY")
+
+
+def _require_admin_csrf(x_csrf_token: Optional[str]):
+    if not acfg.verify_csrf_token(x_csrf_token):
+        raise HTTPException(status_code=403, detail="CSRF token 无效或过期")
+
+
+@app.get("/admin/config")
+def admin_config_page():
+    """批N3 管理配置页静态壳（无数据；数据走管理员鉴权接口）。
+
+    仅应经 18081 管理面（SSH 隧道）访问：公网 Caddy 对 /admin/config*
+    与 /api/admin/* 一律 403，接口层 verify_admin 再验密钥+来源白名单。
+    """
+    return FileResponse(
+        STATIC_DIR / "admin_config.html",
+        media_type="text/html",
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@app.get("/admin/config.js")
+def admin_config_js():
+    return FileResponse(
+        STATIC_DIR / "admin_config.js",
+        media_type="application/javascript",
+        headers={"Cache-Control": "no-cache"},
+    )
+
+
+def _provider_origin(provider: dict) -> str:
+    return acfg.validate_api_base(provider["api_base"])[2]
+
+
+@app.get("/api/admin/config", dependencies=[Depends(verify_admin)])
+def admin_config_get(db: Session = Depends(get_db)):
+    """读当前配置：key 只回 key_set/更新时间，不回明文、尾4、指纹。
+
+    needs_refill=True 表示 key 绑定 host 已变更、旧格式无绑定或
+    主密钥已轮换（密文 MAC 不符），须手工重填（必修 1/7）。
+    """
+    _require_master_key()
+    row = _admin_config_row(db)
+    try:
+        state = (acfg.validate_state(json.loads(row.config_json))
+                 if row.version else acfg.default_state())
+    except acfg.ConfigError as exc:
+        raise HTTPException(
+            status_code=422,
+            detail=f"已存配置不符合现行校验（{exc}）；请登记端口白名单或修正后重试")
+    secrets_meta = json.loads(row.secrets_json or "{}")
+    key_status = {}
+    for p in state["providers"]:
+        meta = secrets_meta.get(p["name"]) or {}
+        key_status[p["name"]] = {
+            "key_set": bool(meta.get("cipher")),
+            "key_updated_at": meta.get("updated_at"),
+            "needs_refill": bool(meta.get("cipher")) and acfg.secret_needs_refill(
+                meta, p["name"], _provider_origin(p)),
+        }
+    return {
+        "version": row.version,
+        "state": state,
+        "key_status": key_status,
+        "litellm_path_configured": bool(cfg.ADMIN_CONFIG_LITELLM_PATH),
+        # 热重载降级口径：未配 reload 端点只生成文件、待重启生效
+        "reload_configured": bool(cfg.ADMIN_CONFIG_RELOAD_URL),
+    }
+
+
+@app.post("/api/admin/config/csrf", dependencies=[Depends(verify_admin)])
+def admin_config_csrf():
+    _require_master_key()
+    return {"csrf_token": acfg.issue_csrf_token(),
+            "expires_in": acfg.CSRF_TTL_SECONDS}
+
+
+def _no_redirect_opener():
+    """reload 不跟随重定向的 opener：3xx 一律判失败。
+
+    urllib 默认跟随 301/302/303/307/308 并把 Authorization
+    （LiteLLM master key）带到重定向目标，目标可被指向私网/
+    外部地址（SSRF + 密钥外带）；reload 端点只认直连 2xx。
+    """
+    import urllib.request
+
+    class _Handler(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            return None  # 不跟随：上层收到 HTTPError 判失败
+
+    return urllib.request.build_opener(_Handler())
+
+
+def _reload_host_allowed(host: str) -> bool:
+    """reload 主机策略（复审必修）：只准内网 LiteLLM 端点。
+
+    请求带 LiteLLM master key，只发往回环/私网 IP、单标签
+    Docker 服务名（如 litellm）、.local/.internal 内网名或
+    显式 allowlist 主机；公网域名/IP、云元数据（169.254.169.254
+    等链路本地、metadata.google.internal）一律拒绝，防配置
+    误填/被改后 master key 外带或打内网元数据服务。
+    """
+    import ipaddress
+    host_l = (host or "").lower().rstrip(".")
+    # 单标签纯数字/十六进制主机（如 2130706433、2852039166、
+    # 0x7f000001、0xa9fea9fe）下游可能按非规范 IP 解析，绕过
+    # IP 字面校验直达回环/元数据，一律拒绝（allowlist
+    # 也不放行；内网端点请用规范 IP 或服务名）。
+    if re.fullmatch(r"[0-9]+|0x[0-9a-f]*", host_l):
+        return False
+    if host_l in cfg.ADMIN_CONFIG_TEST_ALLOW_HOSTS:
+        return True
+    if host_l in ("metadata.google.internal", "metadata.goog",
+                  "instance-data"):
+        return False
+    try:
+        ip = ipaddress.ip_address(host_l)
+    except ValueError:
+        ip = None
+    if ip is not None:
+        # 只认回环/RFC1918/ULA；is_private 还含文档段/CGNAT 等，
+        # 不按它放行，元数据链路本地更不在内。
+        return any(ip in ipaddress.ip_network(net) for net in (
+            "127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12",
+            "192.168.0.0/16", "::1/128", "fc00::/7"))
+    if host_l == "localhost" or host_l.endswith((".localhost", ".local",
+                                                 ".internal")):
+        return True
+    # 单标签主机名=Docker/内网服务名（litellm）；带点公网域名拒绝
+    return bool(re.fullmatch(r"[a-z0-9][a-z0-9_-]*", host_l))
+
+
+def _attempt_litellm_reload() -> bool:
+    import urllib.error
+    import urllib.request
+    url = cfg.ADMIN_CONFIG_RELOAD_URL or ""
+    parsed = urlparse(url)
+    # 端点来自服务器 .env（运营者配置），仍做纵深校验：拒凭据/
+    # fragment/控制字符，防配置误填把 master key 发往异处。
+    if parsed.scheme not in ("http", "https") or not parsed.hostname \
+            or parsed.username or parsed.password or parsed.fragment \
+            or any(ord(ch) <= 0x20 or ord(ch) == 0x7f for ch in url):
+        return False
+    if not _reload_host_allowed(parsed.hostname):
+        return False
+    req = urllib.request.Request(
+        url, data=b"{}", method="POST",
+        headers={"Content-Type": "application/json",
+                 "Authorization": f"Bearer {cfg.LITELLM_MASTER_KEY}"})
+    opener = _no_redirect_opener()
+    try:
+        with opener.open(req, timeout=5) as resp:
+            return 200 <= resp.status < 300
+    except (urllib.error.URLError, OSError, ValueError):
+        return False
+
+
+def _cas_update_admin_config(db: Session, expected_version: int,
+                             config_json: str, secrets_json: str) -> bool:
+    """乐观锁 CAS（必修 2）：条件 UPDATE 校验 rowcount，防并发覆盖。
+
+    rowcount!=1 表示已被他人保存（或行不存在），调用方须回滚文件
+    并回 409，不得按读到的旧 version 直接落库。
+    """
+    result = db.execute(
+        update(AdminConfigState)
+        .where(AdminConfigState.id == 1,
+               AdminConfigState.version == expected_version)
+        .values(version=expected_version + 1,
+                config_json=config_json,
+                secrets_json=secrets_json,
+                updated_at=datetime.now(timezone.utc)))
+    return result.rowcount == 1
+
+
+def _restore_generated_and_verify(path: Path, old_content) -> bool:
+    """回滚生成文件并校验 reload（必修 3）。
+
+    恢复旧文件后若配了 reload 端点，须再次 reload 确认 LiteLLM
+    实际加载的是旧配置；校验失败返回 False，调用方不得宣称
+    「已回滚生效」，须提示人工核对。未配 reload 端点时文件恢复
+    即回滚完成（待重启口径），返回 True。
+    """
+    acfg.restore_file(path, old_content)
+    if not cfg.ADMIN_CONFIG_RELOAD_URL:
+        return True
+    try:
+        return bool(_attempt_litellm_reload())
+    except Exception:
+        return False
+
+
+# PUT 全程锁（复审必修）：读行→生成文件→reload→CAS→commit
+# 全程串行，防两个并发保存交错写文件/reload 旧新配置、CAS 后
+# 文件与 DB 版本错位。billing 单 worker，进程锁即全程锁。
+_admin_config_put_lock = threading.Lock()
+
+
+@app.put("/api/admin/config", dependencies=[Depends(verify_admin)])
+def admin_config_put(req: AdminConfigPutRequest, request: Request,
+                     x_csrf_token: Optional[str] = Header(default=None),
+                     db: Session = Depends(get_db)):
+    with _admin_config_put_lock:
+        return _admin_config_put_locked(req, request,
+                                        x_csrf_token=x_csrf_token, db=db)
+
+
+def _admin_config_put_locked(req: AdminConfigPutRequest, request: Request,
+                             x_csrf_token: Optional[str] = None,
+                             db: Session = Depends(get_db)):
+    """保存配置：CAS 版本冲突 409；生成文件原子替换，reload 失败
+    回滚并校验 reload、不落库；倍率 commit 后应用并生成新
+    pricing_version；审计脱敏（不记 key 任何片段）。
+
+    必修口径：key 绑 host（变更须重填）、主密钥轮换后旧密文须
+    手工重填、清空 key 删除生成明文（目录 0700）、无生成标记的
+    在用配置不覆盖不删除。
+    """
+    _require_master_key()
+    _require_admin_csrf(x_csrf_token)
+    try:
+        state = acfg.validate_state(req.state)
+    except acfg.ConfigError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    row = _admin_config_row(db)
+    if req.expected_version != row.version:
+        raise HTTPException(
+            status_code=409,
+            detail=f"版本冲突：当前 version={row.version}，请刷新后重试")
+    try:
+        prev_state = (acfg.validate_state(json.loads(row.config_json))
+                      if row.version else acfg.default_state())
+    except acfg.ConfigError as exc:
+        raise HTTPException(
+            status_code=422,
+            detail=f"已存配置不符合现行校验（{exc}）；请登记端口白名单或修正后重试")
+    prev_secrets = json.loads(row.secrets_json or "{}")
+    secrets_meta = dict(prev_secrets)
+    providers_by_name = {p["name"]: p for p in state["providers"]}
+    provider_names = set(providers_by_name)
+    key_changed = []
+    cleared_names = set()
+    now_iso = datetime.now(timezone.utc).isoformat()
+    for name, value in (req.provider_keys or {}).items():
+        if name not in provider_names:
+            raise HTTPException(status_code=422,
+                                detail=f"provider_keys 含未登记供应商 {name!r}")
+        if not isinstance(value, str) or len(value) > 4096:
+            raise HTTPException(status_code=422, detail="key 格式非法")
+        if value == "":
+            cleared_names.add(name)
+            if name in secrets_meta:
+                del secrets_meta[name]
+                key_changed.append(name)
+        else:
+            try:
+                acfg.validate_provider_key(value)
+            except acfg.ConfigError as exc:
+                raise HTTPException(status_code=422, detail=str(exc))
+            origin = _provider_origin(providers_by_name[name])
+            secrets_meta[name] = {
+                "cipher": acfg.encrypt_secret(
+                    value, aad=acfg.secret_aad(name, origin)),
+                "host": origin,
+                "updated_at": now_iso,
+            }
+            key_changed.append(name)
+    # 已删除供应商的密文一并清除，不留孤儿密钥
+    for name in list(secrets_meta):
+        if name not in provider_names:
+            del secrets_meta[name]
+            key_changed.append(name)
+    # 必修 1/7：保留的旧 key 若 host 已变更、无绑定（旧格式）或
+    # 主密钥轮换后 MAC 不符，一律拒绝沿用，须手工重填或清除。
+    needs_refill = [
+        p["name"] for p in state["providers"]
+        if secrets_meta.get(p["name"]) and acfg.secret_needs_refill(
+            secrets_meta[p["name"]], p["name"], _provider_origin(p))]
+    if needs_refill:
+        raise HTTPException(
+            status_code=422,
+            detail=(f"供应商 {','.join(sorted(needs_refill))} 的 key "
+                    "绑定主机已变更或主密钥已轮换，须手工重填 key "
+                    "后再保存（旧 key 不沿用、不带到新主机）"))
+
+    active = state["active_provider"]
+    active_meta = secrets_meta.get(active) if active else None
+    if active and not active_meta:
+        # 首次保存 active 无 key 拒绝半成品；显式清空或此前已清空
+        # 则允许保存并删除生成明文（必修 4）。
+        already_cleared = bool(row.version) \
+            and prev_state["active_provider"] == active \
+            and active not in prev_secrets
+        if active not in cleared_names and not already_cleared:
+            raise HTTPException(
+                status_code=422,
+                detail="active 供应商未设置 key，拒绝保存（防生成无 key 配置）")
+
+    # 生成/清空 LiteLLM config（文件先行，失败回滚不落库）
+    reload_status = "not_generated"
+    generated_path = (Path(cfg.ADMIN_CONFIG_LITELLM_PATH)
+                      if cfg.ADMIN_CONFIG_LITELLM_PATH else None)
+    old_content = None
+    file_touched = False
+    if active and active_meta:
+        if generated_path is not None:
+            if generated_path.exists() and not acfg.is_generated_plaintext(
+                    generated_path):
+                raise HTTPException(
+                    status_code=422,
+                    detail=("生成落点已有无管理页标记的在用配置，"
+                            "拒绝覆盖（防覆盖生产在用 key 配置）；"
+                            "请人工核对迁移后再保存"))
+            try:
+                plain = acfg.decrypt_secret(
+                    active_meta["cipher"],
+                    aad=acfg.secret_aad(
+                        active, _provider_origin(providers_by_name[active])))
+                content = acfg.render_litellm_config(state, plain)
+            except Exception as exc:
+                raise HTTPException(status_code=422,
+                                    detail=f"生成 LiteLLM config 失败：{exc}")
+            try:
+                old_content = acfg.atomic_write(generated_path, content)
+            except OSError as exc:
+                raise HTTPException(
+                    status_code=503,
+                    detail=f"写入 LiteLLM config 失败，未保存：{exc}")
+            file_touched = True
+            if cfg.ADMIN_CONFIG_RELOAD_URL:
+                try:
+                    ok = _attempt_litellm_reload()
+                except Exception:
+                    ok = False
+                if not ok:
+                    verified = _restore_generated_and_verify(
+                        generated_path, old_content)
+                    record_audit(
+                        db, request, actor="admin",
+                        action="admin.config_reload_failed",
+                        target=active,
+                        detail=(f"version={row.version} reload="
+                                + ("failed_rolled_back" if verified
+                                   else "failed_rollback_reload_failed")))
+                    db.commit()
+                    raise HTTPException(
+                        status_code=502,
+                        detail=("LiteLLM 热重载失败，已回滚旧配置并校验 "
+                                "reload，未保存" if verified else
+                                "LiteLLM 热重载失败，旧文件已恢复但回滚 "
+                                "reload 校验失败，未保存；须人工核对 "
+                                "LiteLLM 实际加载配置"))
+                reload_status = "reloaded"
+            else:
+                # 文档降级：未配 reload 端点不宣称热重载
+                reload_status = "generated_pending_restart"
+    elif generated_path is not None:
+        # 无 active / active key 已清空：删除生成明文不留残留；
+        # 无标记在用配置不动并如实回报（必修 4）。
+        status, old_content = acfg.delete_generated_plaintext(generated_path)
+        if status == "deleted":
+            file_touched = True
+            reload_status = "cleared_pending_restart"
+        elif status == "external":
+            reload_status = "cleared_external_config_left"
+        elif cleared_names or not active:
+            reload_status = "cleared_pending_restart"
+
+    new_version = req.expected_version + 1
+    try:
+        if not _cas_update_admin_config(
+                db, req.expected_version,
+                json.dumps(state, ensure_ascii=False, sort_keys=True),
+                json.dumps(secrets_meta, ensure_ascii=False,
+                           sort_keys=True)):
+            db.rollback()
+            verified = True
+            if file_touched:
+                verified = _restore_generated_and_verify(
+                    generated_path, old_content)
+            raise HTTPException(
+                status_code=409,
+                detail=("版本冲突：配置已被他人保存，请刷新后重试"
+                        + ("" if verified else
+                           "；生成文件已恢复但回滚 reload 校验失败，"
+                           "须人工核对 LiteLLM 实际加载配置")))
+        # 倍率 commit 后才应用（复审必修）：价格版本行按待保存
+        # 倍率快照与配置同事务生成，commit 前进程仍按旧倍率+
+        # 旧 pricing_version 计费，不出现未落库倍率先行生效、
+        # commit 失败还要回滚进程状态的窗口。
+        snapshot = current_snapshot()
+        snapshot["model_multipliers"] = dict(
+            sorted(state["model_multipliers"].items()))
+        snapshot["feature_multipliers"] = dict(
+            sorted(state["feature_multipliers"].items()))
+        snapshot["feature_min_tokens"] = dict(
+            sorted(state["feature_min_tokens"].items()))
+        pricing_row = ensure_pricing_version(db, snapshot=snapshot)
+        record_audit(
+            db, request, actor="admin", action="admin.config_update",
+            target=active or "-",
+            detail=(f"version={new_version} "
+                    f"providers={','.join(sorted(provider_names)) or '-'} "
+                    f"key_changed={','.join(sorted(set(key_changed))) or '-'} "
+                    f"pricing_version={pricing_row.version} "
+                    f"reload={reload_status}"))
+        db.commit()
+    except HTTPException:
+        raise
+    except Exception:
+        db.rollback()
+        if file_touched:
+            if not _restore_generated_and_verify(generated_path,
+                                                 old_content):
+                logger.error(
+                    "admin config rollback reload verification failed; "
+                    "manual check of LiteLLM loaded config required")
+        raise
+    # commit 成功后才把倍率应用到进程（见上）
+    acfg.apply_multipliers(state)
+    return {"version": new_version,
+            "pricing_version": pricing_row.version,
+            "reload_status": reload_status}
+
+
+@app.post("/api/admin/config/test-connection",
+          dependencies=[Depends(verify_admin)])
+def admin_config_test_connection(
+        req: AdminConfigTestRequest, request: Request,
+        x_csrf_token: Optional[str] = Header(default=None),
+        db: Session = Depends(get_db)):
+    """测试连接（SSRF 防护见 admin_config.test_connection）；审计不记 key。"""
+    _require_master_key()
+    _require_admin_csrf(x_csrf_token)
+    api_key = req.api_key
+    if not api_key and req.provider_name:
+        # 已存 key 只准发往其绑定 host（必修 1）：api_base 主机与
+        # 绑定不一致、旧格式无绑定或主密钥轮换后，一律拒绝使用，
+        # 须手工重填或显式提供新 key，不得把在用 key 带到新主机。
+        row = _admin_config_row(db)
+        meta = (json.loads(row.secrets_json or "{}")
+                .get(req.provider_name) or {})
+        if meta.get("cipher"):
+            try:
+                _norm, _parsed, origin = acfg.validate_api_base(req.api_base)
+            except acfg.ConfigError as exc:
+                raise HTTPException(status_code=422, detail=str(exc))
+            if acfg.secret_needs_refill(meta, req.provider_name, origin):
+                raise HTTPException(
+                    status_code=422,
+                    detail=("已存 key 绑定主机与 api_base 不一致或主密钥"
+                            "已轮换，拒绝使用旧 key；请手工重填"))
+            try:
+                api_key = acfg.decrypt_secret(
+                    meta["cipher"],
+                    aad=acfg.secret_aad(req.provider_name, origin))
+            except Exception:
+                raise HTTPException(status_code=422,
+                                    detail="已存 key 解密失败（主密钥不符？）")
+    if not api_key:
+        raise HTTPException(status_code=422, detail="未提供 key 且无已存 key")
+    try:
+        result = acfg.test_connection(req.api_base, api_key)
+    except acfg.ConfigError as exc:
+        record_audit(db, request, actor="admin",
+                     action="admin.config_test_connection",
+                     target=req.provider_name or "-",
+                     detail=f"result=rejected reason={exc}")
+        db.commit()
+        raise HTTPException(status_code=422, detail=str(exc))
+    except OSError as exc:
+        record_audit(db, request, actor="admin",
+                     action="admin.config_test_connection",
+                     target=req.provider_name or "-",
+                     detail=f"result=unreachable host={result_host(req.api_base)}")
+        db.commit()
+        raise HTTPException(status_code=502,
+                            detail=f"连接失败：{type(exc).__name__}")
+    record_audit(db, request, actor="admin",
+                 action="admin.config_test_connection",
+                 target=req.provider_name or "-",
+                 detail=(f"result={'ok' if result['ok'] else 'http_error'} "
+                         f"status={result['status_code']} "
+                         f"host={result['host']}"))
+    db.commit()
+    return result
+
+
+def result_host(api_base: str) -> str:
+    return urlparse(api_base or "").hostname or "-"
 
 
 @app.get("/api/admin/feature_usage", dependencies=[Depends(verify_admin)])
