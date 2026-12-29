@@ -640,15 +640,24 @@ def test_save_rejects_private_metadata_hosts(n3_env, monkeypatch):
 
 def test_reload_host_policy(n3_env, monkeypatch):
     """复审 5b：reload 只准内网端点，公网/元数据主机不发请求。"""
-    for host in ("litellm", "localhost", "127.0.0.1", "10.0.0.5",
-                 "172.20.0.5", "192.168.1.5", "::1", "fd00::5",
-                 "litellm.internal", "host.local"):
+    for host in ("litellm", "litellm2", "localhost", "127.0.0.1",
+                 "10.0.0.5", "172.20.0.5", "192.168.1.5", "::1",
+                 "fd00::5", "litellm.internal", "host.local"):
         assert main_mod._reload_host_allowed(host) is True, host
     for host in ("api.example.com", "93.184.216.34", "8.8.8.8",
                  "169.254.169.254", "metadata.google.internal",
                  "100.64.0.1", "192.0.2.1", "224.0.0.1", "0.0.0.0",
-                 "evil.com", "sub.litellm.example.com"):
+                 "evil.com", "sub.litellm.example.com",
+                 # 单标签纯数字/十六进制非规范 IP（回环/元数据）
+                 "2130706433", "2852039166", "017700000001",
+                 "0x7f000001", "0xa9fea9fe", "0X7F000001"):
         assert main_mod._reload_host_allowed(host) is False, host
+    # 纯数字/十六进制主机 allowlist 登记也不放行
+    monkeypatch.setattr(cfg, "ADMIN_CONFIG_TEST_ALLOW_HOSTS",
+                        {"2130706433", "0xa9fea9fe"})
+    assert main_mod._reload_host_allowed("2130706433") is False
+    assert main_mod._reload_host_allowed("0xa9fea9fe") is False
+    monkeypatch.setattr(cfg, "ADMIN_CONFIG_TEST_ALLOW_HOSTS", set())
     # 策略拒绝时不构造 opener、不发任何请求（master key 不外带）
     def boom():
         raise AssertionError("opener must not be built")
@@ -656,7 +665,9 @@ def test_reload_host_policy(n3_env, monkeypatch):
     monkeypatch.setattr(main_mod, "_no_redirect_opener", boom)
     for url in ("https://api.example.com/reload",
                 "http://169.254.169.254/latest/meta-data/",
-                "http://metadata.google.internal/computeMetadata/v1/"):
+                "http://metadata.google.internal/computeMetadata/v1/",
+                "http://2130706433/reload",
+                "http://0xa9fea9fe/latest/meta-data/"):
         monkeypatch.setattr(cfg, "ADMIN_CONFIG_RELOAD_URL", url)
         assert main_mod._attempt_litellm_reload() is False
 

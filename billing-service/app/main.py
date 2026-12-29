@@ -2999,6 +2999,12 @@ def _reload_host_allowed(host: str) -> bool:
     """
     import ipaddress
     host_l = (host or "").lower().rstrip(".")
+    # 单标签纯数字/十六进制主机（如 2130706433、2852039166、
+    # 0x7f000001、0xa9fea9fe）下游可能按非规范 IP 解析，绕过
+    # IP 字面校验直达回环/元数据，一律拒绝（allowlist
+    # 也不放行；内网端点请用规范 IP 或服务名）。
+    if re.fullmatch(r"[0-9]+|0x[0-9a-f]*", host_l):
+        return False
     if host_l in cfg.ADMIN_CONFIG_TEST_ALLOW_HOSTS:
         return True
     if host_l in ("metadata.google.internal", "metadata.goog",

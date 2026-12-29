@@ -84,7 +84,9 @@
 - **reload 主机策略与禁重定向**：reload 请求带 LiteLLM master
   key，只发往回环/RFC1918/ULA、单标签 Docker 服务名（如
   `litellm`）、`.local`/`.internal` 或 allowlist 主机；公网
-  域名/IP、云元数据地址一律不发。3xx 重定向不跟随、判失败
+  域名/IP、云元数据地址、单标签纯数字/十六进制非规范 IP
+  主机（如 `2130706433`、`0xa9fea9fe`，allowlist 也不放行）
+  一律不发。3xx 重定向不跟随、判失败
   回滚（防 master key 被带往重定向目标）。
 
 ## 测试连接（SSRF 防护）
