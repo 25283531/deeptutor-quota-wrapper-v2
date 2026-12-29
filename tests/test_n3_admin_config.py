@@ -26,6 +26,7 @@ def n3_env(db_env, tmp_path, monkeypatch):
     monkeypatch.setattr(cfg, "ADMIN_CONFIG_LITELLM_PATH", str(gen))
     monkeypatch.setattr(cfg, "ADMIN_CONFIG_RELOAD_URL", "")
     monkeypatch.setattr(cfg, "ADMIN_CONFIG_TEST_ALLOW_HOSTS", set())
+    monkeypatch.setattr(cfg, "ADMIN_CONFIG_ALLOWED_PORTS", {443})
     saved = (dict(cfg.MODEL_MULTIPLIERS), dict(cfg.FEATURE_MULTIPLIERS),
              dict(cfg.FEATURE_MIN_TOKENS))
     yield db_env, gen
@@ -210,6 +211,215 @@ def test_docs_downgrade_and_public_403_assets():
     caddy = (ROOT / "caddy" / "Caddyfile").read_text(encoding="utf-8")
     assert "handle /admin/config {" in caddy
     assert "respond 403" in caddy
+    # 必修 6：公网面无条件 403，不按 private_ranges 放行；
+    # 18081 管理面单独 Caddyfile 只路由管理路径
+    assert "remote_ip private_ranges" not in caddy
+    admin_caddy = (ROOT / "caddy" / "Caddyfile.admin").read_text(
+        encoding="utf-8")
+    assert "handle /admin/config {" in admin_caddy
+    assert "reverse_proxy billing-service:8090" in admin_caddy
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
     assert "N3 exit criteria" in readme
     assert "call_type" in readme and "注入" in readme
+
+
+# ---- 小江审核 7 必修专项 ----
+
+def test_host_change_requires_refill(n3_env):
+    """必修 1：key 绑 host，api_base 主机变更不重填拒绝沿用。"""
+    db, gen = n3_env[0].session, n3_env[1]
+    _put(db, 0, _state(), {"deepseek": SECRET})
+    old_content = gen.read_text()
+    state = _state()
+    state["providers"][0]["api_base"] = "https://api.other.example.com/v1"
+    with pytest.raises(HTTPException) as exc:
+        _put(db, 1, state)  # 不重填：旧 key 不得带到新主机
+    assert exc.value.status_code == 422
+    assert "重填" in exc.value.detail
+    assert db.get(AdminConfigState, 1).version == 1
+    assert gen.read_text() == old_content
+    # 重填新 key 后可保存，生成文件只含新 key
+    out = _put(db, 1, state, {"deepseek": "sk-new-host-key-999999"})
+    assert out["version"] == 2
+    assert "sk-new-host-key-999999" in gen.read_text()
+    assert SECRET not in gen.read_text()
+    meta = json.loads(db.get(AdminConfigState, 1).secrets_json)["deepseek"]
+    assert meta["host"] == "https://api.other.example.com:443"
+    # 测试连接用已存 key 发往异 host 同样拒绝
+    req = main_mod.AdminConfigTestRequest(
+        api_base="https://api.deepseek.com/v1", api_key="",
+        provider_name="deepseek")
+    with pytest.raises(HTTPException) as exc:
+        main_mod.admin_config_test_connection(
+            req, make_request("/api/admin/config/test-connection", "POST"),
+            x_csrf_token=acfg.issue_csrf_token(), db=db)
+    assert exc.value.status_code == 422
+
+
+def test_legacy_unbound_and_master_rotation_require_refill(
+        n3_env, monkeypatch):
+    """必修 1/7：旧格式无 host 绑定、主密钥轮换后均须手工重填。"""
+    db = n3_env[0].session
+    _put(db, 0, _state(), {"deepseek": SECRET})
+    # 模拟旧格式：无 host 字段、AAD 只绑供应商名
+    row = db.get(AdminConfigState, 1)
+    row.secrets_json = json.dumps({"deepseek": {
+        "cipher": acfg.encrypt_secret(SECRET, aad="deepseek"),
+        "updated_at": "2026-01-01T00:00:00+00:00"}})
+    db.commit()
+    got = main_mod.admin_config_get(db=db)
+    assert got["key_status"]["deepseek"]["needs_refill"] is True
+    with pytest.raises(HTTPException) as exc:
+        _put(db, 1, _state())
+    assert exc.value.status_code == 422
+    _put(db, 1, _state(), {"deepseek": SECRET})  # 手工重填恢复
+    assert main_mod.admin_config_get(db=db)["key_status"]["deepseek"][
+        "needs_refill"] is False
+    # 主密钥轮换：旧密文 MAC 不符，保存须重填，不静默沿用
+    monkeypatch.setattr(cfg, "ADMIN_CONFIG_MASTER_KEY", "n" * 40)
+    got = main_mod.admin_config_get(db=db)
+    assert got["key_status"]["deepseek"]["needs_refill"] is True
+    with pytest.raises(HTTPException) as exc:
+        _put(db, 2, _state())
+    assert exc.value.status_code == 422
+    _put(db, 2, _state(), {"deepseek": SECRET})
+    assert main_mod.admin_config_get(db=db)["key_status"]["deepseek"][
+        "needs_refill"] is False
+
+
+def test_cas_rowcount(n3_env, monkeypatch):
+    """必修 2：CAS 条件 UPDATE 校验 rowcount；冲突回滚文件回 409。"""
+    db, gen = n3_env[0].session, n3_env[1]
+    _put(db, 0, _state(), {"deepseek": SECRET})
+    # helper 直测：过期 version rowcount=0，当前 version 成功
+    assert main_mod._cas_update_admin_config(db, 0, "{}", "{}") is False
+    db.rollback()
+    row = db.get(AdminConfigState, 1)
+    assert main_mod._cas_update_admin_config(
+        db, 1, row.config_json, row.secrets_json) is True
+    db.rollback()
+    # 集成：CAS 冲突时生成文件回滚旧版、DB 不落库
+    old_content = gen.read_text()
+    monkeypatch.setattr(main_mod, "_cas_update_admin_config",
+                        lambda *a: False)
+    state = _state()
+    state["providers"][0]["models"]["tutor-fast"] = "other-model"
+    with pytest.raises(HTTPException) as exc:
+        _put(db, 1, state)
+    assert exc.value.status_code == 409
+    assert gen.read_text() == old_content
+    assert db.get(AdminConfigState, 1).version == 1
+
+
+def test_rollback_reload_verification(n3_env, monkeypatch):
+    """必修 3：回滚后须校验 reload，校验失败不得宣称已回滚生效。"""
+    db, gen = n3_env[0].session, n3_env[1]
+    _put(db, 0, _state(), {"deepseek": SECRET})
+    old_content = gen.read_text()
+    monkeypatch.setattr(cfg, "ADMIN_CONFIG_RELOAD_URL",
+                        "http://litellm:4000/reload")
+    state = _state()
+    state["providers"][0]["models"]["tutor-fast"] = "other-model"
+    # 首次 reload 失败、回滚 reload 成功
+    results = iter([False, True])
+    monkeypatch.setattr(main_mod, "_attempt_litellm_reload",
+                        lambda: next(results))
+    with pytest.raises(HTTPException) as exc:
+        _put(db, 1, state)
+    assert exc.value.status_code == 502
+    assert "已回滚旧配置并校验" in exc.value.detail
+    assert gen.read_text() == old_content
+    # 回滚 reload 也失败：明确提示人工核对，审计如实记录
+    results = iter([False, False])
+    monkeypatch.setattr(main_mod, "_attempt_litellm_reload",
+                        lambda: next(results))
+    with pytest.raises(HTTPException) as exc:
+        _put(db, 1, state)
+    assert exc.value.status_code == 502
+    assert "回滚 reload 校验失败" in exc.value.detail
+    assert gen.read_text() == old_content
+    assert db.get(AdminConfigState, 1).version == 1
+    audits = [a.detail or "" for a in db.query(AuditLog).all()]
+    assert any("failed_rollback_reload_failed" in d for d in audits)
+    assert any("failed_rolled_back" in d for d in audits)
+
+
+def test_clear_key_deletes_plaintext_and_dir_0700(n3_env):
+    """必修 4：清空 active key 删除生成明文，目录 0700。"""
+    db, gen = n3_env[0].session, n3_env[1]
+    _put(db, 0, _state(), {"deepseek": SECRET})
+    assert SECRET in gen.read_text()
+    assert oct(gen.parent.stat().st_mode)[-3:] == "700"
+    out = _put(db, 1, _state(), {"deepseek": ""})
+    assert out["reload_status"] == "cleared_pending_restart"
+    assert not gen.exists()  # 明文不留残留
+    assert oct(gen.parent.stat().st_mode)[-3:] == "700"
+    got = main_mod.admin_config_get(db=db)
+    assert got["key_status"]["deepseek"]["key_set"] is False
+    # 已清空后改倍率可保存（不生成无 key 配置），重填后恢复生成
+    state = _state()
+    state["model_multipliers"]["tutor-pro"] = 2.05
+    _put(db, 2, state)
+    assert not gen.exists()
+    _put(db, 3, state, {"deepseek": SECRET})
+    assert SECRET in gen.read_text()
+
+
+def test_external_inuse_config_not_overwritten_or_deleted(n3_env):
+    """生产保护：无生成标记的在用配置不覆盖、不删除。"""
+    db, gen = n3_env[0].session, n3_env[1]
+    gen.parent.mkdir(parents=True, exist_ok=True)
+    gen.write_text("model_list: []  # hand-maintained in-use config\n")
+    with pytest.raises(HTTPException) as exc:
+        _put(db, 0, _state(), {"deepseek": SECRET})
+    assert exc.value.status_code == 422
+    assert "拒绝覆盖" in exc.value.detail
+    assert "hand-maintained" in gen.read_text()
+    # 清空时无标记文件同样不动，如实回报
+    gen.unlink()
+    _put(db, 0, _state(), {"deepseek": SECRET})
+    gen.write_text("model_list: []  # hand-maintained in-use config\n")
+    out = _put(db, 1, _state(), {"deepseek": ""})
+    assert out["reload_status"] == "cleared_external_config_left"
+    assert "hand-maintained" in gen.read_text()
+
+
+def test_ssrf_port_allowlist_and_crlf(n3_env, monkeypatch):
+    """必修 5：端口白名单 + CRLF/控制字符拒绝。"""
+    ok_getter = lambda *a: (200, b"{}")
+    public = lambda h, p: ["93.184.216.34"]
+    # 非白名单端口拒绝（默认仅 443）
+    with pytest.raises(acfg.ConfigError):
+        acfg.test_connection("https://api.example.com:8443/v1", SECRET,
+                             resolver=public, getter=ok_getter)
+    with pytest.raises(acfg.ConfigError):
+        acfg.validate_state(_state(providers=[{
+            "name": "x", "api_base": "https://api.example.com:8443/v1",
+            "models": {"tutor-fast": "m1", "tutor-pro": "m2"}}],
+            active_provider="x"))
+    # 显式 443 通过；登记白名单后 8443 通过
+    out = acfg.test_connection("https://api.example.com:443/v1", SECRET,
+                               resolver=public, getter=ok_getter)
+    assert out["ok"] is True
+    monkeypatch.setattr(cfg, "ADMIN_CONFIG_ALLOWED_PORTS", {443, 8443})
+    out = acfg.test_connection("https://api.example.com:8443/v1", SECRET,
+                               resolver=public, getter=ok_getter)
+    assert out["ok"] is True
+    # CRLF/控制字符：api_base、key、路径、落库保存均拒绝
+    for bad_base in ("https://api.example.com/v1\r\nX-Inject: 1",
+                     "https://api.example.com/v1\n",
+                     "https://api.example.com\\@evil.example.com/v1"):
+        with pytest.raises(acfg.ConfigError):
+            acfg.test_connection(bad_base, SECRET,
+                                 resolver=public, getter=ok_getter)
+    with pytest.raises(acfg.ConfigError):
+        acfg.test_connection("https://api.example.com/v1",
+                             SECRET + "\r\nX-Inject: 1",
+                             resolver=public, getter=ok_getter)
+    with pytest.raises(acfg.ConfigError):
+        acfg._pinned_get("api.example.com", "93.184.216.34", 443, True,
+                         "/v1/models\r\nX-Inject: 1", SECRET)
+    db = n3_env[0].session
+    with pytest.raises(HTTPException) as exc:
+        _put(db, 0, _state(), {"deepseek": SECRET + "\r\nX-Inject: 1"})
+    assert exc.value.status_code == 422

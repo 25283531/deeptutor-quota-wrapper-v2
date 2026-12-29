@@ -337,7 +337,7 @@ ADMIN_CONFIG_MASTER_KEY = os.getenv("ADMIN_CONFIG_MASTER_KEY", "").strip()
 # 生成的 LiteLLM config 落点（与 litellm 共用卷，含明文 key、0600）；
 # 为空=不生成文件（倍率仍生效，供应商映射待手改 config.yaml 重启）
 ADMIN_CONFIG_LITELLM_PATH = os.getenv(
-    "ADMIN_CONFIG_LITELLM_PATH", "/data/litellm/config.generated.yaml").strip()
+    "ADMIN_CONFIG_LITELLM_PATH", "/data/litellm/generated/config.generated.yaml").strip()
 # LiteLLM 热重载端点（内网，POST 触发重读生成文件）；为空=降级为
 # 「已生成、待重启 LiteLLM 生效」，不宣称热重载（文档降级口径）
 ADMIN_CONFIG_RELOAD_URL = os.getenv("ADMIN_CONFIG_RELOAD_URL", "").strip()
@@ -348,6 +348,13 @@ ADMIN_CONFIG_TEST_ALLOW_HOSTS = {
     for h in os.getenv("ADMIN_CONFIG_TEST_ALLOW_HOSTS", "").split(",")
     if h.strip()
 }
+# 批N3 必修（小江审核）：api_base/测试连接端口白名单。默认仅 443；
+# 内网供应商用非标端口时须在此显式登记（如 443,11434），不得放宽为任意端口。
+ADMIN_CONFIG_ALLOWED_PORTS = {
+    int(p.strip())
+    for p in os.getenv("ADMIN_CONFIG_ALLOWED_PORTS", "443").split(",")
+    if p.strip().isdigit() and 1 <= int(p.strip()) <= 65535
+} or {443}
 
 MIN_SECRET_LENGTH = 24
 _PLACEHOLDER_MARKERS = (

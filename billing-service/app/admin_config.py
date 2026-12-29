@@ -37,6 +37,13 @@ from urllib.parse import urlparse
 
 from . import config as cfg
 
+class ConfigError(ValueError):
+    pass
+
+
+_CONTROL_RE = re.compile(r"[\x00-\x20\x7f]")
+
+
 # ---------------- 主密钥与加解密 ----------------
 
 _MASTER_MIN_LEN = 32
@@ -78,21 +85,59 @@ def encrypt_secret(plaintext: str, aad: str) -> str:
     return f"v1.{enc(nonce)}.{enc(ct)}.{enc(mac)}"
 
 
-def decrypt_secret(token: str, aad: str) -> str:
-    if not master_key_configured():
-        raise RuntimeError("ADMIN_CONFIG_MASTER_KEY 未配置或过弱")
+def _parse_token(token: str):
     parts = (token or "").split(".")
     if len(parts) != 4 or parts[0] != "v1":
         raise ValueError("密文格式不支持")
     dec = lambda s: base64.urlsafe_b64decode(s + "=" * (-len(s) % 4))
-    nonce, ct, mac = dec(parts[1]), dec(parts[2]), dec(parts[3])
+    return dec(parts[1]), dec(parts[2]), dec(parts[3])
+
+
+def verify_secret(token: str, aad: str) -> bool:
+    """只验 MAC 不解密：主密钥轮换后旧密文在此判「须手工重填」。"""
+    if not master_key_configured():
+        return False
+    try:
+        nonce, ct, mac = _parse_token(token)
+    except Exception:
+        return False
     expect = hmac.new(_derive(b"mac"),
                       aad.encode() + b"\x00" + nonce + ct,
                       hashlib.sha256).digest()
-    if not hmac.compare_digest(mac, expect):
+    return hmac.compare_digest(mac, expect)
+
+
+def decrypt_secret(token: str, aad: str) -> str:
+    if not master_key_configured():
+        raise RuntimeError("ADMIN_CONFIG_MASTER_KEY 未配置或过弱")
+    nonce, ct, _mac = _parse_token(token)
+    if not verify_secret(token, aad):
         raise ValueError("密文校验失败（主密钥不符或数据损坏）")
     stream = _keystream(_derive(b"enc"), nonce, len(ct))
     return bytes(a ^ b for a, b in zip(ct, stream)).decode()
+
+
+# ---- key 绑定 host（批N3 必修 1/7）：密文 AAD 绑定供应商名+api_base
+# origin（scheme://host:port）；host 变更或旧格式无绑定时，旧 key
+# 不得沿用（防把在用 key 带到新主机），须在管理页手工重填。
+def secret_aad(name: str, origin: str) -> str:
+    return f"{name}\x00{origin}"
+
+
+def secret_needs_refill(meta, name: str, origin: str) -> bool:
+    if not isinstance(meta, dict) or not meta.get("cipher"):
+        return True
+    if meta.get("host") != origin:
+        return True
+    return not verify_secret(meta["cipher"], secret_aad(name, origin))
+
+
+def validate_provider_key(value) -> str:
+    """供应商 key 格式：拒空白/控制字符（含 CRLF 头注入）。"""
+    if not isinstance(value, str) or not value or len(value) > 4096 \
+            or _CONTROL_RE.search(value):
+        raise ConfigError("key 格式非法（不得含空白/控制字符）")
+    return value
 
 
 # ---------------- 配置结构与校验 ----------------
@@ -100,10 +145,6 @@ def decrypt_secret(token: str, aad: str) -> str:
 _NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 _MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:/-]{0,127}$")
 DELIVERABLE = tuple(cfg.DELIVERABLE_MODELS.keys())  # tutor-fast/tutor-pro
-
-
-class ConfigError(ValueError):
-    pass
 
 
 def default_state() -> dict:
@@ -125,6 +166,46 @@ def _check_multiplier(value, label: str) -> float:
     return num
 
 
+def api_base_origin(parsed) -> str:
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    host = parsed.hostname or ""
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    return f"{parsed.scheme}://{host}:{port}"
+
+
+def validate_api_base(api_base: str):
+    """校验 api_base 并返回 (归一化值, parsed, origin)。
+
+    批N3 必修 5：拒 CRLF/控制字符/空白/反斜杠（头注入与解析歧义），
+    端口须在 ADMIN_CONFIG_ALLOWED_PORTS 白名单（默认仅 443）；
+    明文 http 仅 allowlist 主机。
+    """
+    raw = api_base if isinstance(api_base, str) else ""
+    if _CONTROL_RE.search(raw) or "\\" in raw:
+        raise ConfigError("api_base 非法（不得含空白/控制字符）")
+    normalized = raw.strip().rstrip("/")
+    parsed = urlparse(normalized)
+    try:
+        port = parsed.port
+    except ValueError:
+        raise ConfigError("api_base 端口非法")
+    if parsed.scheme not in ("https", "http") or not parsed.hostname \
+            or parsed.username or parsed.password \
+            or parsed.query or parsed.fragment:
+        raise ConfigError("api_base 非法（须 http(s) 且无凭据/查询串）")
+    effective_port = port or (443 if parsed.scheme == "https" else 80)
+    allowed_ports = getattr(cfg, "ADMIN_CONFIG_ALLOWED_PORTS", {443})
+    if effective_port not in allowed_ports:
+        raise ConfigError(
+            f"api_base 端口 {effective_port} 不在白名单"
+            f" {sorted(allowed_ports)}（ADMIN_CONFIG_ALLOWED_PORTS）")
+    if parsed.scheme == "http" and parsed.hostname not in \
+            cfg.ADMIN_CONFIG_TEST_ALLOW_HOSTS:
+        raise ConfigError("api_base 明文 http 仅允许 allowlist 内网主机")
+    return normalized, parsed, api_base_origin(parsed)
+
+
 def validate_state(raw) -> dict:
     """校验并归一化非密钥配置；不接受未知字段夹带（防注入）。"""
     if not isinstance(raw, dict):
@@ -141,16 +222,11 @@ def validate_state(raw) -> dict:
         if not _NAME_RE.match(name) or name in seen:
             raise ConfigError(f"供应商名非法或重复：{name!r}")
         seen.add(name)
-        api_base = str(item.get("api_base") or "").strip().rstrip("/")
-        parsed = urlparse(api_base)
-        if parsed.scheme not in ("https", "http") or not parsed.hostname \
-                or parsed.username or parsed.password \
-                or parsed.query or parsed.fragment:
-            raise ConfigError(f"{name} api_base 非法（须 http(s) 且无凭据/查询串）")
-        if parsed.scheme == "http" and parsed.hostname not in \
-                cfg.ADMIN_CONFIG_TEST_ALLOW_HOSTS:
-            raise ConfigError(
-                f"{name} api_base 明文 http 仅允许 allowlist 内网主机")
+        try:
+            api_base, _parsed, _origin = validate_api_base(
+                str(item.get("api_base") or ""))
+        except ConfigError as exc:
+            raise ConfigError(f"{name} {exc}")
         models_raw = item.get("models") or {}
         if not isinstance(models_raw, dict):
             raise ConfigError(f"{name} models 须为对象")
@@ -225,6 +301,11 @@ def apply_multipliers(state: dict) -> None:
 
 # ---------------- LiteLLM config 生成与原子替换 ----------------
 
+# 生成文件标记：只有带标记的文件才允许被管理页覆盖/清空删除；
+# 无标记的既有文件视为手维护的在用配置（如生产 SiliconFlow key
+# 配置），迁移时拒绝覆盖、清空时不删除，须人工核对后处理。
+GENERATED_MARKER = "# 由批N3 管理配置页生成"
+
 def _yaml_str(value: str) -> str:
     return json.dumps(value, ensure_ascii=False)
 
@@ -240,7 +321,7 @@ def render_litellm_config(state: dict, api_key: str) -> str:
     if active is None:
         raise ConfigError("未设 active 供应商，不生成 LiteLLM config")
     lines = [
-        "# 由批N3 管理配置页生成，勿手改（下次保存覆盖）；含明文 key，权限 0600",
+        GENERATED_MARKER + "，勿手改（下次保存覆盖）；含明文 key，权限 0600",
         "model_list:",
     ]
     for alias in DELIVERABLE:
@@ -265,9 +346,43 @@ def render_litellm_config(state: dict, api_key: str) -> str:
     return "\n".join(lines)
 
 
+def _ensure_private_dir(path: Path) -> None:
+    """生成文件目录收紧 0700（批N3 必修 4）；默认落点为专用子目录，
+    不收紧与 litellm 共用的卷根目录。"""
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    os.chmod(path.parent, 0o700)
+
+
+def is_generated_plaintext(path: Path) -> bool:
+    try:
+        with path.open("rb") as fh:
+            return fh.readline().decode("utf-8", "replace") \
+                .startswith(GENERATED_MARKER)
+    except OSError:
+        return False
+
+
+def delete_generated_plaintext(path: Path):
+    """清空 key 时删除生成明文（必修 4）。
+
+    返回 (状态, 旧内容)：deleted=已删带标记文件（旧内容供回滚）、
+    absent=本无文件、external=无标记在用配置未动（不覆盖/不删
+    生产在用 key 配置，须人工处理）。
+    """
+    if not path.exists():
+        return "absent", None
+    if not is_generated_plaintext(path):
+        return "external", None
+    old = path.read_bytes()
+    path.unlink()
+    if path.parent.exists():
+        os.chmod(path.parent, 0o700)
+    return "deleted", old
+
+
 def atomic_write(path: Path, content: str) -> Optional[bytes]:
     """原子替换并返回旧内容（无旧文件为 None），失败不留半成品。"""
-    path.parent.mkdir(parents=True, exist_ok=True)
+    _ensure_private_dir(path)
     old = path.read_bytes() if path.exists() else None
     tmp = path.with_name(path.name + f".tmp-{secrets.token_hex(4)}")
     try:
@@ -288,6 +403,8 @@ def restore_file(path: Path, old: Optional[bytes]) -> None:
     if old is None:
         if path.exists():
             path.unlink()
+        if path.parent.exists():
+            os.chmod(path.parent, 0o700)
     else:
         atomic_write(path, old.decode())
 
@@ -344,6 +461,10 @@ def _pinned_get(host: str, ip: str, port: int, use_tls: bool,
                 path: str, api_key: str, timeout: float = 5.0,
                 max_bytes: int = 65536) -> Tuple[int, bytes]:
     """钉住已校验 IP 发 GET；TLS SNI/证书校验仍按原主机名。"""
+    # 纵深防御：host/path/key 任一含 CRLF/控制字符即拒（头注入）
+    for value in (host, path, api_key):
+        if _CONTROL_RE.search(value or ""):
+            raise ConfigError("请求含控制字符，拒绝")
     sock = socket.create_connection((ip, port), timeout=timeout)
     try:
         if use_tls:
@@ -377,15 +498,14 @@ def _pinned_get(host: str, ip: str, port: int, use_tls: bool,
 
 def test_connection(api_base: str, api_key: str,
                     resolver=None, getter=None) -> dict:
-    """GET {api_base}/models 验连通与 key；不回显 key/响应正文。"""
-    parsed = urlparse((api_base or "").strip().rstrip("/"))
+    """GET {api_base}/models 验连通与 key；不回显 key/响应正文。
+
+    端口白名单与 CRLF 拒绝在 validate_api_base（必修 5）。
+    """
+    validate_provider_key(api_key)
+    _normalized, parsed, _origin = validate_api_base(api_base or "")
     host = parsed.hostname or ""
-    if parsed.scheme not in ("https", "http") or not host \
-            or parsed.username or parsed.password:
-        raise ConfigError("api_base 非法")
     allowlisted = host in cfg.ADMIN_CONFIG_TEST_ALLOW_HOSTS
-    if parsed.scheme == "http" and not allowlisted:
-        raise ConfigError("测试连接仅允许 https（内网 http 须 allowlist 主机）")
     port = parsed.port or (443 if parsed.scheme == "https" else 80)
     ips = (resolver or _resolve_host)(host, port)
     if not ips:

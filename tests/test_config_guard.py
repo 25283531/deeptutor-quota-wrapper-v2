@@ -261,5 +261,6 @@ def test_env_example_and_caddy_admin_restriction():
     assert "SITE_ADDRESS=localhost" in env_raw
     assert "DEEPTUTOR_JWT_SECRET=" in env_raw
     caddy = (ROOT / "caddy" / "Caddyfile").read_text(encoding="utf-8")
-    assert "remote_ip private_ranges" in caddy
+    # 批N3 必修 6：公网面管理路径无条件 403，不按 private_ranges 放行
+    assert "remote_ip private_ranges" not in caddy
     assert "respond 403" in caddy

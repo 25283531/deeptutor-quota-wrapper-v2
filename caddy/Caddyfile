@@ -37,47 +37,24 @@
     handle /api/register/* {
         reverse_proxy billing-service:8090
     }
+    # 管理路径在公网面（18080）无条件 403（批N3 必修 6）：隧道后
+    # 源 IP 可能恒为 Docker 网桥网关（私网），不得再按
+    # private_ranges 放行；管理访问只走 18081 管理面
+    # （caddy/Caddyfile.admin，经 SSH 隧道），接口层另验
+    # Admin Key+来源白名单。
     handle /api/admin/* {
-        # 管理接口仅允许本机/内网来源访问，其余来源直接 403
-        @admin_internal remote_ip private_ranges
-        handle @admin_internal {
-            reverse_proxy billing-service:8090
-        }
         respond 403
     }
-    # 批3 管理员用量页与其外置脚本（CSP script-src 'self'）：与管理
-    # 接口同口径，仅本机/内网来源，其余 403；不加此 handle 会落到
-    # 前端注入层，页面与脚本均不可达
     handle /admin/usage {
-        @admin_usage_internal remote_ip private_ranges
-        handle @admin_usage_internal {
-            reverse_proxy billing-service:8090
-        }
         respond 403
     }
     handle /admin/usage.js {
-        @admin_usage_js_internal remote_ip private_ranges
-        handle @admin_usage_js_internal {
-            reverse_proxy billing-service:8090
-        }
         respond 403
     }
-
-    # 批N3 管理配置页：同管理接口口径，仅本机/内网（18081 管理面
-    # 经 SSH 隧道），公网来源 403；/api/admin/config* 已由上方
-    # /api/admin/* handle 覆盖同口径
     handle /admin/config {
-        @admin_config_internal remote_ip private_ranges
-        handle @admin_config_internal {
-            reverse_proxy billing-service:8090
-        }
         respond 403
     }
     handle /admin/config.js {
-        @admin_config_js_internal remote_ip private_ranges
-        handle @admin_config_js_internal {
-            reverse_proxy billing-service:8090
-        }
         respond 403
     }
 

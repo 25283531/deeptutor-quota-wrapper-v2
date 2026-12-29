@@ -337,8 +337,10 @@
   后请求上述接口渲染四维表，密钥只存页面内存不落 storage。脚本外置
   为 `GET /admin/usage.js` 同源静态路由（页面 CSP `script-src 'self'`
   无 `unsafe-inline`，内联脚本会被拦截，不放宽 CSP）；Caddy 对
-  `/admin/usage` 与 `/admin/usage.js` 均加 `private_ranges` 内网限制
-  （其余 403），与 `/api/admin/*` 同口径。批2 `feature_usage` 观察
+  公网面 Caddy 对 `/admin/usage`、`/admin/usage.js` 与
+  `/api/admin/*` 无条件 403（不按来源 IP 放行，隧道后源 IP
+  可能恒为网桥网关）；管理访问只走 18081 管理面
+  （`caddy/Caddyfile.admin`，SSH 隧道）。批2 `feature_usage` 观察
   接口保留不变。
 
   | 编号 | 项 | 实现 | 状态 |
@@ -408,9 +410,9 @@
 ### 管理配置页（批N3，仅 18081）
 
 - **范围**：供应商/模型/key、tutor-fast/tutor-pro 映射、价格倍率、测试连接，页面 `/admin/config`、接口 `/api/admin/config*`，详见 [docs/ADMIN-CONFIG.md](docs/ADMIN-CONFIG.md)。仅 18081 管理面（SSH 隧道）访问，公网 Caddy 对 `/admin/config*` 与 `/api/admin/*` 一律 403，接口层再验 Admin Key+来源白名单，写操作须 CSRF token。
-- **key 只写**：永不回显明文/尾 4/指纹，只回 `key_set` 与更新时间；DB 只存密文，主密钥 `ADMIN_CONFIG_MASTER_KEY`（>=32 字符）只经服务器 `.env` 注入、与 DB 分离并单独备份，丢失须重填各供应商 key；未配主密钥接口 503、占位/弱值启动拒绝。审计脱敏，不记 key 任何片段。
-- **映射与热重载降级**：保存生成 LiteLLM config 原子替换（0600，含明文 key 供 LiteLLM 读）；配了 `ADMIN_CONFIG_RELOAD_URL` 且调用成功才算热重载，失败回滚旧文件不落库；**未配 reload 端点只生成、待重启 LiteLLM 生效，不宣称热重载**。倍率保存即生效并生成新 `pricing_version`（历史快照不变，敞口超限拒绝），版本冲突 409。
-- **测试连接 SSRF**：仅 https（内网 http/私网须 `ADMIN_CONFIG_TEST_ALLOW_HOSTS` allowlist），DNS 解析逐 IP 验公网、连接钉 IP 防 rebinding，不跟随重定向、超时/响应上限，不回显 key。
+- **key 只写**：永不回显明文/尾 4/指纹，只回 `key_set`/`needs_refill` 与更新时间；DB 只存密文（AAD 绑供应商+api_base origin，**host 变更须重填**、旧 key 不带到新主机），主密钥 `ADMIN_CONFIG_MASTER_KEY`（>=32 字符）只经服务器 `.env` 注入、与 DB 分离并单独备份，丢失/轮换须手工重填各供应商 key（未重填保存被挡）；未配主密钥接口 503、占位/弱值启动拒绝。审计脱敏，不记 key 任何片段。
+- **映射与热重载降级**：保存生成 LiteLLM config 原子替换（文件 0600/目录 0700，含明文 key 供 LiteLLM 读）；清空 key 删除生成明文，无生成标记的在用配置不覆盖不删除；配了 `ADMIN_CONFIG_RELOAD_URL` 且调用成功才算热重载，失败回滚旧文件并校验回滚 reload、不落库；**未配 reload 端点只生成、待重启 LiteLLM 生效，不宣称热重载**。倍率保存即生效并生成新 `pricing_version`（历史快照不变，敞口超限拒绝），版本冲突 CAS rowcount 校验回 409。
+- **测试连接 SSRF**：仅 https（内网 http/私网须 `ADMIN_CONFIG_TEST_ALLOW_HOSTS` allowlist），端口白名单 `ADMIN_CONFIG_ALLOWED_PORTS`（默认仅 443），api_base/key 拒 CRLF/控制字符，DNS 解析逐 IP 验公网、连接钉 IP 防 rebinding，不跟随重定向、超时/响应上限，不回显 key；已存 key 只发往绑定 host。
 - **补项 call_type 注入**：embedding 打标只信 LiteLLM 框架 `call_type` 参数，请求体里的 `call_type` 是客户端可控字段，注入 `call_type=embedding` 不得冒领向量化功能标签，pre-call 钩子剥除该字段。
 - **N3 exit criteria**：
   - [x] 18081 隔离口径+Caddy 公网 403+Admin Key/来源白名单+CSRF 矩阵
@@ -419,6 +421,7 @@
   - [x] 倍率新 pricing_version+敞口守卫+版本冲突 409
   - [x] 测试连接 SSRF（私网/rebinding/http 拒绝、钉 IP）
   - [x] call_type 注入修复（只信框架参数、剥除请求体字段）
+  - [x] 小江 7 必修：key 绑 host 变更须重填、CAS rowcount、回滚 reload 校验、清空删明文+目录 0700、SSRF 端口白名单拒 CRLF、公网 18080 无条件拦 admin（18081 管理面单独 Caddyfile）、主密钥轮换手工重填
   - [x] 全量测试通过
   - [ ] CI 以最新 head 绿
   - [ ] 小江审核通过后由小光验收合并；reload 端点契约服务器实测

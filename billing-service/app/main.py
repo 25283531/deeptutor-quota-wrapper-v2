@@ -2918,24 +2918,36 @@ def admin_config_js():
     )
 
 
+def _provider_origin(provider: dict) -> str:
+    return acfg.validate_api_base(provider["api_base"])[2]
+
+
 @app.get("/api/admin/config", dependencies=[Depends(verify_admin)])
 def admin_config_get(db: Session = Depends(get_db)):
-    """读当前配置：key 只回 key_set/更新时间，不回明文、尾4、指纹。"""
+    """读当前配置：key 只回 key_set/更新时间，不回明文、尾4、指纹。
+
+    needs_refill=True 表示 key 绑定 host 已变更、旧格式无绑定或
+    主密钥已轮换（密文 MAC 不符），须手工重填（必修 1/7）。
+    """
     _require_master_key()
     row = _admin_config_row(db)
-    if row.version:
-        state = acfg.validate_state(json.loads(row.config_json))
-    else:
-        state = acfg.default_state()
+    try:
+        state = (acfg.validate_state(json.loads(row.config_json))
+                 if row.version else acfg.default_state())
+    except acfg.ConfigError as exc:
+        raise HTTPException(
+            status_code=422,
+            detail=f"已存配置不符合现行校验（{exc}）；请登记端口白名单或修正后重试")
     secrets_meta = json.loads(row.secrets_json or "{}")
-    key_status = {
-        p["name"]: {
-            "key_set": p["name"] in secrets_meta,
-            "key_updated_at": (secrets_meta.get(p["name"]) or {}).get(
-                "updated_at"),
+    key_status = {}
+    for p in state["providers"]:
+        meta = secrets_meta.get(p["name"]) or {}
+        key_status[p["name"]] = {
+            "key_set": bool(meta.get("cipher")),
+            "key_updated_at": meta.get("updated_at"),
+            "needs_refill": bool(meta.get("cipher")) and acfg.secret_needs_refill(
+                meta, p["name"], _provider_origin(p)),
         }
-        for p in state["providers"]
-    }
     return {
         "version": row.version,
         "state": state,
@@ -2963,12 +2975,53 @@ def _attempt_litellm_reload() -> bool:
         return 200 <= resp.status < 300
 
 
+def _cas_update_admin_config(db: Session, expected_version: int,
+                             config_json: str, secrets_json: str) -> bool:
+    """乐观锁 CAS（必修 2）：条件 UPDATE 校验 rowcount，防并发覆盖。
+
+    rowcount!=1 表示已被他人保存（或行不存在），调用方须回滚文件
+    并回 409，不得按读到的旧 version 直接落库。
+    """
+    result = db.execute(
+        update(AdminConfigState)
+        .where(AdminConfigState.id == 1,
+               AdminConfigState.version == expected_version)
+        .values(version=expected_version + 1,
+                config_json=config_json,
+                secrets_json=secrets_json,
+                updated_at=datetime.now(timezone.utc)))
+    return result.rowcount == 1
+
+
+def _restore_generated_and_verify(path: Path, old_content) -> bool:
+    """回滚生成文件并校验 reload（必修 3）。
+
+    恢复旧文件后若配了 reload 端点，须再次 reload 确认 LiteLLM
+    实际加载的是旧配置；校验失败返回 False，调用方不得宣称
+    「已回滚生效」，须提示人工核对。未配 reload 端点时文件恢复
+    即回滚完成（待重启口径），返回 True。
+    """
+    acfg.restore_file(path, old_content)
+    if not cfg.ADMIN_CONFIG_RELOAD_URL:
+        return True
+    try:
+        return bool(_attempt_litellm_reload())
+    except Exception:
+        return False
+
+
 @app.put("/api/admin/config", dependencies=[Depends(verify_admin)])
 def admin_config_put(req: AdminConfigPutRequest, request: Request,
                      x_csrf_token: Optional[str] = Header(default=None),
                      db: Session = Depends(get_db)):
-    """保存配置：版本冲突 409；生成文件原子替换，reload 失败回滚不落库；
-    倍率即时生效并生成新 pricing_version；审计脱敏（不记 key 任何片段）。"""
+    """保存配置：CAS 版本冲突 409；生成文件原子替换，reload 失败
+    回滚并校验 reload、不落库；倍率即时生效并生成新
+    pricing_version；审计脱敏（不记 key 任何片段）。
+
+    必修口径：key 绑 host（变更须重填）、主密钥轮换后旧密文须
+    手工重填、清空 key 删除生成明文（目录 0700）、无生成标记的
+    在用配置不覆盖不删除。
+    """
     _require_master_key()
     _require_admin_csrf(x_csrf_token)
     try:
@@ -2980,9 +3033,19 @@ def admin_config_put(req: AdminConfigPutRequest, request: Request,
         raise HTTPException(
             status_code=409,
             detail=f"版本冲突：当前 version={row.version}，请刷新后重试")
-    secrets_meta = json.loads(row.secrets_json or "{}")
-    provider_names = {p["name"] for p in state["providers"]}
+    try:
+        prev_state = (acfg.validate_state(json.loads(row.config_json))
+                      if row.version else acfg.default_state())
+    except acfg.ConfigError as exc:
+        raise HTTPException(
+            status_code=422,
+            detail=f"已存配置不符合现行校验（{exc}）；请登记端口白名单或修正后重试")
+    prev_secrets = json.loads(row.secrets_json or "{}")
+    secrets_meta = dict(prev_secrets)
+    providers_by_name = {p["name"]: p for p in state["providers"]}
+    provider_names = set(providers_by_name)
     key_changed = []
+    cleared_names = set()
     now_iso = datetime.now(timezone.utc).isoformat()
     for name, value in (req.provider_keys or {}).items():
         if name not in provider_names:
@@ -2991,12 +3054,20 @@ def admin_config_put(req: AdminConfigPutRequest, request: Request,
         if not isinstance(value, str) or len(value) > 4096:
             raise HTTPException(status_code=422, detail="key 格式非法")
         if value == "":
+            cleared_names.add(name)
             if name in secrets_meta:
                 del secrets_meta[name]
                 key_changed.append(name)
         else:
+            try:
+                acfg.validate_provider_key(value)
+            except acfg.ConfigError as exc:
+                raise HTTPException(status_code=422, detail=str(exc))
+            origin = _provider_origin(providers_by_name[name])
             secrets_meta[name] = {
-                "cipher": acfg.encrypt_secret(value, aad=name),
+                "cipher": acfg.encrypt_secret(
+                    value, aad=acfg.secret_aad(name, origin)),
+                "host": origin,
                 "updated_at": now_iso,
             }
             key_changed.append(name)
@@ -3005,72 +3076,136 @@ def admin_config_put(req: AdminConfigPutRequest, request: Request,
         if name not in provider_names:
             del secrets_meta[name]
             key_changed.append(name)
+    # 必修 1/7：保留的旧 key 若 host 已变更、无绑定（旧格式）或
+    # 主密钥轮换后 MAC 不符，一律拒绝沿用，须手工重填或清除。
+    needs_refill = [
+        p["name"] for p in state["providers"]
+        if secrets_meta.get(p["name"]) and acfg.secret_needs_refill(
+            secrets_meta[p["name"]], p["name"], _provider_origin(p))]
+    if needs_refill:
+        raise HTTPException(
+            status_code=422,
+            detail=(f"供应商 {','.join(sorted(needs_refill))} 的 key "
+                    "绑定主机已变更或主密钥已轮换，须手工重填 key "
+                    "后再保存（旧 key 不沿用、不带到新主机）"))
 
-    # 生成 LiteLLM config（active 供应商须已设 key，否则拒绝保存半成品）
-    reload_status = "not_generated"
-    generated_path = None
-    old_content = None
-    if state["active_provider"]:
-        meta = secrets_meta.get(state["active_provider"])
-        if not meta:
+    active = state["active_provider"]
+    active_meta = secrets_meta.get(active) if active else None
+    if active and not active_meta:
+        # 首次保存 active 无 key 拒绝半成品；显式清空或此前已清空
+        # 则允许保存并删除生成明文（必修 4）。
+        already_cleared = bool(row.version) \
+            and prev_state["active_provider"] == active \
+            and active not in prev_secrets
+        if active not in cleared_names and not already_cleared:
             raise HTTPException(
                 status_code=422,
                 detail="active 供应商未设置 key，拒绝保存（防生成无 key 配置）")
-        if cfg.ADMIN_CONFIG_LITELLM_PATH:
+
+    # 生成/清空 LiteLLM config（文件先行，失败回滚不落库）
+    reload_status = "not_generated"
+    generated_path = (Path(cfg.ADMIN_CONFIG_LITELLM_PATH)
+                      if cfg.ADMIN_CONFIG_LITELLM_PATH else None)
+    old_content = None
+    file_touched = False
+    if active and active_meta:
+        if generated_path is not None:
+            if generated_path.exists() and not acfg.is_generated_plaintext(
+                    generated_path):
+                raise HTTPException(
+                    status_code=422,
+                    detail=("生成落点已有无管理页标记的在用配置，"
+                            "拒绝覆盖（防覆盖生产在用 key 配置）；"
+                            "请人工核对迁移后再保存"))
             try:
                 plain = acfg.decrypt_secret(
-                    meta["cipher"], aad=state["active_provider"])
+                    active_meta["cipher"],
+                    aad=acfg.secret_aad(
+                        active, _provider_origin(providers_by_name[active])))
                 content = acfg.render_litellm_config(state, plain)
             except Exception as exc:
                 raise HTTPException(status_code=422,
                                     detail=f"生成 LiteLLM config 失败：{exc}")
-            generated_path = Path(cfg.ADMIN_CONFIG_LITELLM_PATH)
             try:
                 old_content = acfg.atomic_write(generated_path, content)
             except OSError as exc:
                 raise HTTPException(
                     status_code=503,
                     detail=f"写入 LiteLLM config 失败，未保存：{exc}")
+            file_touched = True
             if cfg.ADMIN_CONFIG_RELOAD_URL:
                 try:
                     ok = _attempt_litellm_reload()
                 except Exception:
                     ok = False
                 if not ok:
-                    acfg.restore_file(generated_path, old_content)
+                    verified = _restore_generated_and_verify(
+                        generated_path, old_content)
                     record_audit(
                         db, request, actor="admin",
                         action="admin.config_reload_failed",
-                        target=state["active_provider"],
-                        detail=f"version={row.version} reload=failed_rolled_back")
+                        target=active,
+                        detail=(f"version={row.version} reload="
+                                + ("failed_rolled_back" if verified
+                                   else "failed_rollback_reload_failed")))
                     db.commit()
                     raise HTTPException(
                         status_code=502,
-                        detail="LiteLLM 热重载失败，已回滚旧配置且未保存")
+                        detail=("LiteLLM 热重载失败，已回滚旧配置并校验 "
+                                "reload，未保存" if verified else
+                                "LiteLLM 热重载失败，旧文件已恢复但回滚 "
+                                "reload 校验失败，未保存；须人工核对 "
+                                "LiteLLM 实际加载配置"))
                 reload_status = "reloaded"
             else:
                 # 文档降级：未配 reload 端点不宣称热重载
                 reload_status = "generated_pending_restart"
+    elif generated_path is not None:
+        # 无 active / active key 已清空：删除生成明文不留残留；
+        # 无标记在用配置不动并如实回报（必修 4）。
+        status, old_content = acfg.delete_generated_plaintext(generated_path)
+        if status == "deleted":
+            file_touched = True
+            reload_status = "cleared_pending_restart"
+        elif status == "external":
+            reload_status = "cleared_external_config_left"
+        elif cleared_names or not active:
+            reload_status = "cleared_pending_restart"
 
     old_multipliers = (dict(cfg.MODEL_MULTIPLIERS),
                        dict(cfg.FEATURE_MULTIPLIERS),
                        dict(cfg.FEATURE_MIN_TOKENS))
-    row.version += 1
-    row.config_json = json.dumps(state, ensure_ascii=False, sort_keys=True)
-    row.secrets_json = json.dumps(secrets_meta, ensure_ascii=False,
-                                  sort_keys=True)
-    acfg.apply_multipliers(state)
+    new_version = req.expected_version + 1
     try:
+        if not _cas_update_admin_config(
+                db, req.expected_version,
+                json.dumps(state, ensure_ascii=False, sort_keys=True),
+                json.dumps(secrets_meta, ensure_ascii=False,
+                           sort_keys=True)):
+            db.rollback()
+            verified = True
+            if file_touched:
+                verified = _restore_generated_and_verify(
+                    generated_path, old_content)
+            raise HTTPException(
+                status_code=409,
+                detail=("版本冲突：配置已被他人保存，请刷新后重试"
+                        + ("" if verified else
+                           "；生成文件已恢复但回滚 reload 校验失败，"
+                           "须人工核对 LiteLLM 实际加载配置")))
+        acfg.apply_multipliers(state)
         pricing_row = ensure_pricing_version(db)
         record_audit(
             db, request, actor="admin", action="admin.config_update",
-            target=state["active_provider"] or "-",
-            detail=(f"version={row.version} "
+            target=active or "-",
+            detail=(f"version={new_version} "
                     f"providers={','.join(sorted(provider_names)) or '-'} "
                     f"key_changed={','.join(sorted(set(key_changed))) or '-'} "
                     f"pricing_version={pricing_row.version} "
                     f"reload={reload_status}"))
         db.commit()
+    except HTTPException:
+        raise
     except Exception:
         db.rollback()
         cfg.MODEL_MULTIPLIERS.clear()
@@ -3079,10 +3214,15 @@ def admin_config_put(req: AdminConfigPutRequest, request: Request,
         cfg.FEATURE_MULTIPLIERS.update(old_multipliers[1])
         cfg.FEATURE_MIN_TOKENS.clear()
         cfg.FEATURE_MIN_TOKENS.update(old_multipliers[2])
-        if generated_path is not None:
-            acfg.restore_file(generated_path, old_content)
+        if file_touched:
+            if not _restore_generated_and_verify(generated_path,
+                                                 old_content):
+                logger.error(
+                    "admin config rollback reload verification failed; "
+                    "manual check of LiteLLM loaded config required")
         raise
-    return {"version": row.version, "pricing_version": pricing_row.version,
+    return {"version": new_version,
+            "pricing_version": pricing_row.version,
             "reload_status": reload_status}
 
 
@@ -3097,13 +3237,26 @@ def admin_config_test_connection(
     _require_admin_csrf(x_csrf_token)
     api_key = req.api_key
     if not api_key and req.provider_name:
+        # 已存 key 只准发往其绑定 host（必修 1）：api_base 主机与
+        # 绑定不一致、旧格式无绑定或主密钥轮换后，一律拒绝使用，
+        # 须手工重填或显式提供新 key，不得把在用 key 带到新主机。
         row = _admin_config_row(db)
         meta = (json.loads(row.secrets_json or "{}")
                 .get(req.provider_name) or {})
         if meta.get("cipher"):
             try:
-                api_key = acfg.decrypt_secret(meta["cipher"],
-                                              aad=req.provider_name)
+                _norm, _parsed, origin = acfg.validate_api_base(req.api_base)
+            except acfg.ConfigError as exc:
+                raise HTTPException(status_code=422, detail=str(exc))
+            if acfg.secret_needs_refill(meta, req.provider_name, origin):
+                raise HTTPException(
+                    status_code=422,
+                    detail=("已存 key 绑定主机与 api_base 不一致或主密钥"
+                            "已轮换，拒绝使用旧 key；请手工重填"))
+            try:
+                api_key = acfg.decrypt_secret(
+                    meta["cipher"],
+                    aad=acfg.secret_aad(req.provider_name, origin))
             except Exception:
                 raise HTTPException(status_code=422,
                                     detail="已存 key 解密失败（主密钥不符？）")

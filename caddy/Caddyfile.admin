@@ -1,0 +1,36 @@
+# 管理面 Caddy（18081，批N3 必修 6）：只经 SSH 隧道
+# ssh -L 18081:127.0.0.1:18081 <server> 访问，宿主机端口只绑
+# 127.0.0.1，不得对公网开放。本文件只路由管理路径到 billing，
+# 其余一律 403；公网面 caddy/Caddyfile 对管理路径无条件 403，
+# 两面物理分离，不按来源 IP 放行（隧道后源 IP 可能恒为网桥）。
+# 接口层另验 Admin Key + ADMIN_ALLOWED_CIDRS + CSRF（写操作）。
+{$ADMIN_SITE_ADDRESS::80} {
+    header {
+        X-Content-Type-Options nosniff
+        Referrer-Policy strict-origin-when-cross-origin
+        X-Frame-Options DENY
+        Permissions-Policy "camera=(), microphone=(), geolocation=()"
+        -Server
+    }
+    request_body {
+        max_size 10MB
+    }
+    handle /api/admin/* {
+        reverse_proxy billing-service:8090
+    }
+    handle /admin/usage {
+        reverse_proxy billing-service:8090
+    }
+    handle /admin/usage.js {
+        reverse_proxy billing-service:8090
+    }
+    handle /admin/config {
+        reverse_proxy billing-service:8090
+    }
+    handle /admin/config.js {
+        reverse_proxy billing-service:8090
+    }
+    handle {
+        respond 403
+    }
+}

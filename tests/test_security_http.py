@@ -168,7 +168,7 @@ def test_caddy_security_headers_and_explicit_vip_routes():
     assert "-Server" in caddy
     assert "handle /vip {" in caddy and "handle /vip/* {" in caddy
     assert "handle /vip*" not in caddy
-    assert "remote_ip private_ranges" in caddy and "respond 403" in caddy
+    assert "remote_ip private_ranges" not in caddy and "respond 403" in caddy
 
 
 def test_vip_frontend_static_assets_hardening():
